@@ -37,9 +37,6 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # GitUI
 "~/.config/gitui" = { source = "cli/gitui", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/gitui" }] }
 
-# Herdr
-"~/.config/herdr/config.toml" = { source = "terminals/herdr/config.toml.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/herdr/config.toml" }] }
-
 # Jujutsu
 "~/.config/jj/config.toml" = { source = "cli/jj/config.toml.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/jj/config.toml" }] }
 
