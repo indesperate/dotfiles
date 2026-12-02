@@ -18,8 +18,6 @@
     "npm:pi-web-access",
     {# Native Starship-style footer, configured through /starship. #}
     "npm:@narumitw/pi-starship",
-    {# Language learning with writing feedback and bilingual translations. #}
-    "npm:pi-language-tutor",
     {# Provider usage, limits, balances, and Codex Fast mode. #}
     "npm:@narumitw/pi-usage",
     {# Transparent tool and user-message frames. #}
