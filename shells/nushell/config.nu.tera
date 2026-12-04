@@ -6,6 +6,9 @@ alias g = git
 alias md = mise dot
 alias j = just
 alias cr = tuicr
+{% if os() == "linux" -%}
+alias kssh = kitten ssh
+{% endif -%}
 
 def --env y [...args] {
     let tmp = (mktemp -t "yazi-cwd.XXXXXX")
