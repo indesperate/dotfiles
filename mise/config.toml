@@ -54,7 +54,7 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 "~/.config/starship.toml" = { source = "shells/starship/starship.toml" }
 
 # tmux
-"~/.config/tmux" = { source = "terminals/tmux", exclude = ["setup-tpm.sh"], variants = [{ os = "linux" }] }
+"~/.config/tmux" = { source = "terminals/tmux", variants = [{ os = "linux" }] }
 
 # tuicr
 "~/.config/tuicr" = { source = "cli/tuicr", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/tuicr" }] }
