@@ -8,7 +8,7 @@ format = """
 $os\
 [](lavender)\
 $shell\
-[](lavender)\
+[ ](lavender)\
 [ ](peach)\
 $directory\
 [](bg:yellow fg:peach)\
