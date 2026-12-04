@@ -18,6 +18,9 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # bat
 "~/.config/bat" = { source = "cli/bat", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/bat" }] }
 
+# Cargo
+"~/.cargo/config.toml" = { source = "cli/cargo/config.toml" }
+
 # fzf
 "~/.config/fzfrc" = { source = "cli/fzf/fzfrc" }
 
