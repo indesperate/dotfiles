@@ -37,6 +37,10 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # Jujutsu
 "~/.config/jj/config.toml" = { source = "cli/jj/config.toml.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/jj/config.toml" }] }
 
+# Kitty
+"~/.config/kitty/kitty.conf" = { source = "terminals/kitty/kitty.conf", variants = [{ os = "linux" }] }
+"~/.config/kitty/conf.d" = { source = "terminals/kitty/conf.d", variants = [{ os = "linux" }] }
+
 # mpv
 "~/.config/mpv" = { source = "apps/mpv", variants = [{ os = "linux" }] }
 
