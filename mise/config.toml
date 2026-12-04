@@ -37,9 +37,6 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # Jujutsu
 "~/.config/jj/config.toml" = { source = "cli/jj/config.toml.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/jj/config.toml" }] }
 
-# Lazygit
-"~/.config/lazygit/config.yml" = { source = "cli/lazygit/config.yml", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/lazygit/config.yml" }] }
-
 # mpv
 "~/.config/mpv" = { source = "apps/mpv", variants = [{ os = "linux" }] }
 
@@ -68,9 +65,6 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # Zed
 "~/.config/zed/settings.json" = { source = "apps/zed/settings.jsonc", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/zed/settings.json" }] }
 "~/.config/zed/keymap.json" = { source = "apps/zed/keymap.jsonc", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/zed/keymap.json" }] }
-
-# Zellij
-"~/.config/zellij" = { source = "terminals/zellij", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/Zellij/config" }] }
 
 # SSH
 "~/.ssh" = { permissions = "0700" }

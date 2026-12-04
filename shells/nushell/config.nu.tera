@@ -3,10 +3,8 @@
 alias vim = nvim
 alias vi = nvim --clean
 alias g = git
-alias lg = lazygit
 alias md = mise dot
 alias j = just
-alias zj = zellij
 alias cr = tuicr
 
 def --env y [...args] {

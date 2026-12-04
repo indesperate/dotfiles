@@ -7,20 +7,12 @@ if command -v git >/dev/null 2>&1; then
     alias g='git'
 fi
 
-if command -v lazygit >/dev/null 2>&1; then
-    alias lg='lazygit'
-fi
-
 if command -v mise >/dev/null 2>&1; then
     alias md='mise dot'
 fi
 
 if command -v just >/dev/null 2>&1; then
     alias j='just'
-fi
-
-if command -v zellij >/dev/null 2>&1; then
-    alias zj='zellij'
 fi
 
 if command -v tuicr >/dev/null 2>&1; then

@@ -7,20 +7,12 @@ if command -q git
     abbr --add g git
 end
 
-if command -q lazygit
-    abbr --add lg lazygit
-end
-
 if command -q mise
     abbr --add md 'mise dot'
 end
 
 if command -q just
     abbr --add j just
-end
-
-if command -q zellij
-    abbr --add zj zellij
 end
 
 if command -q tuicr
