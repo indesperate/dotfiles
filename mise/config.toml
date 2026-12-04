@@ -15,9 +15,6 @@ exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entrie
 # Fish
 "~/.config/fish" = { source = "shells/fish", variants = [{ os = "linux" }] }
 
-# Alacritty
-"~/.config/alacritty" = { source = "terminals/alacritty", variants = [{ os = "linux" }] }
-
 # bat
 "~/.config/bat" = { source = "cli/bat", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/bat" }] }
 
