@@ -30,6 +30,8 @@ if command -q eza
     abbr --add l 'eza -l --icons=auto'
 end
 
+abbr --add lsh 'command ls -al --color=auto --hyperlink=auto'
+
 if command -q bat
     abbr --add cat bat
 end

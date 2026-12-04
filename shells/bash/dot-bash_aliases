@@ -30,6 +30,8 @@ if command -v eza >/dev/null 2>&1; then
     alias l='eza -l --icons=auto'
 fi
 
+alias lsh='command ls -al --color=auto --hyperlink=auto'
+
 if command -v bat >/dev/null 2>&1; then
     alias cat='bat'
 fi
