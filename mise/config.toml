@@ -1,106 +1,174 @@
-# Groups deploy only explicit entries, not the repository's other files.
-[dotfile_groups.common]
-root = "."  # Resolve entry sources from the repository root.
-mode = "copy"  # Inherited by entries; groups otherwise default to symlink-each.
-exclude = ["/*"]  # Disable the automatic tree walk; deploy only explicit entries.
+[settings]
+dotfiles.default_mode = "copy"
 
-[dotfile_groups.common.entries]
+[dotfiles]
+# With an explicit target in every variant, the key is a source path under ~/.dotfiles.
 # Bash
-"~/.bash_aliases" = { source = "shells/bash/dot-bash_aliases", variants = [{ os = "linux" }] }
-"~/.bash_tools.sh" = { source = "shells/bash/dot-bash_tools.sh", variants = [{ os = "linux" }] }
-"~/.bashrc" = { source = "shells/bash/dot-bashrc", variants = [{ os = "linux" }] }
-"~/.env.sh" = { source = "shells/bash/dot-env.sh", variants = [{ os = "linux" }] }
-"~/.inputrc" = { source = "shells/bash/dot-inputrc", variants = [{ os = "linux" }] }
+"shells/bash/dot-bash_aliases" = { variants = [
+  { os = "linux", target = "~/.bash_aliases" },
+] }
+"shells/bash/dot-bash_tools.sh" = { variants = [
+  { os = "linux", target = "~/.bash_tools.sh" },
+] }
+"shells/bash/dot-bashrc" = { variants = [
+  { os = "linux", target = "~/.bashrc" },
+] }
+"shells/bash/dot-env.sh" = { variants = [
+  { os = "linux", target = "~/.env.sh" },
+] }
+"shells/bash/dot-inputrc" = { variants = [
+  { os = "linux", target = "~/.inputrc" },
+] }
 
 # Fish
-"~/.config/fish" = { source = "shells/fish", variants = [{ os = "linux" }] }
+"shells/fish" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/fish" },
+] }
 
 # bat
-"~/.config/bat" = { source = "cli/bat", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/bat" }] }
+"cli/bat" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/bat" },
+  { os = "windows", target = "{{ env.APPDATA }}/bat" },
+] }
 
 # Cargo
-"~/.cargo/config.toml" = { source = "cli/cargo/config.toml" }
+"cli/cargo/config.toml" = { variants = [
+  { default = true, target = "~/.cargo/config.toml" },
+] }
 
-# fzf
-"~/.config/fzfrc" = { source = "cli/fzf/fzfrc" }
+# fzf (referenced by the shell configs)
+"cli/fzf/fzfrc" = { variants = [
+  { default = true, target = "~/.config/fzfrc" },
+] }
 
-# GDB
-"~/.config/gdbinit" = { source = "cli/gdb/gdbinit", variants = [{ os = "linux" }] }
+# GDB (loaded explicitly by the gd shell function)
+"cli/gdb/gdbinit" = { variants = [
+  { os = "linux", target = "~/.config/gdbinit" },
+] }
 
 # Ghostty
-"~/.config/ghostty" = { source = "terminals/ghostty", variants = [{ os = "linux" }] }
+"terminals/ghostty" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/ghostty" },
+] }
 
 # Git
-"~/.gitconfig" = { source = "cli/git/gitconfig.tera", mode = "template" }
-"~/.config/delta/catppuccin.gitconfig" = { source = "cli/git/catppuccin.gitconfig" }
+"cli/git/gitconfig.tera" = { mode = "template", variants = [
+  { default = true, target = "~/.gitconfig" },
+] }
+# The Git config includes this file by its home-relative path.
+"cli/git/catppuccin.gitconfig" = { variants = [
+  { default = true, target = "~/.config/delta/catppuccin.gitconfig" },
+] }
 
 # GitUI
-"~/.config/gitui" = { source = "cli/gitui", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/gitui" }] }
+"cli/gitui" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/gitui" },
+  { os = "windows", target = "{{ env.APPDATA }}/gitui" },
+] }
 
 # Jujutsu
-"~/.config/jj/config.toml" = { source = "cli/jj/config.toml.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/jj/config.toml" }] }
+"cli/jj/config.toml.tera" = { mode = "template", variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/jj/config.toml" },
+  { os = "windows", target = "{{ env.APPDATA }}/jj/config.toml" },
+] }
 
 # Kitty
-"~/.config/kitty/kitty.conf" = { source = "terminals/kitty/kitty.conf", variants = [{ os = "linux" }] }
-"~/.config/kitty/conf.d" = { source = "terminals/kitty/conf.d", variants = [{ os = "linux" }] }
+"terminals/kitty/kitty.conf" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/kitty/kitty.conf" },
+] }
+"terminals/kitty/conf.d" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/kitty/conf.d" },
+] }
 
 # mpv
-"~/.config/mpv" = { source = "apps/mpv", variants = [{ os = "linux" }] }
+"apps/mpv" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/mpv" },
+] }
 
 # Nushell
-"~/.config/nushell/config.nu" = { source = "shells/nushell/config.nu.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/nushell/config.nu" }] }
+"shells/nushell/config.nu.tera" = { mode = "template", variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/nushell/config.nu" },
+  { os = "windows", target = "{{ env.APPDATA }}/nushell/config.nu" },
+] }
 
 # paru
-"~/.config/paru" = { source = "cli/paru", variants = [{ os = "linux" }] }
+"cli/paru" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/paru" },
+] }
 
-# Starship
-"~/.config/starship.toml" = { source = "shells/starship/starship.toml" }
+# Starship defaults to ~/.config even when XDG_CONFIG_HOME is set.
+"shells/starship/starship.toml" = { variants = [
+  { default = true, target = "~/.config/starship.toml" },
+] }
 
 # tmux
-"~/.config/tmux" = { source = "terminals/tmux", variants = [{ os = "linux" }] }
+"terminals/tmux" = { variants = [
+  { os = "linux", target = "~/.config/tmux" },
+] }
 
 # tuicr
-"~/.config/tuicr" = { source = "cli/tuicr", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/tuicr" }] }
+"cli/tuicr" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/tuicr" },
+  { os = "windows", target = "{{ env.APPDATA }}/tuicr" },
+] }
 
 # VS Code
-"~/.config/Code/User/settings.json" = { source = "apps/vscode/settings.json.tera", mode = "template", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/Code/User/settings.json" }] }
-"~/.config/Code/User/keybindings.json" = { source = "apps/vscode/keybindings.jsonc", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/Code/User/keybindings.json" }] }
+"apps/vscode/settings.json.tera" = { mode = "template", variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/Code/User/settings.json" },
+  { os = "windows", target = "{{ env.APPDATA }}/Code/User/settings.json" },
+] }
+"apps/vscode/keybindings.jsonc" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/Code/User/keybindings.json" },
+  { os = "windows", target = "{{ env.APPDATA }}/Code/User/keybindings.json" },
+] }
 
 # Yazi
-"~/.config/yazi" = { source = "cli/yazi", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/yazi/config" }] }
+"cli/yazi" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/yazi" },
+  { os = "windows", target = "{{ env.APPDATA }}/yazi/config" },
+] }
 
 # Zed
-"~/.config/zed/settings.json" = { source = "apps/zed/settings.jsonc", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/zed/settings.json" }] }
-"~/.config/zed/keymap.json" = { source = "apps/zed/keymap.jsonc", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Roaming/zed/keymap.json" }] }
+"apps/zed/settings.jsonc" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/zed/settings.json" },
+  { os = "windows", target = "{{ env.APPDATA }}/Zed/settings.json" },
+] }
+"apps/zed/keymap.jsonc" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/zed/keymap.json" },
+  { os = "windows", target = "{{ env.APPDATA }}/Zed/keymap.json" },
+] }
 
 # SSH
 "~/.ssh" = { permissions = "0700" }
-"~/.ssh/config" = { source = "cli/ssh/config", permissions = "0600" }
+"cli/ssh/config" = { mode = "copy", permissions = "0600", variants = [
+  { default = true, target = "~/.ssh/config" },
+] }
 # Host definitions in ~/.ssh/config.local stay machine-local and unmanaged.
 
 # Vim
-"~/.vimrc" = { source = "cli/vim/vimrc", variants = [{ os = "linux" }] }
+"cli/vim/vimrc" = { variants = [{ os = "linux", target = "~/.vimrc" }] }
 
 # api-key
-"~/.local/bin/api-key" = { source = "scripts/api-key", permissions = "0755", variants = [{ os = "linux" }] }
+"scripts/api-key" = { mode = "copy", permissions = "0755", variants = [
+  { os = "linux", target = "~/.local/bin/api-key" },
+] }
 
 # yank
-"~/.local/bin/yank" = { source = "scripts/yank", permissions = "0755", variants = [{ os = "linux" }] }
+"scripts/yank" = { mode = "copy", permissions = "0755", variants = [
+  { os = "linux", target = "~/.local/bin/yank" },
+] }
 
-[dotfile_groups.nvim]
-root = "."
-mode = "copy"
-exclude = ["/*"]
+# Neovim
+"coding/nvim" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/nvim" },
+  { os = "windows", target = "{{ env.LOCALAPPDATA }}/nvim" },
+] }
 
-[dotfile_groups.nvim.entries]
-"~/.config/nvim" = { source = "coding/nvim", variants = [{ os = "linux" }, { os = "windows", target = "~/AppData/Local/nvim" }] }
-
-[dotfile_groups.pi]
-root = "."
-mode = "copy"
-exclude = ["/*"]
-
-[dotfile_groups.pi.entries]
-"~/.pi/agent" = { source = "coding/pi", exclude = ["settings.shared.json.tera"] }
+# Pi
+"coding/pi" = { exclude = [
+  "settings.shared.json.tera",
+], variants = [
+  { default = true, target = "~/.pi/agent" },
+] }
 # Own shared keys only; preserve machine-local settings.
-"~/.pi/agent/settings.json/shared" = { source = "coding/pi/settings.shared.json.tera", template = "tera", merge = true, format = "json", permissions = "0600" }
+"~/.pi/agent/settings.json/shared" = { source = "~/.dotfiles/coding/pi/settings.shared.json.tera", template = "tera", merge = true, format = "json", permissions = "0600" }

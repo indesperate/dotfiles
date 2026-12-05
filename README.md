@@ -18,19 +18,12 @@ git_name = "Your Name"
 git_email = "you@example.com"
 ```
 
-## Groups
-
-All groups apply by default: `common`, `nvim`, and `pi`.
-Select groups in `~/.config/mise/config.local.toml`:
-
-```toml
-[bootstrap]
-dotfile_groups = ["nvim", "pi"]
-```
-
 ## Apply
 
 Preview: `mise dot diff` · Apply: `mise dot apply` — from any directory.
+To apply just one entry, pass its destination path to `mise dot apply`.
+
+Where applicable, deployment respects `$XDG_CONFIG_HOME` on Linux and `%APPDATA%` or `%LOCALAPPDATA%` on Windows.
 
 Update and apply:
 
