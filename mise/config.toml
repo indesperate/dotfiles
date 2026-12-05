@@ -79,6 +79,12 @@ dotfiles.default_mode = "copy"
 "terminals/kitty/conf.d" = { variants = [
   { os = "linux", target = "{{ xdg_config_home }}/kitty/conf.d" },
 ] }
+"terminals/kitty/launch_wrapper.py" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/kitty/launch_wrapper.py" },
+] }
+"terminals/kitty/herdr" = { variants = [
+  { os = "linux", target = "{{ xdg_config_home }}/kitty/herdr" },
+] }
 
 # mpv
 "apps/mpv" = { variants = [
