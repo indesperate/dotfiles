@@ -5,7 +5,6 @@ from typing import Any
 from .common import OSC_UNSEEN_STATES
 from .kitty_bridge import (
     RECOVERABLE_ERRORS,
-    cancel_autosave_timer,
     clear_reopen_seen,
     consume_reopen_seen,
     ensure_herdr_hooks,
@@ -88,7 +87,6 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
     if reason in ("os_window", "quit"):
         # Save once before Kitty destroys this OS window's tabs/windows.
         mark_os_window_detaching(tm)
-        cancel_autosave_timer(tm)
         try:
             save_tm_session(tm, WorkspaceStore(), key_override=key)
         except RECOVERABLE_ERRORS as exc:
@@ -110,9 +108,8 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
         if other_hc_windows:
             schedule_autosave(boss, tm, key_hint=key)
         else:
-            cancel_autosave_timer(tm)
             try:
-                reconcile_empty_session(key, store)
+                reconcile_empty_session(key, store, tm=tm)
             except RECOVERABLE_ERRORS as exc:
                 log_kitty_error(
                     f"herdr on_close reconcile failed for {key.display}: {exc}"

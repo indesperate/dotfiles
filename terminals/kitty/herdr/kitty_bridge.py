@@ -367,18 +367,20 @@ def save_tm_session(
     key = key_override or tm_session_key(tm)
     if key is None:
         return
+    _cancel_autosave_timer(tm)
     snapshot = _snapshot_tab_manager(tm)
     _session_writer.run_sync(key, lambda: _persist_snapshot(key, snapshot, store))
 
 
 def reconcile_empty_session(
-    key: SessionKey, store: WorkspaceStore | None = None
+    key: SessionKey, store: WorkspaceStore | None = None, *, tm: Any = None
 ) -> None:
+    _cancel_autosave_timer(tm)
     target_store = store or WorkspaceStore()
     _session_writer.run_sync(key, lambda: target_store.reconcile_empty(key))
 
 
-def cancel_autosave_timer(tm: Any) -> None:
+def _cancel_autosave_timer(tm: Any) -> None:
     if tm is None:
         return
     tid = _autosave_timers.pop(int(tm.os_window_id), None)
@@ -400,7 +402,7 @@ def schedule_autosave(
     if key is None:
         return
 
-    cancel_autosave_timer(tm)
+    _cancel_autosave_timer(tm)
     add_timer = importlib.import_module("kitty.fast_data_types").add_timer
 
     def _fire(_timer_id: int | None) -> None:
@@ -501,7 +503,7 @@ def rename_session_in_kitty(
 ) -> SessionKey:
     open_tm = find_open_session_tm(boss, old_key)
     if open_tm is not None:
-        cancel_autosave_timer(open_tm)
+        _cancel_autosave_timer(open_tm)
     cleaned = new_name.strip()
     keys: tuple[SessionKey, ...] = (
         (old_key, SessionKey(old_key.machine, cleaned))
@@ -527,7 +529,7 @@ def delete_session_in_kitty(boss: Any, key: SessionKey) -> None:
     open_tm = find_open_session_tm(boss, key)
     if open_tm is not None:
         mark_os_window_detaching(open_tm)
-        cancel_autosave_timer(open_tm)
+        _cancel_autosave_timer(open_tm)
     try:
         _session_writer.run_sync(key, lambda: WorkspaceStore().delete(key))
     except BaseException:
