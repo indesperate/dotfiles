@@ -18,7 +18,6 @@ keybind = ctrl+a>c=new_tab
 keybind = ctrl+a>n=next_tab
 keybind = ctrl+a>p=previous_tab
 keybind = ctrl+a>shift+x=close_tab:this
-keybind = ctrl+a>r=prompt_tab_title
 keybind = ctrl+a>w=toggle_tab_overview
 
 # Splits

@@ -6,7 +6,6 @@ rex.bind("ctrl+a>c", "client.tab.new")
 rex.bind("ctrl+a>n", "client.tab.next")
 rex.bind("ctrl+a>p", "client.tab.previous")
 rex.bind("ctrl+a>shift+x", "client.tab.close")
-rex.bind("ctrl+a>r", "client.tab.rename")
 rex.bind("ctrl+a>w", "client.tab.switch")
 
 local go_to_tab = "client.tab.goto"
