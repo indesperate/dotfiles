@@ -47,15 +47,11 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     )
 
     is_os_window = ctx.launch_type == "os-window"
-    if not is_os_window and (
-        (src_win is not None and engine.is_hub_window(src_win)) or engine.is_hub_tm(tm)
-    ):
+    if not is_os_window and (engine.is_hub_window(src_win) or engine.is_hub_tm(tm)):
         return ["/usr/bin/env", "true"]
 
-    if ctx.user_vars.get(USER_VAR_HC_SESSION):
-        key: SessionKey | None = parse_session_spec(
-            str(ctx.user_vars[USER_VAR_HC_SESSION])
-        )
+    if raw_sess := ctx.user_vars.get(USER_VAR_HC_SESSION):
+        key: SessionKey | None = parse_session_spec(str(raw_sess))
     elif is_os_window:
         src_key = engine.window_session_key(src_win) or engine.tm_session_key(tm)
         machine = src_key.machine if src_key is not None else None

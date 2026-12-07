@@ -131,9 +131,16 @@ class HerdrClient:
         self._hc_bin = hc_bin
         self._env = env
         self._lock = threading.Lock()
+        self._in_flight_lock = threading.Lock()
+        self._in_flight = 0
         self._proc: subprocess.Popen[bytes] | None = None
         self._rx_buf = bytearray()
         self._next_id = 0
+
+    @property
+    def in_flight(self) -> int:
+        with self._in_flight_lock:
+            return self._in_flight
 
     def _resolve_bin(self) -> str:
         return self._hc_bin or find_hc_binary()
@@ -194,63 +201,64 @@ class HerdrClient:
     ) -> Any:
         eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
         attempts = 2 if method in _READ_ONLY_METHODS else 1
-        with self._lock:
-            for attempt in range(attempts):
-                proc = self._ensure_connected_locked()
-                assert proc.stdin is not None
-                self._next_id += 1
-                req_id = self._next_id
-                payload = (
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "method": method,
-                            "params": params or {},
-                        },
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                try:
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
-                    deadline = time.monotonic() + eff_timeout
-                    while True:
-                        remaining = max(0.0, deadline - time.monotonic())
-                        raw_line = self._read_line_locked(proc, remaining)
-                        if not raw_line:
+        with self._in_flight_lock:
+            self._in_flight += 1
+        try:
+            with self._lock:
+                for attempt in range(attempts):
+                    proc = self._ensure_connected_locked()
+                    assert proc.stdin is not None
+                    self._next_id += 1
+                    req_id = self._next_id
+                    payload = (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": method,
+                                "params": params or {},
+                            },
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                    try:
+                        proc.stdin.write(payload)
+                        proc.stdin.flush()
+                        deadline = time.monotonic() + eff_timeout
+                        while True:
+                            remaining = max(0.0, deadline - time.monotonic())
+                            raw_line = self._read_line_locked(proc, remaining)
+                            if not raw_line:
+                                continue
+                            resp = json.loads(raw_line.decode("utf-8"))
+                            if resp.get("id") == req_id:
+                                break
+                    except TimeoutError:
+                        self._close_locked()
+                        raise
+                    except (EOFError, OSError) as exc:
+                        stderr_text = self._close_locked()
+                        if attempt + 1 < attempts:
                             continue
-                        resp = json.loads(raw_line.decode("utf-8"))
-                        if resp.get("id") == req_id:
-                            break
-                except TimeoutError:
-                    self._close_locked()
-                    raise
-                except (
-                    EOFError,
-                    BrokenPipeError,
-                    ConnectionResetError,
-                    OSError,
-                ) as exc:
-                    stderr_text = self._close_locked()
-                    if attempt + 1 < attempts:
-                        continue
-                    detail = stderr_text or str(exc)
-                    raise RuntimeError(
-                        f"hc connect failed for {method}: {detail}"
-                    ) from exc
+                        detail = stderr_text or str(exc)
+                        raise RuntimeError(
+                            f"hc connect failed for {method}: {detail}"
+                        ) from exc
 
-                if "error" in resp:
-                    err = resp["error"]
-                    data = err.get("data") or {}
-                    raise HerdrRPCError(
-                        kind=str(data.get("kind", "")),
-                        message=str(err.get("message", "unknown RPC error")),
-                        hint=str(data.get("hint", "")),
-                    )
-                return resp.get("result")
-        raise RuntimeError(f"hc connect failed for {method}")
+                    if "error" in resp:
+                        err = resp["error"]
+                        data = err.get("data") or {}
+                        raise HerdrRPCError(
+                            kind=str(data.get("kind", "")),
+                            message=str(err.get("message", "unknown RPC error")),
+                            hint=str(data.get("hint", "")),
+                        )
+                    return resp.get("result")
+            raise RuntimeError(f"hc connect failed for {method}")
+        finally:
+            with self._in_flight_lock:
+                self._in_flight -= 1
 
     def terminal_list(self, *, include_finished: bool = False) -> dict[str, Any]:
         return self.call("terminal.list", {"all": include_finished})
@@ -348,7 +356,6 @@ class HcEventSubscriber:
         self,
         client: HerdrClient,
         *,
-        listen_on: str = "",
         on_wake: Callable[[], None] | None = None,
         is_hub_visible: Callable[[], bool] | None = None,
         has_pending_recovery: Callable[[], bool] | None = None,
@@ -356,8 +363,7 @@ class HcEventSubscriber:
         env: dict[str, str] | None = None,
     ) -> None:
         self._client = client
-        self._listen_on = listen_on
-        self._on_wake = on_wake or (lambda: wake_kitty_main_loop(self._listen_on))
+        self._on_wake = on_wake or (lambda: None)
         self._is_hub_visible = is_hub_visible or (lambda: False)
         self._has_pending_recovery = has_pending_recovery or (lambda: False)
         self._hc_bin = hc_bin
@@ -526,14 +532,13 @@ class HcEventSubscriber:
         if "result" in msg and msg.get("id") == 1:
             result = msg.get("result") or {}
             terms = result.get("terminals") or []
+            dirty_hub = is_reconnect and self._is_hub_visible()
             with self._lock:
                 should_wake = self._seed_snapshot_locked(terms, is_resync=is_reconnect)
-            self._ready_event.set()
-            if is_reconnect and self._is_hub_visible():
-                with self._lock:
+                if dirty_hub:
                     self._hub_dirty = True
-                should_wake = True
-            return should_wake
+            self._ready_event.set()
+            return should_wake or dirty_hub
 
         method = msg.get("method")
         params = msg.get("params") or {}
@@ -590,8 +595,6 @@ class HcEventSubscriber:
                     self.session_by_addr[addr] = sess
                 else:
                     self.session_by_addr.pop(addr, None)
-                if isinstance(rec := data.get("record"), dict):
-                    self._seed_terminal_locked(rec, track_urgent=False)
             elif etype == "status":
                 root = data.get("status")
                 state = str(root.get("state") or "") if isinstance(root, dict) else ""
@@ -708,16 +711,16 @@ class HcEventSubscriber:
                                 if not raw_line:
                                     continue
                                 msg = json.loads(raw_line.decode("utf-8"))
-                                if "result" in msg and msg.get("id") == 1:
+                                is_init = "result" in msg and msg.get("id") == 1
+                                if is_init:
                                     backoff = _BACKOFF_INITIAL_SECONDS
                                 should_wake = self.handle_message(
                                     msg, is_reconnect=has_connected_once
                                 )
-                                if "result" in msg and msg.get("id") == 1:
+                                if is_init:
                                     has_connected_once = True
                                 if should_wake:
-                                    with suppress(*RECOVERABLE_ERRORS):
-                                        self._on_wake()
+                                    self.wake()
                         else:
                             continue
                         break

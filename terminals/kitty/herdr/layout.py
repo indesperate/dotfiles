@@ -13,9 +13,8 @@ from .common import (
     SessionSnapshot,
     WindowSnap,
     addr_machine,
-    history_lines,
-    make_task_viewer_cmd,
-    qualify_address,
+    make_pane_cmd,
+    term_session_name,
 )
 from .rpc import find_hc_binary
 
@@ -27,25 +26,6 @@ if TYPE_CHECKING:
 
 def _term_is_restorable(info: dict[str, Any]) -> bool:
     return info.get("state") == "live" or not info.get("rm", True)
-
-
-def _term_session_name(
-    addr: str, terms_by_addr: dict[str, dict[str, Any]]
-) -> str | None:
-    cur = addr
-    visited: set[str] = set()
-    while cur and cur not in visited:
-        visited.add(cur)
-        info = terms_by_addr.get(cur)
-        if info is None:
-            break
-        if name := str((info.get("labels") or {}).get(LABEL_KITTY_SESSION) or ""):
-            return name
-        raw_parent = info.get("parent")
-        if not raw_parent:
-            break
-        cur = qualify_address(str(raw_parent), addr_machine(cur))
-    return None
 
 
 def _build_kitty_session(
@@ -81,10 +61,7 @@ def _build_kitty_session(
         # `hc attach` runs locally; only pass Kitty --cwd for local sessions.
         if not k.machine and cwd and os.path.isdir(cwd):
             args.append(f"--cwd={cwd}")
-        if is_task:
-            args.extend(make_task_viewer_cmd(hc_bin, hc_id))
-        else:
-            args.extend([hc_bin, "attach", "--history", str(history_lines()), hc_id])
+        args.extend(make_pane_cmd(hc_bin, hc_id, is_task=is_task))
         session.add_window(args)
         if old_wid:
             session.tabs[-1].windows[-1].serialized_id = old_wid
@@ -137,7 +114,7 @@ def _build_kitty_session(
             if addr not in used_addrs
             and addr_machine(addr) == k.machine
             and _term_is_restorable(info)
-            and _term_session_name(addr, terms_by_addr) == k.name
+            and term_session_name(addr, terms_by_addr) == k.name
         ),
         key=lambda a: (
             0 if terms_by_addr[a].get("rm", True) else 1,
@@ -150,7 +127,6 @@ def _build_kitty_session(
         session.set_layout("splits")
         session.set_enabled_layouts("splits,stack")
         for addr in session_orphans:
-            used_addrs.add(addr)
             _add_pane(addr)
 
     if session.tabs:
@@ -166,15 +142,10 @@ def build_or_create_session(
     *,
     seen_hc_ids: set[str] | None = None,
     is_seen: Callable[[dict[str, Any]], bool] | None = None,
-    terms_by_addr: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     hc_bin = find_hc_binary()
     kitty_opts = importlib.import_module("kitty.fast_data_types").get_options()
-    all_terms = (
-        dict(terms_by_addr)
-        if terms_by_addr is not None
-        else store.client.terminals_by_addr(include_finished=True)
-    )
+    all_terms = store.client.terminals_by_addr(include_finished=True)
     snapshot = store.get_snapshot(key)
 
     session, pane_count = _build_kitty_session(

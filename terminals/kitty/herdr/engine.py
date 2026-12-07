@@ -13,6 +13,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
+    HOME,
     HUB_PANEL_COLUMNS,
     HUB_PANEL_LINES,
     HUB_WINDOW_CLASS,
@@ -32,14 +33,16 @@ from .common import (
     addr_machine,
     encode_hub_message,
     hc_term_osc_records,
-    history_lines,
     hub_socket_address,
-    make_task_viewer_cmd,
+    log_kitty_error,
+    make_pane_cmd,
     parse_session_spec,
-    qualify_address,
     random_session_name,
+    short_cwd,
     snapshot_layout_payload,
+    term_session_name,
     term_status_token,
+    validate_session_name,
 )
 from .layout import build_or_create_session
 from .rpc import (
@@ -56,13 +59,18 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
-_HOME = os.path.expanduser("~")
 _AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _HUB_DEBOUNCE_SECONDS = 0.05
 _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _HUB_CLIENT_SEND_TIMEOUT_SECONDS = 0.2
 _ACTIVATION_FALLBACK_SECONDS = 0.12
 _DROPPED_SESSION_TTL_SECONDS = 60.0
+_GIL_PUMP_KICK_SECONDS = 0.005
+_GIL_PUMP_FAST_INTERVAL_SECONDS = 0.02
+_GIL_PUMP_IDLE_INTERVAL_SECONDS = 0.25
+_GIL_PUMP_FAST_YIELD_SECONDS = 0.002
+_GIL_PUMP_IDLE_YIELD_SECONDS = 0.001
+_GIL_PUMP_BURST_SECONDS = 0.3
 
 _OSC_URGENCY = {"blocked": 4, "error": 3, "done": 2, "working": 1, "idle": 0}
 _OSC_KNOWN_STATES = frozenset({"blocked", "error", "done", "working", "seen", "idle"})
@@ -76,30 +84,11 @@ def _fdt() -> Any:
     return importlib.import_module("kitty.fast_data_types")
 
 
-def _log_kitty_error(msg: str) -> None:
-    try:
-        importlib.import_module("kitty.utils").log_error(msg)
-    except ImportError:
-        pass
-
-
-def _short_cwd(cwd: str) -> str:
-    if not cwd:
-        return ""
-    path = cwd.rstrip("/") or "/"
-    if path == _HOME or path.startswith(_HOME + "/"):
-        short = "~" + path[len(_HOME) :]
-        parts = short.split("/")
-        return "…/" + "/".join(parts[-2:]) if len(parts) > 3 else short
-    parts = [p for p in path.split("/") if p]
-    return "…/" + "/".join(parts[-2:]) if len(parts) > 2 else path
-
-
 def _session_cwd(panes: Sequence[StatusEntry]) -> str:
     counts: dict[str, int] = {}
     best: dict[str, tuple[tuple[int, int, int, int], str]] = {}
     for idx, pane in enumerate(panes):
-        short = _short_cwd(pane.cwd)
+        short = short_cwd(pane.cwd)
         if not short:
             continue
         counts[short] = counts.get(short, 0) + 1
@@ -228,19 +217,8 @@ def _resolve_term_session(
     open_info = win_by_hc_id.get(addr)
     if open_info and open_info.get("session"):
         return str(open_info["session"])
-    cur = addr
-    visited: set[str] = set()
-    while cur and cur not in visited:
-        visited.add(cur)
-        term = terms_by_addr.get(cur)
-        if term is None:
-            break
-        if sess_label := str((term.get("labels") or {}).get(LABEL_KITTY_SESSION) or ""):
-            return SessionKey(addr_machine(cur), sess_label).display
-        raw_parent = term.get("parent")
-        if not raw_parent:
-            break
-        cur = qualify_address(str(raw_parent), addr_machine(cur))
+    if sess_name := term_session_name(addr, terms_by_addr):
+        return SessionKey(addr_machine(addr), sess_name).display
     return ""
 
 
@@ -266,10 +244,7 @@ def build_status_snapshot(
     session_panes: dict[str, list[StatusEntry]] = {}
     sess_counts: dict[str, dict[str, int]] = {}
 
-    for term in hc_terms:
-        addr = str(term.get("address") or "")
-        if not addr:
-            continue
+    for addr, term in terms_by_addr.items():
         t_state = str(term.get("state") or "")
         is_task = not term.get("rm", True)
         cwd = str((term.get("foreground") or {}).get("cwd") or term.get("cwd") or "")
@@ -411,7 +386,7 @@ def build_status_snapshot(
         sc = sess_counts.get(
             sname, {"live": 0, "running": 0, "failed": 0, "finished": 0}
         )
-        states = list(session_osc.get(sname) or ())
+        states = session_osc.get(sname) or ()
         is_open = sname in open_sessions
         total_live = sc["live"] + sc["running"]
         has_tasks = (sc["failed"] + sc["running"] + sc["finished"]) > 0
@@ -556,7 +531,6 @@ class HerdrEngine:
         self._boot_scheduled = False
         self._shutting_down = False
 
-        self._bound_window_ids: set[int] = set()
         self._pending_tags: dict[int, tuple[SessionKey, str, bool]] = {}
         self._pending_flush_timer: int | None = None
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -570,7 +544,8 @@ class HerdrEngine:
         self._sync_seen_addrs: set[str] = set()
 
         self._save_lock = threading.Lock()
-        self._pending_saves: dict[SessionKey, SessionSnapshot | None] = {}
+        self._save_in_flight = False
+        self._pending_saves: dict[SessionKey, SessionSnapshot] = {}
         self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
         self._autosave_timers: dict[int, int] = {}
         self._save_executor = ThreadPoolExecutor(
@@ -584,6 +559,9 @@ class HerdrEngine:
         self._hub_visibility_gen = 0
         self._pending_hide_fallback_timer: int | None = None
         self._hub_debounce_timer: int | None = None
+        self._gil_pump_timer: int | None = None
+        self._gil_pump_delay = float("inf")
+        self._gil_burst_until = 0.0
         self._last_hub_push_at = 0.0
         self._hub_server_sock: socket.socket | None = None
         self._hub_stop_r: socket.socket | None = None
@@ -604,10 +582,7 @@ class HerdrEngine:
         )
 
     def _listen_on(self) -> str:
-        return str(
-            getattr(self.boss, "listening_on", "")
-            or os.environ.get("KITTY_LISTEN_ON", "")
-        )
+        return str(self.boss.listening_on or os.environ.get("KITTY_LISTEN_ON", ""))
 
     def _wake_main_loop(self) -> None:
         listen_on = self._listen_on()
@@ -616,18 +591,79 @@ class HerdrEngine:
         try:
             wake_kitty_main_loop(listen_on)
         except RECOVERABLE_ERRORS as exc:
-            _log_kitty_error(f"herdr wake failed: {exc}")
+            log_kitty_error(f"herdr wake failed: {exc}")
+
+    def _needs_fast_gil_pump(self) -> bool:
+        if self._shutting_down:
+            return False
+        if self.client.in_flight > 0:
+            return True
+        with self._hub_push_lock:
+            if self._hub_push_in_flight or self._hub_push_pending:
+                return True
+        with self._save_lock:
+            if self._save_in_flight or self._pending_saves:
+                return True
+        with self._hub_clients_lock:
+            if not self._hub_clients:
+                return True
+        if self.is_hub_visible() or self.has_pending_recovery():
+            return True
+        return time.monotonic() < self._gil_burst_until
+
+    def _kick_gil_pump(self, delay: float = _GIL_PUMP_KICK_SECONDS) -> None:
+        if self._shutting_down:
+            return
+        self._gil_burst_until = max(
+            self._gil_burst_until, time.monotonic() + _GIL_PUMP_BURST_SECONDS
+        )
+        if self._gil_pump_timer is not None and self._gil_pump_delay <= delay:
+            return
+        self._schedule_gil_pump(delay)
+
+    def _schedule_gil_pump(self, delay: float) -> None:
+        if self._shutting_down:
+            return
+        with suppress(ImportError, RuntimeError):
+            fdt = _fdt()
+            self._cancel_timer(self._gil_pump_timer)
+            self._gil_pump_delay = delay
+            self._gil_pump_timer = int(
+                fdt.add_timer(self._on_gil_pump_tick, delay, False)
+            )
+
+    def _on_gil_pump_tick(self, _timer_id: int | None = None) -> None:
+        self._gil_pump_timer = None
+        self._gil_pump_delay = float("inf")
+        if self._shutting_down:
+            return
+        fast_before = self._needs_fast_gil_pump()
+        # Kitty's C main loop holds the Python GIL while blocked in poll(), so
+        # briefly releasing it lets hc event, autosave, and Hub socket threads run.
+        time.sleep(
+            _GIL_PUMP_FAST_YIELD_SECONDS
+            if fast_before
+            else _GIL_PUMP_IDLE_YIELD_SECONDS
+        )
+        if self._shutting_down:
+            return
+        next_delay = (
+            _GIL_PUMP_FAST_INTERVAL_SECONDS
+            if self._needs_fast_gil_pump()
+            else _GIL_PUMP_IDLE_INTERVAL_SECONDS
+        )
+        self._schedule_gil_pump(next_delay)
 
     def _status_kitten_path(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "status.py")
 
     def on_load(self, _data: dict[str, Any]) -> None:
         self._mark_startup_hub_window()
-        self._bind_existing_windows()
         if not self._started:
             self._started = True
             self._start_hub_server()
             self.subscriber.start()
+            self._kick_gil_pump()
         if not self._boot_scheduled:
             self._boot_scheduled = True
             self._schedule_timer(0.0, self._on_initial_boot)
@@ -642,19 +678,13 @@ class HerdrEngine:
             try:
                 self.boot(mode)
             except RECOVERABLE_ERRORS as exc:
-                self._show_error(f"herdr-core (boot {mode})", str(exc))
+                self.boss.show_error(f"herdr-core (boot {mode})", str(exc))
         with self._hub_clients_lock:
             has_cached = self._hub_last_frame is not None
         with self._hub_push_lock:
             in_flight = self._hub_push_in_flight
         if not has_cached and not in_flight:
             self.push_hub_snapshot()
-
-    def _show_error(self, title: str, msg: str) -> None:
-        if hasattr(self.boss, "show_error"):
-            self.boss.show_error(title, msg)
-        else:
-            _log_kitty_error(f"{title}: {msg}")
 
     def _schedule_timer(
         self, interval: float, callback: Callable[[int | None], None]
@@ -671,49 +701,37 @@ class HerdrEngine:
                 _fdt().remove_timer(timer_id)
 
     def _bind_window(self, window: Any, key: SessionKey, address: str) -> None:
-        wid = int(window.id)
-        uv = getattr(window, "user_vars", None) or {}
-        if (
-            wid in self._bound_window_ids
-            and uv.get(USER_VAR_HC_SESSION) == key.display
-            and uv.get(USER_VAR_HC_ID) == address
-        ):
-            return
+        uv = window.user_vars
         if uv.get(USER_VAR_HC_SESSION) != key.display:
             window.set_user_var(USER_VAR_HC_SESSION, key.display)
         if uv.get(USER_VAR_HC_ID) != address:
             window.set_user_var(USER_VAR_HC_ID, address)
-        self._bound_window_ids.add(wid)
 
-    def _bind_existing_windows(self) -> None:
-        for tm in getattr(self.boss, "all_tab_managers", ()):
-            for tab in getattr(tm, "tabs", ()):
-                for win in tab:
-                    self._ensure_window_bound(win)
+    def _apply_pending_tag(self, window: Any) -> tuple[SessionKey, str]:
+        key, addr, is_os_window = self._pending_tags.pop(int(window.id))
+        self._bind_window(window, key, addr)
+        if is_os_window:
+            os_wid = int(window.os_window_id)
+            self.note_last_session_os_window(os_wid)
+            self._focus_and_hide_hub(os_wid)
+        tm = self.boss.os_window_map.get(window.os_window_id)
+        if tm is not None:
+            self.schedule_autosave(tm, key_hint=key)
+        return key, addr
 
     def _ensure_window_bound(self, window: Any) -> tuple[SessionKey | None, str | None]:
         if window is None:
             return None, None
-        wid = int(window.id)
-        if wid in self._pending_tags:
-            key, addr, is_os_window = self._pending_tags.pop(wid)
-            self._bind_window(window, key, addr)
-            if is_os_window:
-                os_wid = int(window.os_window_id)
-                self.note_last_session_os_window(os_wid)
-                self._focus_and_hide_hub(os_wid)
-            return key, addr
-        uv = getattr(window, "user_vars", None) or {}
+        if int(window.id) in self._pending_tags:
+            return self._apply_pending_tag(window)
+        uv = window.user_vars
         raw_sess = uv.get(USER_VAR_HC_SESSION)
         raw_id = uv.get(USER_VAR_HC_ID)
         key: SessionKey | None = None
         if raw_sess:
             with suppress(ValueError):
                 key = parse_session_spec(str(raw_sess))
-        addr = str(raw_id) if raw_id else None
-        if key is not None and addr:
-            self._bind_window(window, key, addr)
-        return key, addr
+        return key, str(raw_id) if raw_id else None
 
     def register_pending_tag(
         self,
@@ -737,18 +755,8 @@ class HerdrEngine:
 
     def flush_pending_tags(self) -> None:
         for wid in list(self._pending_tags):
-            win = self.boss.window_id_map.get(wid)
-            if win is None:
-                continue
-            key, addr, is_os_window = self._pending_tags.pop(wid)
-            self._bind_window(win, key, addr)
-            if is_os_window:
-                os_wid = int(win.os_window_id)
-                self.note_last_session_os_window(os_wid)
-                self._focus_and_hide_hub(os_wid)
-            tm = self.boss.os_window_map.get(win.os_window_id)
-            if tm is not None:
-                self.schedule_autosave(tm, key_hint=key)
+            if (win := self.boss.window_id_map.get(wid)) is not None:
+                self._apply_pending_tag(win)
 
     def window_hc_id(self, window: Any) -> str | None:
         _, addr = self._ensure_window_bound(window)
@@ -759,23 +767,23 @@ class HerdrEngine:
         return key
 
     def window_screen_size(self, window: Any) -> tuple[int, int] | None:
-        screen = getattr(window, "screen", None)
-        if screen is None:
+        if window is None or window.screen is None:
             return None
-        return (max(20, int(screen.columns)), max(5, int(screen.lines)))
+        return (
+            max(20, int(window.screen.columns)),
+            max(5, int(window.screen.lines)),
+        )
 
     def is_hub_window(self, window: Any) -> bool:
-        return bool((getattr(window, "user_vars", None) or {}).get(USER_VAR_HC_HUB))
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_HUB))
 
     def is_hub_tm(self, tm: Any) -> bool:
-        if tm is None:
-            return False
-        return any(
-            self.is_hub_window(w) for tab in getattr(tm, "tabs", ()) for w in tab
+        return tm is not None and any(
+            self.is_hub_window(w) for tab in tm.tabs for w in tab
         )
 
     def _find_marked_hub_tm(self) -> Any:
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if self.is_hub_tm(tm):
                 return tm
         return None
@@ -789,17 +797,17 @@ class HerdrEngine:
     def _mark_startup_hub_window(self) -> None:
         if self._find_marked_hub_tm() is not None:
             return
-        for tm in getattr(self.boss, "all_tab_managers", ()):
-            if getattr(tm, "wm_class", None) != HUB_WINDOW_CLASS:
+        for tm in self.boss.all_tab_managers:
+            if tm.wm_class != HUB_WINDOW_CLASS:
                 continue
-            windows = [w for tab in getattr(tm, "tabs", ()) for w in tab]
+            windows = [w for tab in tm.tabs for w in tab]
             if not windows:
                 continue
             # Do not mistake a session OS window that inherited args.cls for Hub.
             if any(
                 int(w.id) in self._pending_tags
-                or (getattr(w, "user_vars", None) or {}).get(USER_VAR_HC_ID)
-                or (getattr(w, "user_vars", None) or {}).get(USER_VAR_HC_SESSION)
+                or w.user_vars.get(USER_VAR_HC_ID)
+                or w.user_vars.get(USER_VAR_HC_SESSION)
                 for w in windows
             ):
                 continue
@@ -810,7 +818,7 @@ class HerdrEngine:
     def tm_session_key(self, tm: Any) -> SessionKey | None:
         if tm is None or self.is_hub_tm(tm):
             return None
-        for tab in getattr(tm, "tabs", ()):
+        for tab in tm.tabs:
             for w in tab:
                 if (key := self.window_session_key(w)) is not None:
                     return key
@@ -820,42 +828,38 @@ class HerdrEngine:
         if (tm := self.boss.os_window_map.get(window.os_window_id)) is not None:
             return tm
         # boss.on_os_window_closed pops os_window_map before calling tm.destroy().
-        tab = window.tabref() if hasattr(window, "tabref") else None
+        tab = window.tabref()
         return tab.tab_manager_ref() if tab is not None else None
 
     def _find_open_session_tm(self, key: SessionKey) -> Any:
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if self.tm_session_key(tm) == key:
                 return tm
         return None
 
     def _open_session_keys(self) -> set[SessionKey]:
         keys: set[SessionKey] = set()
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if (key := self.tm_session_key(tm)) is not None:
                 keys.add(key)
         return keys
 
     def _find_window_by_hc_id(self, hc_id: str) -> Any:
-        for tm in getattr(self.boss, "all_tab_managers", ()):
-            for tab in getattr(tm, "tabs", ()):
+        for tm in self.boss.all_tab_managers:
+            for tab in tm.tabs:
                 for w in tab:
                     if self.window_hc_id(w) == hc_id:
                         return w
         return None
 
     def _is_window_focused(self, window: Any) -> bool:
-        if window is None:
-            return False
-        if getattr(self.boss, "active_window", None) is not window:
+        if window is None or self.boss.active_window is not window:
             return False
         with suppress(ImportError, RuntimeError):
-            fdt = _fdt()
-            if hasattr(fdt, "current_focused_os_window_id"):
-                return int(fdt.current_focused_os_window_id()) == int(
-                    window.os_window_id
-                )
-        return bool(getattr(window, "is_focused", False))
+            return int(_fdt().current_focused_os_window_id()) == int(
+                window.os_window_id
+            )
+        return bool(window.is_focused)
 
     def note_last_session_os_window(self, os_window_id: int) -> None:
         self._last_session_os_wid = os_window_id
@@ -889,6 +893,16 @@ class HerdrEngine:
         if cwd:
             self._window_cwds[int(window.id)] = cwd
 
+    def _hc_terminal_cwd(self, hc_id: str) -> str | None:
+        with suppress(*RECOVERABLE_ERRORS):
+            info = self.client.terminal_get(
+                hc_id, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
+            )
+            fg = info.get("foreground") or {}
+            if cwd := fg.get("cwd") or info.get("cwd"):
+                return str(cwd)
+        return None
+
     def resolve_window_cwd(
         self,
         window: Any,
@@ -902,24 +916,23 @@ class HerdrEngine:
                     cached
                 ):
                     return cached
-                raw_cwd = getattr(window, "cwd_of_child", None)
-                child_cwd = raw_cwd() if callable(raw_cwd) else raw_cwd
-                if child_cwd and os.path.isdir(str(child_cwd)):
-                    return str(child_cwd)
+                # Shells without OSC 7 leave Kitty's child cwd stuck on `hc attach`.
+                if (
+                    (hc_id := self.window_hc_id(window))
+                    and addr_machine(hc_id) is None
+                    and (hc_cwd := self._hc_terminal_cwd(hc_id))
+                    and os.path.isdir(hc_cwd)
+                ):
+                    return hc_cwd
+                if (child_cwd := window.cwd_of_child) and os.path.isdir(child_cwd):
+                    return child_cwd
             if fallback_cwd and os.path.isdir(fallback_cwd):
                 return fallback_cwd
-            return _HOME
+            return HOME
 
         hc_id = self.window_hc_id(window) if window is not None else None
         if hc_id and addr_machine(hc_id) == target_machine:
-            with suppress(*RECOVERABLE_ERRORS):
-                info = self.client.terminal_get(
-                    hc_id, timeout=HerdrClient.REMOTE_CWD_TIMEOUT
-                )
-                fg = info.get("foreground") or {}
-                cwd = fg.get("cwd") or info.get("cwd")
-                if cwd:
-                    return str(cwd)
+            return self._hc_terminal_cwd(hc_id)
         return None
 
     def mark_terminal_seen(
@@ -971,12 +984,10 @@ class HerdrEngine:
             return
         if not focused:
             return
-        if (
-            self.window_session_key(window) is not None
-            or self.tm_session_key(self._window_tm(window)) is not None
-        ):
+        key, hc_id = self._ensure_window_bound(window)
+        if key is not None or self.tm_session_key(self._window_tm(window)) is not None:
             self.note_last_session_os_window(int(window.os_window_id))
-        if hc_id := self.window_hc_id(window):
+        if hc_id:
             self.mark_terminal_seen(hc_id)
 
     def on_program_status_change(self, window: Any, data: dict[str, Any]) -> None:
@@ -993,8 +1004,7 @@ class HerdrEngine:
             if hc_id in self._reopen_seen:
                 self._reopen_seen.discard(hc_id)
                 self._window_had_unseen[wid] = False
-                if hasattr(window, "program_status_seen_by_user"):
-                    window.program_status_seen_by_user()
+                window.program_status_seen_by_user()
                 return
             if self._is_window_focused(window):
                 self.mark_terminal_seen(hc_id)
@@ -1021,12 +1031,12 @@ class HerdrEngine:
 
     def _snapshot_tab_manager(self, tm: Any) -> SessionSnapshot:
         tabs_data: list[TabSnap] = []
-        active_tab = getattr(tm, "active_tab", None)
+        active_tab = tm.active_tab
         active_tab_index = 0
 
-        for tab in getattr(tm, "tabs", ()):
+        for tab in tm.tabs:
             windows_data: list[WindowSnap] = []
-            active_window = getattr(tab, "active_window", None)
+            active_window = tab.active_window
             active_hc_id: str | None = None
 
             for w in tab:
@@ -1043,16 +1053,12 @@ class HerdrEngine:
             if tab is active_tab:
                 active_tab_index = len(tabs_data)
 
-            current_layout_name = (
-                getattr(tab, "_current_layout_name", None) or tab.current_layout.name
-            )
+            current_layout_name = tab._current_layout_name or tab.current_layout.name
             tabs_data.append(
                 {
-                    "title": str(getattr(tab, "name", "") or ""),
+                    "title": str(tab.name or ""),
                     "layout": str(current_layout_name),
-                    "enabled_layouts": [
-                        str(x) for x in (getattr(tab, "enabled_layouts", ()) or ())
-                    ],
+                    "enabled_layouts": [str(x) for x in (tab.enabled_layouts or ())],
                     "layout_state": tab.serialize_layout_state_for_session(),
                     "active_hc_id": active_hc_id,
                     "windows": windows_data,
@@ -1077,7 +1083,7 @@ class HerdrEngine:
         if (
             tm is None
             or tm in self._detaching_tms
-            or getattr(self.boss, "is_quitting", False)
+            or self.boss.is_quitting
             or self._shutting_down
         ):
             return
@@ -1085,7 +1091,7 @@ class HerdrEngine:
         if not reset and os_wid in self._autosave_timers:
             return
         key = key_hint or self.tm_session_key(tm)
-        if key is None:
+        if key is None or key in self._dropped_panes:
             return
 
         self._cancel_autosave_timer(tm)
@@ -1095,9 +1101,10 @@ class HerdrEngine:
             live_tm = self.boss.os_window_map.get(os_wid)
             if (
                 self._shutting_down
-                or getattr(self.boss, "is_quitting", False)
+                or self.boss.is_quitting
                 or live_tm is None
                 or live_tm in self._detaching_tms
+                or key in self._dropped_panes
             ):
                 return
             snap = self._snapshot_tab_manager(live_tm)
@@ -1114,25 +1121,29 @@ class HerdrEngine:
             with self._save_lock:
                 self._pending_saves[key] = full_snap
             self._save_executor.submit(self._flush_saves)
+            self._kick_gil_pump()
 
         tid = self._schedule_timer(_AUTOSAVE_DEBOUNCE_SECONDS, _fire)
         if tid is not None:
             self._autosave_timers[os_wid] = tid
 
     def _flush_saves(self) -> None:
-        while True:
-            with self._save_lock:
-                if not self._pending_saves:
-                    return
-                key, snap = self._pending_saves.popitem()
-            try:
-                if snap is None:
-                    self.store.drop_snapshot(key)
-                else:
+        with self._save_lock:
+            self._save_in_flight = True
+        try:
+            while True:
+                with self._save_lock:
+                    if not self._pending_saves:
+                        return
+                    key, snap = self._pending_saves.popitem()
+                try:
                     self.store.save_snapshot(key, snap)
-            except RECOVERABLE_ERRORS as exc:
-                self._last_saved_layout.pop(key, None)
-                _log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
+                except RECOVERABLE_ERRORS as exc:
+                    self._last_saved_layout.pop(key, None)
+                    log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
+        finally:
+            with self._save_lock:
+                self._save_in_flight = False
 
     def _run_store_sync(self, keys: Iterable[SessionKey], fn: Callable[[], _T]) -> _T:
         with self._save_lock:
@@ -1159,12 +1170,11 @@ class HerdrEngine:
         self._run_store_sync((key,), lambda: self.store.drop_snapshot(key))
 
     def has_pending_recovery(self) -> bool:
-        now = time.monotonic()
-        self._prune_dropped_sessions(now)
+        self._prune_dropped_sessions()
         return bool(self._dropped_panes or self._recently_dropped_sessions)
 
-    def _prune_dropped_sessions(self, now: float | None = None) -> None:
-        ts = time.monotonic() if now is None else now
+    def _prune_dropped_sessions(self) -> None:
+        ts = time.monotonic()
         for key, dropped_at in list(self._recently_dropped_sessions.items()):
             if ts - dropped_at > _DROPPED_SESSION_TTL_SECONDS:
                 self._recently_dropped_sessions.pop(key, None)
@@ -1205,11 +1215,9 @@ class HerdrEngine:
 
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
         wid = int(window.id)
-        hc_id = self.window_hc_id(window)
-        self._bound_window_ids.discard(wid)
+        win_key, hc_id = self._ensure_window_bound(window)
         self._window_had_unseen.pop(wid, None)
         self._window_cwds.pop(wid, None)
-        self._pending_tags.pop(wid, None)
         if hc_id:
             self._reopen_seen.discard(hc_id)
             self._sync_seen_addrs.discard(hc_id)
@@ -1222,7 +1230,7 @@ class HerdrEngine:
         if tm is None or tm in self._detaching_tms:
             return
 
-        key = self.window_session_key(window) or self.tm_session_key(tm)
+        key = win_key or self.tm_session_key(tm)
         if key is None:
             return
 
@@ -1236,16 +1244,14 @@ class HerdrEngine:
             try:
                 self.save_on_detach(tm, key)
             except RECOVERABLE_ERRORS as exc:
-                _log_kitty_error(f"herdr on_close save failed: {exc}")
+                log_kitty_error(f"herdr on_close save failed: {exc}")
             if self.is_hub_visible():
                 self.schedule_hub_push()
             return
 
         if reason == "window" and hc_id:
             other_hc_windows = any(
-                w is not window and self.window_hc_id(w)
-                for t in getattr(tm, "tabs", ())
-                for w in t
+                w is not window and self.window_hc_id(w) for t in tm.tabs for w in t
             )
             if cause == "program_exit" and self._is_stream_loss(key, hc_id):
                 # Preserve pre-drop layout untouched so recovery can reattach or reopen cleanly.
@@ -1263,7 +1269,7 @@ class HerdrEngine:
                 try:
                     self.client.terminal_kill(hc_id, remove=True)
                 except RECOVERABLE_ERRORS as exc:
-                    _log_kitty_error(f"herdr on_close kill failed for {hc_id}: {exc}")
+                    log_kitty_error(f"herdr on_close kill failed for {hc_id}: {exc}")
                 if dropped := self._dropped_panes.get(key):
                     dropped.discard(hc_id)
                     if not dropped:
@@ -1279,7 +1285,7 @@ class HerdrEngine:
                 try:
                     self.drop_snapshot_sync(key)
                 except RECOVERABLE_ERRORS as exc:
-                    _log_kitty_error(
+                    log_kitty_error(
                         f"herdr on_close drop failed for {key.display}: {exc}"
                     )
             if self.is_hub_visible():
@@ -1288,7 +1294,7 @@ class HerdrEngine:
     def on_quit(self, _window: Any, data: dict[str, Any]) -> None:
         if not data.get("confirmed"):
             return
-        for tm in list(getattr(self.boss, "all_tab_managers", ())):
+        for tm in list(self.boss.all_tab_managers):
             if tm in self._detaching_tms:
                 continue
             key = self.tm_session_key(tm)
@@ -1312,6 +1318,9 @@ class HerdrEngine:
         self._pending_hide_fallback_timer = None
         self._cancel_timer(self._pending_flush_timer)
         self._pending_flush_timer = None
+        self._cancel_timer(self._gil_pump_timer)
+        self._gil_pump_timer = None
+        self._gil_pump_delay = float("inf")
 
         self._stop_hub_server()
         self.subscriber.stop()
@@ -1324,38 +1333,30 @@ class HerdrEngine:
         if win is not None:
             if self._is_window_focused(win):
                 return
-            os_wid = int(win.os_window_id)
-            if hasattr(win, "on_bell"):
-                win.on_bell()
-            if hasattr(self.boss, "ring_bell_if_allowed"):
-                self.boss.ring_bell_if_allowed(os_wid)
-            with suppress(ImportError, RuntimeError):
-                fdt = _fdt()
-                if hasattr(fdt, "request_attention"):
-                    fdt.request_attention(os_wid)
-            return
-
-        target_os_wid = self._attention_os_window_id()
-        if hasattr(self.boss, "ring_bell_if_allowed"):
-            self.boss.ring_bell_if_allowed(target_os_wid)
+            win.on_bell()
+            target_os_wid = int(win.os_window_id)
+        else:
+            target_os_wid = self._attention_os_window_id()
+        self.boss.ring_bell_if_allowed(target_os_wid)
         if target_os_wid:
             with suppress(ImportError, RuntimeError):
-                fdt = _fdt()
-                if hasattr(fdt, "request_attention"):
-                    fdt.request_attention(target_os_wid)
+                _fdt().request_attention(target_os_wid)
 
-    def _attention_os_window_id(self) -> int:
+    def _find_last_session_os_window_id(self) -> int | None:
         if self._last_session_os_wid is not None:
             tm = self.boss.os_window_map.get(self._last_session_os_wid)
             if tm is not None and self.tm_session_key(tm) is not None:
                 return int(tm.os_window_id)
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if self.tm_session_key(tm) is not None:
                 return int(tm.os_window_id)
+        return None
+
+    def _attention_os_window_id(self) -> int:
+        if (os_wid := self._find_last_session_os_window_id()) is not None:
+            return os_wid
         hub_tm = self.find_hub_tm()
-        if hub_tm is not None:
-            return int(hub_tm.os_window_id)
-        return 0
+        return int(hub_tm.os_window_id) if hub_tm is not None else 0
 
     def _recovery_key_for_addr(self, addr: str) -> SessionKey | None:
         for key, addrs in self._dropped_panes.items():
@@ -1375,10 +1376,10 @@ class HerdrEngine:
         cwd: str | None = None,
         title: str | None = None,
     ) -> Any:
-        anchor = getattr(tm, "active_window", None)
+        anchor = tm.active_window
         if anchor is None:
-            for tab in getattr(tm, "tabs", ()):
-                anchor = getattr(tab, "active_window", None) or next(iter(tab), None)
+            for tab in tm.tabs:
+                anchor = tab.active_window or next(iter(tab), None)
                 if anchor is not None:
                     break
         return self.launch_hc_window(
@@ -1473,26 +1474,22 @@ class HerdrEngine:
             self.push_hub_snapshot()
         elif hub_dirty and self.is_hub_visible():
             self.schedule_hub_push()
+        self._kick_gil_pump()
 
     def is_hub_visible(self) -> bool:
         hub_tm = self.find_hub_tm()
         if hub_tm is None:
             return False
         with suppress(ImportError, RuntimeError):
-            fdt = _fdt()
-            if hasattr(fdt, "os_window_is_invisible"):
-                return not bool(fdt.os_window_is_invisible(int(hub_tm.os_window_id)))
+            return not bool(_fdt().os_window_is_invisible(int(hub_tm.os_window_id)))
         return self._hub_visible
 
     def _is_hub_focused(self, hub_os_wid: int) -> bool:
         with suppress(ImportError, RuntimeError):
             fdt = _fdt()
-            if hasattr(fdt, "os_window_is_invisible") and fdt.os_window_is_invisible(
-                hub_os_wid
-            ):
+            if fdt.os_window_is_invisible(hub_os_wid):
                 return False
-            if hasattr(fdt, "current_focused_os_window_id"):
-                return int(fdt.current_focused_os_window_id()) == hub_os_wid
+            return int(fdt.current_focused_os_window_id()) == hub_os_wid
         return self._hub_visible
 
     def _hide_hub_window(self, hub_os_wid: int) -> None:
@@ -1513,10 +1510,10 @@ class HerdrEngine:
             _fdt().toggle_os_window_visibility(
                 hub_os_wid, visible=True, move_to_active_screen=True
             )
-        if hasattr(self.boss, "focus_os_window"):
-            self.boss.focus_os_window(hub_os_wid)
+        self.boss.focus_os_window(hub_os_wid)
         sent_cached = self._broadcast_cached_shown() if not was_visible else False
         self.push_hub_snapshot(shown=(not was_visible) and not sent_cached)
+        self._kick_gil_pump()
 
     def _focus_and_hide_hub(self, target_os_wid: int) -> None:
         hub_tm = self.find_hub_tm()
@@ -1525,24 +1522,14 @@ class HerdrEngine:
             fdt = _fdt()
         except ImportError:
             fdt = None
-        if (
-            fdt is not None
-            and getattr(fdt, "current_focused_os_window_id", lambda: 0)()
-            == target_os_wid
-        ):
+        if fdt is not None and int(fdt.current_focused_os_window_id()) == target_os_wid:
             if hub_os_wid:
                 self._hide_hub_window(hub_os_wid)
             return
         is_wayland = False
         with suppress(ImportError):
-            is_wayland = bool(
-                getattr(
-                    importlib.import_module("kitty.constants"),
-                    "is_wayland",
-                    lambda: False,
-                )()
-            )
-        if fdt is not None and is_wayland and hasattr(fdt, "run_with_activation_token"):
+            is_wayland = bool(importlib.import_module("kitty.constants").is_wayland())
+        if fdt is not None and is_wayland:
             hide_gen = self._hub_visibility_gen
             finished = False
 
@@ -1571,8 +1558,7 @@ class HerdrEngine:
                         lambda _tid: _doit(""),
                     )
                 return
-        if hasattr(self.boss, "focus_os_window"):
-            self.boss.focus_os_window(target_os_wid)
+        self.boss.focus_os_window(target_os_wid)
         if hub_os_wid:
             self._hide_hub_window(hub_os_wid)
 
@@ -1581,11 +1567,7 @@ class HerdrEngine:
         kitty_exe = importlib.import_module("kitty.constants").kitty_exe()
         use_panel = False
         with suppress(ImportError, RuntimeError):
-            fdt = _fdt()
-            use_panel = bool(
-                hasattr(fdt, "is_layer_shell_supported")
-                and fdt.is_layer_shell_supported()
-            )
+            use_panel = bool(_fdt().is_layer_shell_supported())
         if use_panel:
             launch_args = [
                 "--type=os-panel",
@@ -1596,14 +1578,14 @@ class HerdrEngine:
                 f"--os-panel=lines={HUB_PANEL_LINES}",
                 f"--os-window-class={HUB_WINDOW_CLASS}",
                 f"--var={USER_VAR_HC_HUB}=1",
-                f"--cwd={_HOME}",
+                f"--cwd={HOME}",
             ]
         else:
             launch_args = [
                 "--type=os-window",
                 f"--os-window-class={HUB_WINDOW_CLASS}",
                 f"--var={USER_VAR_HC_HUB}=1",
-                f"--cwd={_HOME}",
+                f"--cwd={HOME}",
             ]
         opts, _ = launch_mod.parse_launch_args(launch_args)
         win = launch_mod.launch(
@@ -1612,21 +1594,14 @@ class HerdrEngine:
         if win is not None:
             self._hub_visibility_gen += 1
             self._hub_visible = True
-            if hasattr(self.boss, "focus_os_window"):
-                self.boss.focus_os_window(win.os_window_id)
+            self.boss.focus_os_window(win.os_window_id)
             self.push_hub_snapshot(shown=True)
         return win
 
     def focus_last_session_or_hide_hub(self) -> bool:
-        if self._last_session_os_wid is not None:
-            tm = self.boss.os_window_map.get(self._last_session_os_wid)
-            if tm is not None and self.tm_session_key(tm) is not None:
-                self._focus_and_hide_hub(int(tm.os_window_id))
-                return True
-        for tm in getattr(self.boss, "all_tab_managers", ()):
-            if self.tm_session_key(tm) is not None:
-                self._focus_and_hide_hub(int(tm.os_window_id))
-                return True
+        if (os_wid := self._find_last_session_os_window_id()) is not None:
+            self._focus_and_hide_hub(os_wid)
+            return True
         hub_tm = self.find_hub_tm()
         if hub_tm is not None:
             self._hide_hub_window(int(hub_tm.os_window_id))
@@ -1639,7 +1614,7 @@ class HerdrEngine:
             if toggle and self._is_hub_focused(hub_os_wid):
                 self.focus_last_session_or_hide_hub()
                 return
-            active_tm = getattr(self.boss, "active_tab_manager", None)
+            active_tm = self.boss.active_tab_manager
             if active_tm is not None and self.tm_session_key(active_tm) is not None:
                 self.note_last_session_os_window(int(active_tm.os_window_id))
             self._show_hub_window(hub_os_wid)
@@ -1648,15 +1623,9 @@ class HerdrEngine:
 
     def _pick_best_detached_local_session(self) -> SessionKey | None:
         try:
-            listing = self.client.terminal_list(include_finished=True)
+            terms_by_addr = self.client.terminals_by_addr(include_finished=True)
         except RECOVERABLE_ERRORS:
             return None
-        terms = listing.get("terminals") or []
-        terms_by_addr = {
-            str(t["address"]): t
-            for t in terms
-            if isinstance(t, dict) and t.get("address")
-        }
         try:
             local_snaps = self.store.get_all_snapshots(on=None)
         except RECOVERABLE_ERRORS:
@@ -1668,12 +1637,9 @@ class HerdrEngine:
                 continue
             if term.get("state") != "live" and term.get("rm", True):
                 continue
-            sess_display = _resolve_term_session(addr, terms_by_addr, {})
-            if not sess_display or ":" in sess_display:
+            if not (sess_name := term_session_name(addr, terms_by_addr)):
                 continue
-            cand = candidates.setdefault(
-                sess_display, {"urgent": False, "fallback_ms": 0}
-            )
+            cand = candidates.setdefault(sess_name, {"urgent": False, "fallback_ms": 0})
             root = term.get("status")
             is_urgent_osc = (
                 term.get("state") == "live"
@@ -1716,17 +1682,10 @@ class HerdrEngine:
         if mode != "session":
             raise ValueError(f"Unsupported boot mode: {mode!r}")
 
-        if self._last_session_os_wid is not None:
-            tm = self.boss.os_window_map.get(self._last_session_os_wid)
-            if tm is not None and self.tm_session_key(tm) is not None:
-                self._focus_and_hide_hub(int(tm.os_window_id))
-                return
-        for tm in getattr(self.boss, "all_tab_managers", ()):
-            if self.tm_session_key(tm) is not None:
-                os_wid = int(tm.os_window_id)
-                self.note_last_session_os_window(os_wid)
-                self._focus_and_hide_hub(os_wid)
-                return
+        if (os_wid := self._find_last_session_os_window_id()) is not None:
+            self.note_last_session_os_window(os_wid)
+            self._focus_and_hide_hub(os_wid)
+            return
 
         if (best := self._pick_best_detached_local_session()) is not None:
             self.open_session(best, hide_hub=True)
@@ -1761,12 +1720,7 @@ class HerdrEngine:
             launch_args.append(f"--cwd={cwd}")
 
         opts, _ = launch_mod.parse_launch_args(launch_args)
-        hc_bin = find_hc_binary()
-        cmd = (
-            make_task_viewer_cmd(hc_bin, hc_id)
-            if is_task
-            else [hc_bin, "attach", "--history", str(history_lines()), hc_id]
-        )
+        cmd = make_pane_cmd(find_hc_binary(), hc_id, is_task=is_task)
         win = launch_mod.launch(
             self.boss,
             opts,
@@ -1797,10 +1751,6 @@ class HerdrEngine:
         self._reopen_seen.update(seen_hc_ids)
         os_window_id = int(self.boss.add_os_window(session))
         self.note_last_session_os_window(os_window_id)
-        if (tm := self.boss.os_window_map.get(os_window_id)) is not None:
-            for tab in getattr(tm, "tabs", ()):
-                for w in tab:
-                    self._ensure_window_bound(w)
         if hide_hub:
             self._focus_and_hide_hub(os_window_id)
         return os_window_id
@@ -1819,7 +1769,7 @@ class HerdrEngine:
             tm = self.boss.os_window_map.get(self._last_session_os_wid)
             if (k := self.tm_session_key(tm)) is not None and k.machine == machine:
                 return k
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if (k := self.tm_session_key(tm)) is not None and k.machine == machine:
                 return k
         return self.pick_new_session_key(machine)
@@ -1847,7 +1797,7 @@ class HerdrEngine:
             if tm is None:
                 return
         os_wid = int(tm.os_window_id)
-        for tab in getattr(tm, "tabs", ()):
+        for tab in tm.tabs:
             for w in tab:
                 if self.window_hc_id(w) == hc_id:
                     self.boss.set_active_window(w.id, switch_os_window_if_needed=False)
@@ -1861,32 +1811,28 @@ class HerdrEngine:
         self._focus_and_hide_hub(os_wid)
 
     def remove_terminal(self, hc_id: str) -> None:
-        for tm in list(getattr(self.boss, "all_tab_managers", ())):
-            for tab in list(getattr(tm, "tabs", ())):
+        for tm in list(self.boss.all_tab_managers):
+            for tab in list(tm.tabs):
                 for w in list(tab):
                     if self.window_hc_id(w) == hc_id:
                         self.boss.mark_window_for_close(w)
         self.client.terminal_kill(hc_id, remove=True)
-        self.client.terminal_rm(hc_id)
 
     def rename_session(self, old_key: SessionKey, new_name: str) -> SessionKey:
+        new_key = SessionKey(old_key.machine, validate_session_name(new_name))
+        if new_key == old_key:
+            return old_key
         open_tm = self._find_open_session_tm(old_key)
         if open_tm is not None:
             self._cancel_autosave_timer(open_tm)
-        cleaned = new_name.strip()
-        keys: tuple[SessionKey, ...] = (
-            (old_key, SessionKey(old_key.machine, cleaned))
-            if cleaned and cleaned != old_key.name
-            else (old_key,)
-        )
         open_keys = self._open_session_keys()
-        new_key = self._run_store_sync(
-            keys,
-            lambda: self.store.rename(old_key, new_name, open_sessions=open_keys),
+        self._run_store_sync(
+            (old_key, new_key),
+            lambda: self.store.rename(old_key, new_key.name, open_sessions=open_keys),
         )
         self._last_saved_layout.pop(old_key, None)
-        if open_tm is not None and new_key != old_key:
-            for tab in getattr(open_tm, "tabs", ()):
+        if open_tm is not None:
+            for tab in open_tm.tabs:
                 for w in tab:
                     if self.window_session_key(w) == old_key:
                         w.set_user_var(USER_VAR_HC_SESSION, new_key.display)
@@ -1934,7 +1880,7 @@ class HerdrEngine:
         )
         key = self.tm_session_key(tm)
         if key is None:
-            self._show_error(
+            self.boss.show_error(
                 "herdr-core run",
                 "Current Kitty OS window is not attached to a herdr-core session.",
             )
@@ -1964,7 +1910,7 @@ class HerdrEngine:
                     title=cmd_line[:40],
                 )
             except RECOVERABLE_ERRORS as exc:
-                self._show_error("herdr-core (run)", str(exc))
+                self.boss.show_error("herdr-core (run)", str(exc))
 
         if cmd_parts:
             _run_line(" ".join(cmd_parts))
@@ -1979,16 +1925,13 @@ class HerdrEngine:
             window_title=f"Run herdr-core command ({key.machine or 'local'})",
         )
 
-    def quit_daemon(self) -> None:
-        self.boss.quit()
-
     def handle_hub_action(self, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         if action == "back":
             self.focus_last_session_or_hide_hub()
             return
         if action == "quit_daemon":
-            self.quit_daemon()
+            self.boss.quit()
             return
         if action == "refresh":
             self.push_hub_snapshot()
@@ -2036,17 +1979,13 @@ class HerdrEngine:
     def _collect_kitty_windows(self) -> tuple[set[str], dict[str, dict[str, Any]]]:
         open_sessions: set[str] = set()
         win_by_hc_id: dict[str, dict[str, Any]] = {}
-        for tm in getattr(self.boss, "all_tab_managers", ()):
+        for tm in self.boss.all_tab_managers:
             if self.is_hub_tm(tm):
                 continue
             os_sess = ""
-            for tab in getattr(tm, "tabs", ()):
-                tab_title = str(
-                    getattr(tab, "title", None) or getattr(tab, "name", "") or ""
-                )
+            for tab in tm.tabs:
+                tab_title = str(tab.title or tab.name or "")
                 for win in tab:
-                    if self.is_hub_window(win):
-                        continue
                     key, hc_id = self._ensure_window_bound(win)
                     hc_sess = key.display if key is not None else ""
                     os_sess = os_sess or hc_sess
@@ -2054,7 +1993,7 @@ class HerdrEngine:
                         win_by_hc_id[hc_id] = {
                             "window_id": int(win.id),
                             "tab_title": tab_title,
-                            "window_title": str(getattr(win, "title", "") or ""),
+                            "window_title": str(win.title or ""),
                             "session": hc_sess,
                             "focused": self._is_window_focused(win),
                         }
@@ -2130,6 +2069,37 @@ class HerdrEngine:
                     client.close()
             self._hub_clients.clear()
 
+    def _accept_pending_hub_clients(
+        self, *, send_cached: bool = True, notify: bool = False
+    ) -> int:
+        server = self._hub_server_sock
+        if server is None or self._shutting_down:
+            return 0
+        accepted = 0
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                break
+            conn.settimeout(_HUB_CLIENT_SEND_TIMEOUT_SECONDS)
+            # Send cached frame under the same lock as _broadcast_frame so
+            # concurrent stream writes cannot interleave mid-JSON line.
+            with self._hub_clients_lock:
+                cached = self._hub_last_frame
+                if (
+                    send_cached
+                    and cached is not None
+                    and not self._send_to_client(conn, cached)
+                ):
+                    continue
+                self._hub_clients.append(conn)
+            accepted += 1
+            if notify:
+                with self._hub_push_lock:
+                    self._hub_client_connected = True
+                self.subscriber.wake()
+        return accepted
+
     def _accept_loop(self) -> None:
         server = self._hub_server_sock
         stop_r = self._hub_stop_r
@@ -2142,26 +2112,7 @@ class HerdrEngine:
                 for key, _ in sel.select():
                     if key.data == "stop":
                         return
-                    while True:
-                        try:
-                            conn, _ = server.accept()
-                        except BlockingIOError:
-                            break
-                        except OSError:
-                            return
-                        conn.settimeout(_HUB_CLIENT_SEND_TIMEOUT_SECONDS)
-                        # Send cached frame under the same lock as _broadcast_frame so
-                        # concurrent stream writes cannot interleave mid-JSON line.
-                        with self._hub_clients_lock:
-                            cached = self._hub_last_frame
-                            if cached is not None and not self._send_to_client(
-                                conn, cached
-                            ):
-                                continue
-                            self._hub_clients.append(conn)
-                        with self._hub_push_lock:
-                            self._hub_client_connected = True
-                        self.subscriber.wake()
+                    self._accept_pending_hub_clients(send_cached=True, notify=True)
 
     def _consume_hub_immediate_push(self) -> bool:
         with self._hub_push_lock:
@@ -2180,33 +2131,31 @@ class HerdrEngine:
             return False
         return True
 
+    def _send_frame_locked(self, frame: bytes) -> None:
+        self._hub_last_frame = frame
+        dead: list[socket.socket] = []
+        for conn in self._hub_clients:
+            if not self._send_to_client(conn, frame):
+                dead.append(conn)
+        for conn in dead:
+            self._hub_clients.remove(conn)
+
     def _broadcast_frame(
         self, frame: bytes, *, snapshot: StatusSnapshot | None = None
     ) -> None:
+        self._accept_pending_hub_clients(send_cached=False)
         with self._hub_clients_lock:
-            self._hub_last_frame = frame
             if snapshot is not None:
                 self._hub_last_snapshot = snapshot
-            dead: list[socket.socket] = []
-            for conn in self._hub_clients:
-                if not self._send_to_client(conn, frame):
-                    dead.append(conn)
-            for conn in dead:
-                self._hub_clients.remove(conn)
+            self._send_frame_locked(frame)
 
     def _broadcast_cached_shown(self) -> bool:
+        self._accept_pending_hub_clients(send_cached=False)
         with self._hub_clients_lock:
             snap = self._hub_last_snapshot
             if snap is None:
                 return False
-            frame = encode_hub_message(snap, shown=True)
-            self._hub_last_frame = frame
-            dead: list[socket.socket] = []
-            for conn in self._hub_clients:
-                if not self._send_to_client(conn, frame):
-                    dead.append(conn)
-            for conn in dead:
-                self._hub_clients.remove(conn)
+            self._send_frame_locked(encode_hub_message(snap, shown=True))
             return True
 
     def schedule_hub_push(self) -> None:
@@ -2234,6 +2183,7 @@ class HerdrEngine:
                 self._hub_push_shown = True
             if self._hub_push_in_flight:
                 self._hub_push_pending = True
+                self._kick_gil_pump()
                 return
             self._hub_push_in_flight = True
             use_shown = self._hub_push_shown
@@ -2242,6 +2192,7 @@ class HerdrEngine:
         self._hub_push_executor.submit(
             self._hub_push_worker, open_sessions, win_by_hc_id, use_shown
         )
+        self._kick_gil_pump()
 
     def _fetch_and_broadcast(
         self,

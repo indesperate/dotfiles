@@ -12,6 +12,7 @@ from .common import (
     qualify_address,
     snapshot_layout_payload,
     strip_machine_prefix,
+    validate_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
 
@@ -122,16 +123,14 @@ class WorkspaceStore:
 
         self._mutate_sessions_map(_drop, on=key.machine)
 
-    def live_addresses(
+    def _session_addresses(
         self,
         key: SessionKey,
-        *,
-        live_by_addr: dict[str, dict[str, Any]] | None = None,
+        terms_by_addr: dict[str, dict[str, Any]],
     ) -> list[str]:
-        live = self.client.terminals_by_addr() if live_by_addr is None else live_by_addr
         return [
             a
-            for a, info in live.items()
+            for a, info in terms_by_addr.items()
             if addr_machine(a) == key.machine
             and (info.get("labels") or {}).get(LABEL_KITTY_SESSION) == key.name
         ]
@@ -143,12 +142,7 @@ class WorkspaceStore:
         *,
         open_sessions: set[SessionKey] | None = None,
     ) -> SessionKey:
-        cleaned = new_name.strip()
-        if not cleaned or ":" in cleaned or "\n" in cleaned or "\r" in cleaned:
-            raise ValueError(
-                f"Invalid session name {new_name!r}: cannot be empty or contain ':'."
-            )
-        new_key = SessionKey(old_key.machine, cleaned)
+        new_key = SessionKey(old_key.machine, validate_session_name(new_name))
         if new_key == old_key:
             return new_key
 
@@ -156,7 +150,7 @@ class WorkspaceStore:
             raise ValueError(f"Session {new_key.display!r} already exists.")
 
         all_terms = self.client.terminals_by_addr(include_finished=True)
-        if self.live_addresses(new_key, live_by_addr=all_terms):
+        if self._session_addresses(new_key, all_terms):
             raise ValueError(f"Session {new_key.display!r} already exists.")
 
         def _move(sessions: dict[str, SessionSnapshot]) -> bool:
@@ -167,7 +161,7 @@ class WorkspaceStore:
 
         self._mutate_sessions_map(_move, on=old_key.machine)
 
-        for addr in self.live_addresses(old_key, live_by_addr=all_terms):
+        for addr in self._session_addresses(old_key, all_terms):
             self.client.terminal_label(addr, {LABEL_KITTY_SESSION: new_key.name})
         return new_key
 
@@ -175,13 +169,12 @@ class WorkspaceStore:
         snap = self.get_snapshot(key)
         all_terms = self.client.terminals_by_addr(include_finished=True)
         handled: set[str] = set()
-        for addr in self.live_addresses(key, live_by_addr=all_terms):
+        for addr in self._session_addresses(key, all_terms):
             if all_terms[addr].get("state") == "live":
-                if self.client.terminal_kill(addr, remove=True):
-                    handled.add(addr)
+                self.client.terminal_kill(addr, remove=True)
             else:
                 self.client.terminal_rm(addr)
-                handled.add(addr)
+            handled.add(addr)
         if snap is not None:
             for tab in snap["tabs"]:
                 for w in tab["windows"]:

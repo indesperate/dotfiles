@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from .common import RECOVERABLE_ERRORS, decode_hub_action
+from .common import RECOVERABLE_ERRORS, decode_hub_action, log_kitty_error
 from .engine import get_engine
 
 if TYPE_CHECKING:
@@ -39,7 +39,7 @@ def main(_args: list[str]) -> str | None:
 def handle_result(
     args: list[str], _answer: str | None, target_window_id: int, boss: Any
 ) -> None:
-    cmd_args = args[1:] if len(args) > 1 else []
+    cmd_args = args[1:]
     cmd = cmd_args[0] if cmd_args else ""
     engine = get_engine(boss)
 
@@ -53,30 +53,22 @@ def handle_result(
         try:
             engine.engine_tick()
         except RECOVERABLE_ERRORS as exc:
-            try:
-                importlib.import_module("kitty.utils").log_error(
-                    f"herdr engine-tick failed: {exc}"
-                )
-            except ImportError:
-                pass
-        return
-
-    if cmd not in ("boot", "hub", "hub-toggle", "run"):
-        boss.show_error(
-            "launch_wrapper.py",
-            "Expected command: boot, hub, hub-toggle, run, engine-tick, or hub-action.",
-        )
+            log_kitty_error(f"herdr engine-tick failed: {exc}")
         return
 
     try:
         if cmd == "boot":
-            mode = cmd_args[1] if len(cmd_args) > 1 else "session"
-            engine.boot(mode)
+            engine.boot(cmd_args[1] if len(cmd_args) > 1 else "session")
         elif cmd == "hub":
             engine.toggle_hub(toggle=False)
         elif cmd == "hub-toggle":
             engine.toggle_hub(toggle=True)
-        else:
+        elif cmd == "run":
             engine.run_task(target_window_id, cmd_args[1:])
+        else:
+            boss.show_error(
+                "launch_wrapper.py",
+                "Expected command: boot, hub, hub-toggle, run, engine-tick, or hub-action.",
+            )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))

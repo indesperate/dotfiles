@@ -3,11 +3,13 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import os
 import secrets
 import subprocess
 from contextlib import suppress
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
+HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
 SESSION_WINDOW_CLASS = "kitty-herdr"
 HUB_WINDOW_CLASS = "kitty-herdr-hub"
@@ -134,20 +136,48 @@ def random_session_name() -> str:
     return f"{secrets.choice(_ADJECTIVES)}-{secrets.choice(_NOUNS)}"
 
 
+def validate_session_name(raw: str) -> str:
+    name = raw.strip()
+    if not name or ":" in name or "\n" in name or "\r" in name:
+        raise ValueError(
+            f"Invalid session name {raw!r}: cannot be empty or contain ':'."
+        )
+    return name
+
+
 def parse_session_spec(raw: str) -> SessionKey:
     text = raw.strip()
     if ":" in text:
         mach_part, _, sess_part = text.partition(":")
         machine = mach_part.strip() or None
-        name = sess_part.strip()
+        name_part = sess_part
     else:
         machine = None
-        name = text
-    if not name or ":" in name or "\n" in name or "\r" in name:
+        name_part = text
+    try:
+        name = validate_session_name(name_part)
+    except ValueError as exc:
         raise ValueError(
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
-        )
+        ) from exc
     return SessionKey(machine, name)
+
+
+def short_cwd(cwd: str) -> str:
+    if not cwd:
+        return ""
+    path = cwd.rstrip("/") or "/"
+    if path == HOME or path.startswith(HOME + "/"):
+        short = "~" + path[len(HOME) :]
+        parts = short.split("/")
+        return "…/" + "/".join(parts[-2:]) if len(parts) > 3 else short
+    parts = [p for p in path.split("/") if p]
+    return "…/" + "/".join(parts[-2:]) if len(parts) > 2 else path
+
+
+def log_kitty_error(msg: str) -> None:
+    with suppress(ImportError):
+        importlib.import_module("kitty.utils").log_error(msg)
 
 
 def addr_machine(address: str) -> str | None:
@@ -168,6 +198,25 @@ def qualify_address(address: str, machine: str | None) -> str:
     return address
 
 
+def term_session_name(
+    addr: str, terms_by_addr: dict[str, dict[str, Any]]
+) -> str | None:
+    cur = addr
+    visited: set[str] = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        info = terms_by_addr.get(cur)
+        if info is None:
+            break
+        if name := str((info.get("labels") or {}).get(LABEL_KITTY_SESSION) or ""):
+            return name
+        raw_parent = info.get("parent")
+        if not raw_parent:
+            break
+        cur = qualify_address(str(raw_parent), addr_machine(cur))
+    return None
+
+
 def term_status_token(term: dict[str, Any]) -> tuple[int, int]:
     raw_turn = term.get("turn")
     raw_ms = term.get("status_ms")
@@ -181,9 +230,9 @@ def hc_term_osc_records(
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     root = term.get("status")
-    if isinstance(root, dict) and root.get("state"):
+    if isinstance(root, dict) and (state := str(root.get("state") or "")):
         rec: dict[str, Any] = {"id": "", **root}
-        if root_seen and str(root.get("state") or "") in OSC_UNSEEN_STATES:
+        if root_seen and state in OSC_UNSEEN_STATES:
             rec["seen"] = True
         records.append(rec)
     raw_sub = term.get("records")
@@ -229,6 +278,7 @@ def status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
     counts = tuple(
         (str(pair[0]), int(pair[1])) for pair in raw_counts if len(pair) >= 2
     )
+    raw_kind = raw.get("kind")
     raw_prog = raw.get("progress")
     raw_wid = raw.get("window_id")
     raw_exit = raw.get("exit_code")
@@ -237,7 +287,7 @@ def status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
         section=str(raw["section"]),
         state=str(raw["state"]),
         group=str(raw.get("group") or ""),
-        kind=str(raw["kind"]) if raw.get("kind") is not None else None,
+        kind=str(raw_kind) if raw_kind is not None else None,
         progress=int(raw_prog) if raw_prog is not None else None,
         app=str(raw.get("app") or ""),
         record_id=str(raw.get("record_id") or ""),
@@ -325,3 +375,9 @@ def make_task_viewer_cmd(hc_bin: str, address: str) -> list[str]:
         str(history_lines()),
         address,
     ]
+
+
+def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
+    if is_task:
+        return make_task_viewer_cmd(hc_bin, address)
+    return [hc_bin, "attach", "--history", str(history_lines()), address]

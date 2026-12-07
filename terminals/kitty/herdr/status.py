@@ -40,17 +40,25 @@ from herdr.common import (
     hub_socket_address,
     parse_session_spec,
     random_session_name,
+    short_cwd,
+    validate_session_name,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_HOME = os.path.expanduser("~")
 _HUB_STREAM_LIMIT = 4 * 1024 * 1024
 _RECONNECT_INITIAL_SECONDS = 0.02
 _RECONNECT_MAX_SECONDS = 1.0
 _INITIAL_REFRESH_WAIT_SECONDS = 0.12
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
+_NORMAL_MOVE_DELTAS: dict[str, int] = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
+_KEY_MOVE_DELTAS: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("down", "j"), 1),
+    (("up", "k"), -1),
+    (("g",), -10_000),
+    (("shift+g",), 10_000),
+)
 
 _OSC_STYLE: dict[str, tuple[str, str, bool]] = {
     "blocked": ("\uf071", "yellow", True),
@@ -114,6 +122,11 @@ class _VisibleRow(NamedTuple):
     expanded: bool = False
     child_count: int = 0
     parent_cwd: str = ""
+    direct_match: bool = True
+
+
+def _is_task_entry(entry: StatusEntry) -> bool:
+    return entry.section == "task" or (entry.section == "pane" and entry.kind == "task")
 
 
 def _char_width(ch: str) -> int:
@@ -149,18 +162,6 @@ def _truncate(text: str, max_cols: int) -> str:
     if max_cols == 1:
         return "…"
     return clean[: _truncate_index(clean, max_cols - 1)] + "…"
-
-
-def _short_cwd(cwd: str) -> str:
-    if not cwd:
-        return ""
-    path = cwd.rstrip("/") or "/"
-    if path == _HOME or path.startswith(_HOME + "/"):
-        short = "~" + path[len(_HOME) :]
-        parts = short.split("/")
-        return "…/" + "/".join(parts[-2:]) if len(parts) > 3 else short
-    parts = [p for p in path.split("/") if p]
-    return "…/" + "/".join(parts[-2:]) if len(parts) > 2 else path
 
 
 def matches_filter(query: str, *fields: str) -> bool:
@@ -253,7 +254,9 @@ def _build_visible_rows(
             continue
 
         m_direct = _entry_matches_filter(entry, query, machine_name=entry.title)
-        matched_sessions: list[tuple[StatusEntry, list[StatusEntry], bool]] = []
+        matched_sessions: list[
+            tuple[StatusEntry, list[StatusEntry], bool, int, bool]
+        ] = []
         for s_entry in sess_rows:
             panes = snapshot.session_panes.get(s_entry.session) or []
             s_direct = _entry_matches_filter(s_entry, query, machine_name=entry.title)
@@ -263,11 +266,19 @@ def _build_visible_rows(
                 if _entry_matches_filter(p, query, machine_name=entry.title)
             ]
             if matched_panes:
-                matched_sessions.append((s_entry, matched_panes, True))
+                matched_sessions.append(
+                    (s_entry, matched_panes, True, len(matched_panes), s_direct)
+                )
             elif m_direct or s_direct:
                 s_expanded = s_entry.session in expanded_sessions and bool(panes)
                 matched_sessions.append(
-                    (s_entry, panes if s_expanded else [], s_expanded)
+                    (
+                        s_entry,
+                        panes if s_expanded else [],
+                        s_expanded,
+                        len(panes),
+                        s_direct,
+                    )
                 )
 
         if m_direct or matched_sessions:
@@ -277,18 +288,23 @@ def _build_visible_rows(
                     entry=entry,
                     expanded=m_expanded,
                     child_count=len(matched_sessions),
+                    direct_match=m_direct,
                 )
             )
-            for s_entry, visible_panes, s_expanded in matched_sessions:
-                all_panes = snapshot.session_panes.get(s_entry.session) or []
+            for (
+                s_entry,
+                visible_panes,
+                s_expanded,
+                child_count,
+                s_direct,
+            ) in matched_sessions:
                 rows.append(
                     _VisibleRow(
                         entry=s_entry,
                         parent_key=entry.key,
                         expanded=s_expanded,
-                        child_count=len(visible_panes)
-                        if s_expanded
-                        else len(all_panes),
+                        child_count=child_count,
+                        direct_match=s_direct,
                     )
                 )
                 if s_expanded:
@@ -338,9 +354,7 @@ def _action_for_entry(entry: StatusEntry) -> dict[str, Any] | None:
     if entry.window_id is not None:
         return {"action": "focus", "window_id": entry.window_id}
     if entry.section in ("task", "osc", "pane") and entry.hc_id:
-        is_task = entry.section == "task" or (
-            entry.section == "pane" and entry.kind == "task"
-        )
+        is_task = _is_task_entry(entry)
         return {
             "action": "attach",
             "hc_id": entry.hc_id,
@@ -435,7 +449,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
             segs.append((f"  ({row.child_count})", "gray", False))
         elif entry.title:
             segs.append(("  " + entry.title, "gray", False))
-        if short_dir := _short_cwd(entry.cwd):
+        if short_dir := short_cwd(entry.cwd):
             segs.append(("  " + short_dir, "gray", False))
         return _render_segments(segs, cols, selected=selected)
 
@@ -461,8 +475,8 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         )
         if entry.kind == "task" and entry.state == "failed":
             segs.append((f"  failed({entry.exit_code})", "red", True))
-        short_dir = _short_cwd(entry.cwd)
-        parent_short = _short_cwd(row.parent_cwd)
+        short_dir = short_cwd(entry.cwd)
+        parent_short = short_cwd(row.parent_cwd)
         if (
             short_dir
             and short_dir != parent_short
@@ -499,7 +513,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         if not entry.record_id:
             if pill := _session_pill(entry.session, is_open=entry.is_open):
                 segs.append(pill)
-            if short_dir := _short_cwd(entry.cwd):
+            if short_dir := short_cwd(entry.cwd):
                 segs.append(("  " + short_dir, "gray", False))
         return _render_segments(segs, cols, selected=selected)
 
@@ -514,7 +528,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         segs.append((f"  failed({entry.exit_code})", "red", True))
     if pill := _session_pill(entry.session, is_open=entry.is_open):
         segs.append(pill)
-    if short_dir := _short_cwd(entry.cwd):
+    if short_dir := short_cwd(entry.cwd):
         segs.append(("  " + short_dir, "gray", False))
     return _render_segments(segs, cols, selected=selected)
 
@@ -577,6 +591,7 @@ class _StatusHandler(_BaseHandler):
         self.pending_rename: SessionKey | None = None
         self._closing = False
         self._has_snapshot = False
+        self._pending_urgent_snap = False
         self._action_in_flight = False
         self._reader_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
@@ -679,7 +694,9 @@ class _StatusHandler(_BaseHandler):
                 return True
         return False
 
-    def _rebuild_visible(self, *, preserve_key: str | None = None) -> None:
+    def _rebuild_visible(
+        self, *, preserve_key: str | None = None, snap_filter: bool = False
+    ) -> None:
         target_key = preserve_key
         if target_key is None:
             prev = self._current_entry()
@@ -692,10 +709,13 @@ class _StatusHandler(_BaseHandler):
         )
         rows = self.visible_rows
         found = target_key is not None and self._select_key(target_key)
-        if not found and self.filter_text:
-            self.selected_idx = 0
-            self.scroll_offset = 0
-        else:
+        if self.filter_text.strip() and rows:
+            if not found or (snap_filter and not rows[self.selected_idx].direct_match):
+                self.selected_idx = next(
+                    (idx for idx, r in enumerate(rows) if r.direct_match), 0
+                )
+                self.scroll_offset = 0
+        elif not found:
             self.selected_idx = (
                 max(0, min(self.selected_idx, len(rows) - 1)) if rows else 0
             )
@@ -704,9 +724,10 @@ class _StatusHandler(_BaseHandler):
         self._rebuild_visible(preserve_key=key)
         self._draw()
 
-    def _reset_transient_state(self) -> None:
+    def _reset_transient_state(self, *, clear_filter: bool = True) -> None:
         self.mode = "normal"
-        self.filter_text = ""
+        if clear_filter:
+            self.filter_text = ""
         self.input_text = ""
         self.input_error = ""
         self.new_machine = None
@@ -724,12 +745,17 @@ class _StatusHandler(_BaseHandler):
         if shown:
             self._reset_transient_state()
             self.status_note = ""
+            self._pending_urgent_snap = True
         self._rebuild_visible()
-        if shown and self.visible_rows:
-            first = self.visible_rows[0].entry
-            if first.group == "NEEDS ATTENTION" and not first.seen:
-                self.selected_idx = 0
-                self.scroll_offset = 0
+        if self._pending_urgent_snap:
+            if self.visible_rows:
+                first = self.visible_rows[0].entry
+                if first.group == "NEEDS ATTENTION" and not first.seen:
+                    self.selected_idx = 0
+                    self.scroll_offset = 0
+                    self._pending_urgent_snap = False
+            if not shown:
+                self._pending_urgent_snap = False
         self._draw()
 
     def _finish_action(
@@ -740,7 +766,7 @@ class _StatusHandler(_BaseHandler):
         if self._closing:
             return
         if err or ok_note or track_busy:
-            self.status_note = err if err else ok_note
+            self.status_note = err or ok_note
             self._draw()
 
     def _run_action(
@@ -752,9 +778,9 @@ class _StatusHandler(_BaseHandler):
     ) -> None:
         action = payload.get("action")
         is_urgent = action in _URGENT_ACTIONS
-        if not is_urgent and self._action_in_flight:
-            return
         if not is_urgent:
+            if self._action_in_flight:
+                return
             self._action_in_flight = True
         if action == "back":
             self._reset_transient_state()
@@ -787,24 +813,16 @@ class _StatusHandler(_BaseHandler):
     def on_interrupt(self) -> None:
         if self.mode != "normal":
             self._cancel_mode()
-        elif self.filter_text:
-            self.filter_text = ""
-            self._rebuild_visible()
-            self._draw()
         else:
-            self._run_action({"action": "back"})
+            self._on_escape_normal()
 
     def on_eot(self) -> None:
         self._run_action({"action": "back"})
 
     def _cancel_mode(self) -> None:
         was_filter = self.mode == "filter"
-        self.mode = "normal"
-        self.input_text = self.input_error = ""
-        self.new_machine = None
-        self.pending_rm = self.pending_rename = None
+        self._reset_transient_state(clear_filter=was_filter)
         if was_filter:
-            self.filter_text = ""
             self._rebuild_visible()
         self._draw()
 
@@ -851,16 +869,15 @@ class _StatusHandler(_BaseHandler):
         self._draw()
 
     def _submit_input(self) -> None:
-        raw = self.input_text.strip()
-        if not raw or ":" in raw or "\n" in raw or "\r" in raw:
+        try:
+            name = validate_session_name(self.input_text)
+        except ValueError:
             self.input_error = "Invalid session name: cannot be empty or contain ':'."
             self._draw()
             return
         if self.mode == "new":
-            key = SessionKey(self.new_machine, raw)
-            self.mode = "normal"
-            self.input_text = self.input_error = ""
-            self.new_machine = None
+            key = SessionKey(self.new_machine, name)
+            self._reset_transient_state(clear_filter=False)
             self._run_action(
                 {"action": "open", "session": key.display},
                 busy_note=f"opening {key.display}…",
@@ -870,7 +887,7 @@ class _StatusHandler(_BaseHandler):
         if old_key is None:
             self._cancel_mode()
             return
-        new_key = SessionKey(old_key.machine, raw)
+        new_key = SessionKey(old_key.machine, name)
         if new_key == old_key:
             self._cancel_mode()
             return
@@ -881,9 +898,7 @@ class _StatusHandler(_BaseHandler):
             self.input_error = f"Session {new_key.display!r} already exists."
             self._draw()
             return
-        self.mode = "normal"
-        self.input_text = self.input_error = ""
-        self.pending_rename = None
+        self._reset_transient_state(clear_filter=False)
         if old_key.display in self.expanded_sessions:
             self.expanded_sessions.discard(old_key.display)
             self.expanded_sessions.add(new_key.display)
@@ -901,30 +916,22 @@ class _StatusHandler(_BaseHandler):
         entry = self._current_entry()
         if entry is None:
             return
-        is_finished_task = (
-            (
-                entry.section == "task"
-                or (entry.section == "pane" and entry.kind == "task")
-            )
+        if (
+            _is_task_entry(entry)
             and entry.state in ("finished", "failed")
-            and bool(entry.hc_id)
-        )
-        if is_finished_task:
+            and entry.hc_id
+        ):
             self._run_action(
                 {"action": "rm_terminal", "hc_id": entry.hc_id},
                 ok_note=f"removed {entry.hc_id}",
                 busy_note=f"removing {entry.hc_id}…",
             )
             return
-        if entry.section == "machine":
-            if entry.title == "local":
-                self.status_note = "cannot remove local machine"
-                self._draw()
-                return
-            self.pending_rm, self.mode = entry, "confirm_rm"
+        if entry.section == "machine" and entry.title == "local":
+            self.status_note = "cannot remove local machine"
             self._draw()
             return
-        if entry.section == "session" or (
+        if entry.section in ("machine", "session") or (
             entry.section in ("task", "osc", "pane") and entry.hc_id
         ):
             self.pending_rm, self.mode = entry, "confirm_rm"
@@ -1073,13 +1080,9 @@ class _StatusHandler(_BaseHandler):
         else:
             self._run_action({"action": "back"})
 
-    def on_key(self, key_event: Any) -> None:
-        self.on_key_event(key_event)
-
     def _handle_normal_char(self, ch: str) -> bool:
-        move_deltas = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
-        if ch in move_deltas:
-            self._move(move_deltas[ch])
+        if ch in _NORMAL_MOVE_DELTAS:
+            self._move(_NORMAL_MOVE_DELTAS[ch])
             return True
         actions: dict[str, Callable[[], None]] = {
             "?": self._toggle_help,
@@ -1103,18 +1106,16 @@ class _StatusHandler(_BaseHandler):
         return False
 
     def on_text(self, text: str, _in_bracketed_paste: bool = False) -> None:
+        self._pending_urgent_snap = False
         if not _in_bracketed_paste and text == "\x1b":
-            if self.mode != "normal":
-                self._cancel_mode()
-            else:
-                self._on_escape_normal()
+            self.on_interrupt()
             return
         printable = "".join(c for c in text if c.isprintable())
         if not printable:
             return
         if self.mode == "filter":
             self.filter_text += printable
-            self._rebuild_visible()
+            self._rebuild_visible(snap_filter=True)
             self._draw()
             return
         if self.mode in ("new", "rename"):
@@ -1133,8 +1134,7 @@ class _StatusHandler(_BaseHandler):
             return
         for idx, ch in enumerate(printable):
             if self.mode != "normal":
-                if rest := printable[idx:]:
-                    self.on_text(rest, _in_bracketed_paste)
+                self.on_text(printable[idx:], _in_bracketed_paste)
                 return
             if self._handle_normal_char(ch) and ch in ("q", "Q"):
                 return
@@ -1144,6 +1144,7 @@ class _StatusHandler(_BaseHandler):
             ("_SHIFT", "_CONTROL", "_ALT", "_SUPER", "_HYPER", "_META", "_LOCK")
         ):
             return
+        self._pending_urgent_snap = False
         if self.mode == "help":
             if key_event.type == 1 and (
                 key_event.text == "?"
@@ -1176,7 +1177,7 @@ class _StatusHandler(_BaseHandler):
                 self._move(-1)
             elif key_event.matches("backspace"):
                 self.filter_text = self.filter_text[:-1]
-                self._rebuild_visible()
+                self._rebuild_visible(snap_filter=True)
                 self._draw()
             elif key_event.matches("ctrl+u") or key_event.matches("ctrl+w"):
                 self.filter_text = ""
@@ -1203,12 +1204,7 @@ class _StatusHandler(_BaseHandler):
             ):
                 self.on_text(key_event.text)
             return
-        for specs, delta in (
-            (("down", "j"), 1),
-            (("up", "k"), -1),
-            (("g",), -10_000),
-            (("shift+g",), 10_000),
-        ):
+        for specs, delta in _KEY_MOVE_DELTAS:
             if any(key_event.matches(s) for s in specs):
                 self._move(delta)
                 return
@@ -1285,7 +1281,7 @@ class _StatusHandler(_BaseHandler):
             e = self.pending_rm
             if e.section == "machine":
                 what = f"Remove machine {e.title!r}? (remote terminals keep running)"
-            elif e.section == "task" or (e.section == "pane" and e.kind == "task"):
+            elif _is_task_entry(e):
                 desc = (
                     f"{e.hc_id} ({_truncate(e.title, 32)})"
                     if e.title and e.title != e.hc_id
