@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SOCKET="${KITTY_HERDR_SOCKET:-unix:${XDG_RUNTIME_DIR:-/tmp}/kitty-herdr-$UID}"
+MODE="${1:-session}" # session | hub | new
+SOCKET="${KITTY_HERDR_SOCKET:-unix:@kitty-herdr-$UID}"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/kitty/kitty-herdr.conf"
+STATUS_KITTEN="${CONF%/*}/herdr/status.py"
+export HERDR_BOOT_MODE="$MODE"
 
-if kitten @ --to "$SOCKET" action kitten launch_wrapper.py hub >/dev/null 2>&1; then
+if kitten @ --to "$SOCKET" action kitten launch_wrapper.py boot "$MODE" >/dev/null 2>&1; then
   exit 0
 fi
 
 if [[ "$SOCKET" == unix:* && "$SOCKET" != unix:@* ]]; then
-  rm -f "${SOCKET#unix:}"
+  if ! kitten @ --to "$SOCKET" ls >/dev/null 2>&1; then
+    rm -f "${SOCKET#unix:}"
+  fi
 fi
-exec kitty --config "$CONF" --listen-on "$SOCKET" --session herdr/hub.session
+
+PANEL_CMD=(
+  kitten panel
+  --start-as-hidden
+  --config "$CONF"
+  --listen-on "$SOCKET"
+  --class kitty-herdr-hub
+  --edge center-sized
+  --layer top
+  --focus-policy on-demand
+  --lines 28
+  --columns 108
+  kitty +kitten "$STATUS_KITTEN"
+)
+"${PANEL_CMD[@]}" && exit 0
+
+exec kitty --start-as=hidden --config "$CONF" --listen-on "$SOCKET" \
+  --class kitty-herdr-hub kitty +kitten "$STATUS_KITTEN"

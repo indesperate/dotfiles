@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import base64
 import importlib
+import json
 import secrets
 import subprocess
 from contextlib import suppress
-from typing import Any, NamedTuple, TypedDict
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
 SESSIONS_DOC = "kitty-sessions"
+SESSION_WINDOW_CLASS = "kitty-herdr"
+HUB_WINDOW_CLASS = "kitty-herdr-hub"
+HUB_PANEL_COLUMNS = 108
+HUB_PANEL_LINES = 28
 _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 LABEL_KITTY_SESSION = "kitty_session"
-LABEL_KITTY_SEEN_MS = "kitty_seen_ms"
 
 RECOVERABLE_ERRORS = (
     OSError,
@@ -24,6 +29,8 @@ RECOVERABLE_ERRORS = (
 )
 
 OSC_UNSEEN_STATES = frozenset({"done", "error"})
+OSC_URGENT_STATES = frozenset({"blocked", "error"})
+
 _ADJECTIVES = (
     "amber",
     "brisk",
@@ -70,14 +77,6 @@ class SessionKey(NamedTuple):
     def display(self) -> str:
         return f"{self.machine}:{self.name}" if self.machine else self.name
 
-    @property
-    def window_title(self) -> str:
-        return (
-            f"herdr [{self.name} @ {self.machine}]"
-            if self.machine
-            else f"herdr [{self.name}]"
-        )
-
 
 class WindowSnap(TypedDict):
     hc_id: str
@@ -96,6 +95,39 @@ class TabSnap(TypedDict):
 class SessionSnapshot(TypedDict):
     active_tab_index: int
     tabs: list[TabSnap]
+    updated_ms: NotRequired[int]
+
+
+class StatusEntry(NamedTuple):
+    key: str
+    section: str  # "osc" | "task" | "machine" | "session" | "pane"
+    state: str
+    group: str = ""  # "NEEDS ATTENTION" | "WORKING" | "DONE" | "SESSIONS"
+    kind: str | None = None
+    progress: int | None = None
+    app: str = ""
+    record_id: str = ""
+    title: str = ""
+    msg: str = ""
+    session: str = ""
+    tab_title: str = ""
+    cwd: str = ""
+    window_id: int | None = None
+    hc_id: str = ""
+    exit_code: int | None = None
+    seen: bool = False
+    status_counts: tuple[tuple[str, int], ...] = ()
+    live_count: int = 0
+
+    @property
+    def is_open(self) -> bool:
+        return self.window_id is not None
+
+
+class StatusSnapshot(NamedTuple):
+    entries: list[StatusEntry]
+    session_panes: dict[str, list[StatusEntry]]
+    error: str = ""
 
 
 def random_session_name() -> str:
@@ -136,34 +168,22 @@ def qualify_address(address: str, machine: str | None) -> str:
     return address
 
 
-def term_seen_ms(term: dict[str, Any]) -> int:
-    raw = (term.get("labels") or {}).get(LABEL_KITTY_SEEN_MS)
-    if not raw:
-        return 0
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
-
-
-def term_root_status_is_seen(term: dict[str, Any]) -> bool:
-    root = term.get("status")
-    if (
-        not isinstance(root, dict)
-        or str(root.get("state") or "") not in OSC_UNSEEN_STATES
-    ):
-        return False
+def term_status_token(term: dict[str, Any]) -> tuple[int, int]:
+    raw_turn = term.get("turn")
     raw_ms = term.get("status_ms")
-    seen_ms = term_seen_ms(term)
-    return isinstance(raw_ms, (int, float)) and seen_ms > 0 and int(raw_ms) <= seen_ms
+    turn = int(raw_turn) if isinstance(raw_turn, (int, float)) else 0
+    ms = int(raw_ms) if isinstance(raw_ms, (int, float)) else 0
+    return (turn, ms)
 
 
-def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
+def hc_term_osc_records(
+    term: dict[str, Any], *, root_seen: bool = False
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     root = term.get("status")
     if isinstance(root, dict) and root.get("state"):
         rec: dict[str, Any] = {"id": "", **root}
-        if term_root_status_is_seen(term):
+        if root_seen and str(root.get("state") or "") in OSC_UNSEEN_STATES:
             rec["seen"] = True
         records.append(rec)
     raw_sub = term.get("records")
@@ -174,8 +194,101 @@ def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
+    return {
+        "active_tab_index": snapshot["active_tab_index"],
+        "tabs": snapshot["tabs"],
+    }
+
+
+def hub_socket_address(pid: int) -> str:
+    return f"\0kitty-herdr-hub-{pid}"
+
+
+def encode_hub_action(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_hub_action(encoded: str) -> dict[str, Any]:
+    padded = encoded + "=" * (-len(encoded) % 4)
+    data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("Hub action payload must be a JSON object.")
+    return data
+
+
+def status_entry_to_dict(entry: StatusEntry) -> dict[str, Any]:
+    data = entry._asdict()
+    data["status_counts"] = [[st, cnt] for st, cnt in entry.status_counts]
+    return data
+
+
+def status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
+    raw_counts = raw.get("status_counts") or ()
+    counts = tuple(
+        (str(pair[0]), int(pair[1])) for pair in raw_counts if len(pair) >= 2
+    )
+    raw_prog = raw.get("progress")
+    raw_wid = raw.get("window_id")
+    raw_exit = raw.get("exit_code")
+    return StatusEntry(
+        key=str(raw["key"]),
+        section=str(raw["section"]),
+        state=str(raw["state"]),
+        group=str(raw.get("group") or ""),
+        kind=str(raw["kind"]) if raw.get("kind") is not None else None,
+        progress=int(raw_prog) if raw_prog is not None else None,
+        app=str(raw.get("app") or ""),
+        record_id=str(raw.get("record_id") or ""),
+        title=str(raw.get("title") or ""),
+        msg=str(raw.get("msg") or ""),
+        session=str(raw.get("session") or ""),
+        tab_title=str(raw.get("tab_title") or ""),
+        cwd=str(raw.get("cwd") or ""),
+        window_id=int(raw_wid) if raw_wid is not None else None,
+        hc_id=str(raw.get("hc_id") or ""),
+        exit_code=int(raw_exit) if raw_exit is not None else None,
+        seen=bool(raw.get("seen", False)),
+        status_counts=counts,
+        live_count=int(raw.get("live_count") or 0),
+    )
+
+
+def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> bytes:
+    payload = {
+        "entries": [status_entry_to_dict(e) for e in snapshot.entries],
+        "session_panes": {
+            sname: [status_entry_to_dict(p) for p in panes]
+            for sname, panes in snapshot.session_panes.items()
+        },
+        "error": snapshot.error,
+        "shown": shown,
+    }
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
+    text = line.decode("utf-8") if isinstance(line, bytes) else line
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise TypeError("Hub message must be a JSON object.")
+    entries = [status_entry_from_dict(item) for item in (data.get("entries") or ())]
+    raw_panes = data.get("session_panes") or {}
+    session_panes = {
+        str(sname): [status_entry_from_dict(p) for p in panes]
+        for sname, panes in raw_panes.items()
+    }
+    snapshot = StatusSnapshot(
+        entries=entries,
+        session_panes=session_panes,
+        error=str(data.get("error") or ""),
+    )
+    return snapshot, bool(data.get("shown", False))
+
+
 def history_lines() -> int:
-    with suppress(RuntimeError):
+    with suppress(ImportError, RuntimeError):
         opts = importlib.import_module("kitty.fast_data_types").get_options()
         lines = int(opts.scrollback_lines)
         if lines >= 0:

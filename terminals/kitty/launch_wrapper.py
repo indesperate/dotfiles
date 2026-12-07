@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
 import sys
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def _herdr_enabled() -> bool:
+    try:
+        opts = importlib.import_module("kitty.fast_data_types").get_options()
+    except (ImportError, RuntimeError, AttributeError):
+        return False
+    return any(
+        "launch_wrapper.py" in str(w) for w in (getattr(opts, "watcher", ()) or ())
+    )
 
 
 def _register_herdr_package() -> None:
@@ -25,25 +40,41 @@ def _register_herdr_package() -> None:
     spec.loader.exec_module(module)
 
 
-_register_herdr_package()
+def _noop_prefix(_ctx: Any) -> list[str] | None:
+    return None
 
-from herdr.kitten import handle_result, main
-from herdr.launch import prefix_for_launch
-from herdr.watcher import (
-    on_close,
-    on_focus_change,
-    on_load,
-    on_program_status_change,
-    on_resize,
-)
 
-__all__ = [
-    "handle_result",
-    "main",
-    "on_close",
-    "on_focus_change",
-    "on_load",
-    "on_program_status_change",
-    "on_resize",
-    "prefix_for_launch",
-]
+prefix_for_launch: Callable[[Any], list[str] | None] = _noop_prefix
+
+if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabled():
+    _register_herdr_package()
+    from herdr.kitten import handle_result, main
+    from herdr.launch import prefix_for_launch as _herdr_prefix_for_launch
+    from herdr.watcher import (
+        on_close,
+        on_cwd_change,
+        on_focus_change,
+        on_load,
+        on_program_status_change,
+        on_quit,
+        on_resize,
+        on_tab_bar_dirty,
+    )
+
+    prefix_for_launch = _herdr_prefix_for_launch
+
+    __all__ = [
+        "handle_result",
+        "main",
+        "on_close",
+        "on_cwd_change",
+        "on_focus_change",
+        "on_load",
+        "on_program_status_change",
+        "on_quit",
+        "on_resize",
+        "on_tab_bar_dirty",
+        "prefix_for_launch",
+    ]
+else:
+    __all__ = ["prefix_for_launch"]

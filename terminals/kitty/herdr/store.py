@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any
 
 from .common import (
@@ -9,6 +10,7 @@ from .common import (
     SessionSnapshot,
     addr_machine,
     qualify_address,
+    snapshot_layout_payload,
     strip_machine_prefix,
 )
 from .rpc import HerdrClient, HerdrRPCError
@@ -19,26 +21,19 @@ if TYPE_CHECKING:
 _CAS_RETRIES = 4
 
 
-def _connected_machines_in(listing: dict[str, Any]) -> list[str]:
-    return [
-        str(m["name"])
-        for m in (listing.get("machines") or [])
-        if m.get("state") == "connected"
-    ]
-
-
 def _rewrite_snapshot_addresses(
     snapshot: SessionSnapshot,
     machine: str | None,
     transform: Callable[[str, str | None], str],
 ) -> SessionSnapshot:
+    cloned = copy.deepcopy(snapshot)
     if machine:
-        for tab in snapshot["tabs"]:
+        for tab in cloned["tabs"]:
             if tab["active_hc_id"]:
                 tab["active_hc_id"] = transform(tab["active_hc_id"], machine)
             for w in tab["windows"]:
                 w["hc_id"] = transform(w["hc_id"], machine)
-    return snapshot
+    return cloned
 
 
 class WorkspaceStore:
@@ -50,7 +45,9 @@ class WorkspaceStore:
     ) -> tuple[dict[str, SessionSnapshot], int]:
         cur = self.client.doc_get(SESSIONS_DOC, on=on)
         val = cur.get("value")
-        sessions: dict[str, SessionSnapshot] = val if isinstance(val, dict) else {}
+        sessions: dict[str, SessionSnapshot] = (
+            copy.deepcopy(val) if isinstance(val, dict) else {}
+        )
         return sessions, int(cur["version"])
 
     def _mutate_sessions_map(
@@ -58,11 +55,11 @@ class WorkspaceStore:
         mutator: Callable[[dict[str, SessionSnapshot]], bool],
         *,
         on: str | None = None,
-    ) -> dict[str, SessionSnapshot]:
+    ) -> tuple[dict[str, SessionSnapshot], bool]:
         for attempt in range(_CAS_RETRIES):
             sessions, version = self._read_sessions_map(on=on)
             if not mutator(sessions):
-                return sessions
+                return sessions, False
             try:
                 self.client.doc_set(SESSIONS_DOC, sessions or None, version, on=on)
             except HerdrRPCError as err:
@@ -70,7 +67,7 @@ class WorkspaceStore:
                     continue
                 raise
             else:
-                return sessions
+                return sessions, True
         raise RuntimeError(
             f"Failed to update {SESSIONS_DOC!r} (on={on or 'local'}) after {_CAS_RETRIES} retries"
         )
@@ -82,18 +79,41 @@ class WorkspaceStore:
             return None
         return _rewrite_snapshot_addresses(snap, key.machine, qualify_address)
 
-    def save_snapshot(self, key: SessionKey, snapshot: SessionSnapshot) -> None:
+    def get_all_snapshots(self, *, on: str | None = None) -> dict[str, SessionSnapshot]:
+        sessions, _ = self._read_sessions_map(on=on)
+        return {
+            name: _rewrite_snapshot_addresses(snap, on, qualify_address)
+            for name, snap in sessions.items()
+            if isinstance(snap, dict) and "tabs" in snap
+        }
+
+    def save_snapshot(
+        self,
+        key: SessionKey,
+        snapshot: SessionSnapshot,
+        *,
+        touch: bool = False,
+    ) -> bool:
         portable = _rewrite_snapshot_addresses(
             snapshot, key.machine, strip_machine_prefix
         )
 
         def _put(sessions: dict[str, SessionSnapshot]) -> bool:
+            existing = sessions.get(key.name)
+            if existing is not None:
+                if existing == portable:
+                    return False
+                if not touch and snapshot_layout_payload(
+                    existing
+                ) == snapshot_layout_payload(portable):
+                    return False
             sessions[key.name] = portable
             return True
 
-        self._mutate_sessions_map(_put, on=key.machine)
+        _, written = self._mutate_sessions_map(_put, on=key.machine)
+        return written
 
-    def _drop_snapshot(self, key: SessionKey) -> None:
+    def drop_snapshot(self, key: SessionKey) -> None:
         def _drop(sessions: dict[str, SessionSnapshot]) -> bool:
             if key.name in sessions:
                 del sessions[key.name]
@@ -116,19 +136,13 @@ class WorkspaceStore:
             and (info.get("labels") or {}).get(LABEL_KITTY_SESSION) == key.name
         ]
 
-    def reconcile_empty(self, key: SessionKey) -> None:
-        listing = self.client.terminal_list(include_finished=True)
-        if key.machine is not None and key.machine not in _connected_machines_in(
-            listing
-        ):
-            return
-        if self.live_addresses(
-            key, live_by_addr=self.client.terminals_by_addr(listing)
-        ):
-            return
-        self._drop_snapshot(key)
-
-    def rename(self, old_key: SessionKey, new_name: str) -> SessionKey:
+    def rename(
+        self,
+        old_key: SessionKey,
+        new_name: str,
+        *,
+        open_sessions: set[SessionKey] | None = None,
+    ) -> SessionKey:
         cleaned = new_name.strip()
         if not cleaned or ":" in cleaned or "\n" in cleaned or "\r" in cleaned:
             raise ValueError(
@@ -138,13 +152,14 @@ class WorkspaceStore:
         if new_key == old_key:
             return new_key
 
+        if open_sessions and new_key in open_sessions:
+            raise ValueError(f"Session {new_key.display!r} already exists.")
+
         all_terms = self.client.terminals_by_addr(include_finished=True)
         if self.live_addresses(new_key, live_by_addr=all_terms):
             raise ValueError(f"Session {new_key.display!r} already exists.")
 
         def _move(sessions: dict[str, SessionSnapshot]) -> bool:
-            if new_key.name in sessions:
-                raise ValueError(f"Session {new_key.display!r} already exists.")
             if old_key.name not in sessions:
                 return False
             sessions[new_key.name] = sessions.pop(old_key.name)
@@ -172,4 +187,4 @@ class WorkspaceStore:
                 for w in tab["windows"]:
                     if w["hc_id"] not in handled:
                         self.client.terminal_rm(w["hc_id"])
-        self._drop_snapshot(key)
+        self.drop_snapshot(key)
