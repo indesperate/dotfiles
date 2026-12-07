@@ -47,8 +47,10 @@ if TYPE_CHECKING:
 
 _HOME = os.path.expanduser("~")
 _HUB_STREAM_LIMIT = 4 * 1024 * 1024
-_RECONNECT_INITIAL_SECONDS = 0.1
-_RECONNECT_MAX_SECONDS = 2.0
+_RECONNECT_INITIAL_SECONDS = 0.02
+_RECONNECT_MAX_SECONDS = 1.0
+_INITIAL_REFRESH_WAIT_SECONDS = 0.12
+_URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
 
 _OSC_STYLE: dict[str, tuple[str, str, bool]] = {
     "blocked": ("\uf071", "yellow", True),
@@ -325,7 +327,7 @@ def _dispatch_hub_action(payload: dict[str, Any]) -> str | None:
             response_timeout=10.0,
             encrypter=rc.NoEncryption(),
         )
-    except RECOVERABLE_ERRORS as exc:
+    except (*RECOVERABLE_ERRORS, EOFError) as exc:
         return str(exc)
     if isinstance(resp, dict) and not resp.get("ok", True):
         return str(resp.get("error") or "hub action failed")
@@ -574,8 +576,10 @@ class _StatusHandler(_BaseHandler):
         self.pending_rm: StatusEntry | None = None
         self.pending_rename: SessionKey | None = None
         self._closing = False
+        self._has_snapshot = False
         self._action_in_flight = False
         self._reader_task: asyncio.Task[None] | None = None
+        self._refresh_task: asyncio.Task[None] | None = None
 
     def _resolve_socket_addr(self) -> str:
         if self._socket_addr is not None:
@@ -593,11 +597,35 @@ class _StatusHandler(_BaseHandler):
 
     def finalize(self) -> None:
         self._closing = True
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            self._reader_task = None
+        for attr in ("_refresh_task", "_reader_task"):
+            task = getattr(self, attr)
+            if task is not None:
+                task.cancel()
+                setattr(self, attr, None)
         self.cmd.set_cursor_visible(True)
         self.cmd.set_line_wrapping(True)
+
+    def _schedule_initial_refresh(self) -> None:
+        if self._has_snapshot or self._closing:
+            return
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+
+        async def _kick() -> None:
+            await asyncio.sleep(_INITIAL_REFRESH_WAIT_SECONDS)
+            if self._has_snapshot or self._closing:
+                return
+            try:
+                err = await self.asyncio_loop.run_in_executor(
+                    None, self._dispatcher, {"action": "refresh"}
+                )
+            except RECOVERABLE_ERRORS as exc:
+                err = str(exc)
+            if err and not self._has_snapshot and not self._closing:
+                self.status_note = err
+                self._draw()
+
+        self._refresh_task = self.asyncio_loop.create_task(_kick())
 
     async def _socket_reader_loop(self) -> None:
         try:
@@ -615,6 +643,7 @@ class _StatusHandler(_BaseHandler):
                     addr, limit=_HUB_STREAM_LIMIT
                 )
                 backoff = _RECONNECT_INITIAL_SECONDS
+                self._schedule_initial_refresh()
                 while not self._closing:
                     raw_line = await reader.readline()
                     if not raw_line:
@@ -675,14 +704,25 @@ class _StatusHandler(_BaseHandler):
         self._rebuild_visible(preserve_key=key)
         self._draw()
 
+    def _reset_transient_state(self) -> None:
+        self.mode = "normal"
+        self.filter_text = ""
+        self.input_text = ""
+        self.input_error = ""
+        self.new_machine = None
+        self.pending_rm = None
+        self.pending_rename = None
+
     def _apply_snapshot(self, snap: StatusSnapshot, *, shown: bool = False) -> None:
         if self._closing:
             return
+        self._has_snapshot = True
+        if self._refresh_task is not None:
+            self._refresh_task.cancel()
+            self._refresh_task = None
         self.snapshot = snap
         if shown:
-            if self.mode == "filter":
-                self.mode = "normal"
-            self.filter_text = ""
+            self._reset_transient_state()
             self.status_note = ""
         self._rebuild_visible()
         if shown and self.visible_rows:
@@ -692,12 +732,16 @@ class _StatusHandler(_BaseHandler):
                 self.scroll_offset = 0
         self._draw()
 
-    def _finish_action(self, err: str | None, *, ok_note: str) -> None:
-        self._action_in_flight = False
+    def _finish_action(
+        self, err: str | None, *, ok_note: str, track_busy: bool = True
+    ) -> None:
+        if track_busy:
+            self._action_in_flight = False
         if self._closing:
             return
-        self.status_note = err if err else ok_note
-        self._draw()
+        if err or ok_note or track_busy:
+            self.status_note = err if err else ok_note
+            self._draw()
 
     def _run_action(
         self,
@@ -706,9 +750,14 @@ class _StatusHandler(_BaseHandler):
         ok_note: str = "",
         busy_note: str = "",
     ) -> None:
-        if self._action_in_flight:
+        action = payload.get("action")
+        is_urgent = action in _URGENT_ACTIONS
+        if not is_urgent and self._action_in_flight:
             return
-        self._action_in_flight = True
+        if not is_urgent:
+            self._action_in_flight = True
+        if action == "back":
+            self._reset_transient_state()
         if busy_note:
             self.status_note = busy_note
             self._draw()
@@ -720,7 +769,7 @@ class _StatusHandler(_BaseHandler):
                 )
             except RECOVERABLE_ERRORS as exc:
                 err = str(exc)
-            self._finish_action(err, ok_note=ok_note)
+            self._finish_action(err, ok_note=ok_note, track_busy=not is_urgent)
 
         self.asyncio_loop.create_task(_runner())
 
@@ -1027,7 +1076,39 @@ class _StatusHandler(_BaseHandler):
     def on_key(self, key_event: Any) -> None:
         self.on_key_event(key_event)
 
+    def _handle_normal_char(self, ch: str) -> bool:
+        move_deltas = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
+        if ch in move_deltas:
+            self._move(move_deltas[ch])
+            return True
+        actions: dict[str, Callable[[], None]] = {
+            "?": self._toggle_help,
+            "/": self._start_filter,
+            "q": lambda: self._run_action({"action": "back"}),
+            "Q": lambda: self._run_action({"action": "quit_daemon"}),
+            "o": self._open_selected,
+            " ": self._toggle_fold,
+            "l": self._expand_or_enter_node,
+            "h": self._collapse_or_parent,
+            "n": self._new_session_from_selected,
+            "a": self._new_session_from_selected,
+            "r": self._start_rename_session,
+            "R": lambda: self._run_action({"action": "refresh"}, ok_note="refreshed"),
+            "x": self._remove_selected,
+            "d": self._remove_selected,
+        }
+        if fn := actions.get(ch):
+            fn()
+            return True
+        return False
+
     def on_text(self, text: str, _in_bracketed_paste: bool = False) -> None:
+        if not _in_bracketed_paste and text == "\x1b":
+            if self.mode != "normal":
+                self._cancel_mode()
+            else:
+                self._on_escape_normal()
+            return
         printable = "".join(c for c in text if c.isprintable())
         if not printable:
             return
@@ -1035,10 +1116,28 @@ class _StatusHandler(_BaseHandler):
             self.filter_text += printable
             self._rebuild_visible()
             self._draw()
-        elif self.mode in ("new", "rename"):
+            return
+        if self.mode in ("new", "rename"):
             self.input_text += printable
             self.input_error = ""
             self._draw()
+            return
+        if _in_bracketed_paste:
+            return
+        if self.mode == "help":
+            if any(c in ("?", "q") for c in printable):
+                self._cancel_mode()
+            return
+        if self.mode == "confirm_rm":
+            self._confirm_rm_key(printable[0])
+            return
+        for idx, ch in enumerate(printable):
+            if self.mode != "normal":
+                if rest := printable[idx:]:
+                    self.on_text(rest, _in_bracketed_paste)
+                return
+            if self._handle_normal_char(ch) and ch in ("q", "Q"):
+                return
 
     def on_key_event(self, key_event: Any, _in_bracketed_paste: bool = False) -> None:
         if key_event.type not in (1, 2) or key_event.key.endswith(
@@ -1283,6 +1382,16 @@ class _StatusHandler(_BaseHandler):
             self._write_frame(
                 label="herdr · help",
                 body=body,
+                cols=raw_cols,
+                rows=raw_rows,
+                list_rows=list_rows,
+            )
+            return
+
+        if not self._has_snapshot:
+            self._write_frame(
+                label="herdr",
+                body=[_styled(_truncate(" Loading…", inner_cols), dim=True)],
                 cols=raw_cols,
                 rows=raw_rows,
                 list_rows=list_rows,

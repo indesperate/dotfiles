@@ -1,10 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODE="${1:-session}" # session | hub | new
 SOCKET="${KITTY_HERDR_SOCKET:-unix:@kitty-herdr-$UID}"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}/kitty/kitty-herdr.conf"
 STATUS_KITTEN="${CONF%/*}/herdr/status.py"
+LOG="${KITTY_HERDR_LOG:-/dev/null}"
+
+if [[ "${1:-}" == "--_daemon" ]]; then
+  export HERDR_BOOT_MODE="${2:-session}"
+  SECONDS=0
+  rc=0
+  kitten panel \
+    --start-as-hidden \
+    --config "$CONF" \
+    --listen-on "$SOCKET" \
+    --class kitty-herdr-hub \
+    --edge center-sized \
+    --layer top \
+    --focus-policy on-demand \
+    --lines 28 \
+    --columns 108 \
+    kitty +kitten "$STATUS_KITTEN" || rc=$?
+  if ((rc == 1 && SECONDS < 5)); then
+    exec kitty --start-as=hidden --config "$CONF" --listen-on "$SOCKET" \
+      --class kitty-herdr-hub kitty +kitten "$STATUS_KITTEN"
+  fi
+  exit "$rc"
+fi
+
+MODE="${1:-session}" # session | hub | new
 export HERDR_BOOT_MODE="$MODE"
 
 if kitten @ --to "$SOCKET" action kitten launch_wrapper.py boot "$MODE" >/dev/null 2>&1; then
@@ -17,20 +41,10 @@ if [[ "$SOCKET" == unix:* && "$SOCKET" != unix:@* ]]; then
   fi
 fi
 
-PANEL_CMD=(
-  kitten panel
-  --start-as-hidden
-  --config "$CONF"
-  --listen-on "$SOCKET"
-  --class kitty-herdr-hub
-  --edge center-sized
-  --layer top
-  --focus-policy on-demand
-  --lines 28
-  --columns 108
-  kitty +kitten "$STATUS_KITTEN"
-)
-"${PANEL_CMD[@]}" && exit 0
+if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  setsid -f bash "$0" --_daemon "$MODE" </dev/null >>"$LOG" 2>&1
+  exit 0
+fi
 
-exec kitty --start-as=hidden --config "$CONF" --listen-on "$SOCKET" \
-  --class kitty-herdr-hub kitty +kitten "$STATUS_KITTEN"
+exec kitty --detach --detached-log="$LOG" --start-as=hidden --config "$CONF" \
+  --listen-on "$SOCKET" --class kitty-herdr-hub kitty +kitten "$STATUS_KITTEN"

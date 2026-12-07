@@ -42,7 +42,13 @@ from .common import (
     term_status_token,
 )
 from .layout import build_or_create_session
-from .rpc import HcEventSubscriber, HerdrClient, HerdrRPCError, find_hc_binary
+from .rpc import (
+    HcEventSubscriber,
+    HerdrClient,
+    HerdrRPCError,
+    find_hc_binary,
+    wake_kitty_main_loop,
+)
 from .store import WorkspaceStore
 
 if TYPE_CHECKING:
@@ -53,6 +59,9 @@ _T = TypeVar("_T")
 _HOME = os.path.expanduser("~")
 _AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _HUB_DEBOUNCE_SECONDS = 0.05
+_HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
+_HUB_CLIENT_SEND_TIMEOUT_SECONDS = 0.2
+_ACTIVATION_FALLBACK_SECONDS = 0.12
 _DROPPED_SESSION_TTL_SECONDS = 60.0
 
 _OSC_URGENCY = {"blocked": 4, "error": 3, "done": 2, "working": 1, "idle": 0}
@@ -538,7 +547,7 @@ class HerdrEngine:
         self._hub_socket_addr = hub_socket_addr or hub_socket_address(os.getpid())
         self.subscriber = subscriber or HcEventSubscriber(
             self.client,
-            listen_on=self._listen_on(),
+            on_wake=self._wake_main_loop,
             is_hub_visible=self.is_hub_visible,
             has_pending_recovery=self.has_pending_recovery,
         )
@@ -572,7 +581,10 @@ class HerdrEngine:
         self._recently_dropped_sessions: dict[SessionKey, float] = {}
 
         self._hub_visible = False
+        self._hub_visibility_gen = 0
+        self._pending_hide_fallback_timer: int | None = None
         self._hub_debounce_timer: int | None = None
+        self._last_hub_push_at = 0.0
         self._hub_server_sock: socket.socket | None = None
         self._hub_stop_r: socket.socket | None = None
         self._hub_stop_w: socket.socket | None = None
@@ -580,6 +592,7 @@ class HerdrEngine:
         self._hub_clients_lock = threading.Lock()
         self._hub_clients: list[socket.socket] = []
         self._hub_last_frame: bytes | None = None
+        self._hub_last_snapshot: StatusSnapshot | None = None
         self._hub_client_connected = False
         self._hub_repush_needed = False
         self._hub_push_lock = threading.Lock()
@@ -595,6 +608,15 @@ class HerdrEngine:
             getattr(self.boss, "listening_on", "")
             or os.environ.get("KITTY_LISTEN_ON", "")
         )
+
+    def _wake_main_loop(self) -> None:
+        listen_on = self._listen_on()
+        if not listen_on:
+            return
+        try:
+            wake_kitty_main_loop(listen_on)
+        except RECOVERABLE_ERRORS as exc:
+            _log_kitty_error(f"herdr wake failed: {exc}")
 
     def _status_kitten_path(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(__file__)), "status.py")
@@ -621,6 +643,12 @@ class HerdrEngine:
                 self.boot(mode)
             except RECOVERABLE_ERRORS as exc:
                 self._show_error(f"herdr-core (boot {mode})", str(exc))
+        with self._hub_clients_lock:
+            has_cached = self._hub_last_frame is not None
+        with self._hub_push_lock:
+            in_flight = self._hub_push_in_flight
+        if not has_cached and not in_flight:
+            self.push_hub_snapshot()
 
     def _show_error(self, title: str, msg: str) -> None:
         if hasattr(self.boss, "show_error"):
@@ -746,14 +774,20 @@ class HerdrEngine:
             self.is_hub_window(w) for tab in getattr(tm, "tabs", ()) for w in tab
         )
 
-    def find_hub_tm(self) -> Any:
+    def _find_marked_hub_tm(self) -> Any:
         for tm in getattr(self.boss, "all_tab_managers", ()):
             if self.is_hub_tm(tm):
                 return tm
         return None
 
+    def find_hub_tm(self) -> Any:
+        if (tm := self._find_marked_hub_tm()) is not None:
+            return tm
+        self._mark_startup_hub_window()
+        return self._find_marked_hub_tm()
+
     def _mark_startup_hub_window(self) -> None:
-        if self.find_hub_tm() is not None:
+        if self._find_marked_hub_tm() is not None:
             return
         for tm in getattr(self.boss, "all_tab_managers", ()):
             if getattr(tm, "wm_class", None) != HUB_WINDOW_CLASS:
@@ -922,7 +956,18 @@ class HerdrEngine:
             if focused:
                 was_visible = self._hub_visible
                 self._hub_visible = True
-                self.push_hub_snapshot(shown=not was_visible)
+                if not was_visible:
+                    sent_cached = self._broadcast_cached_shown()
+                    self.push_hub_snapshot(shown=not sent_cached)
+                else:
+                    with self._hub_push_lock:
+                        in_flight = self._hub_push_in_flight
+                    if (
+                        not in_flight
+                        and time.monotonic() - self._last_hub_push_at
+                        > _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS
+                    ):
+                        self.push_hub_snapshot(shown=False)
             return
         if not focused:
             return
@@ -1263,6 +1308,8 @@ class HerdrEngine:
         self._autosave_timers.clear()
         self._cancel_timer(self._hub_debounce_timer)
         self._hub_debounce_timer = None
+        self._cancel_timer(self._pending_hide_fallback_timer)
+        self._pending_hide_fallback_timer = None
         self._cancel_timer(self._pending_flush_timer)
         self._pending_flush_timer = None
 
@@ -1449,12 +1496,18 @@ class HerdrEngine:
         return self._hub_visible
 
     def _hide_hub_window(self, hub_os_wid: int) -> None:
+        self._hub_visibility_gen += 1
+        self._cancel_timer(self._pending_hide_fallback_timer)
+        self._pending_hide_fallback_timer = None
         self._hub_visible = False
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(hub_os_wid, False)
 
     def _show_hub_window(self, hub_os_wid: int) -> None:
         was_visible = self.is_hub_visible()
+        self._hub_visibility_gen += 1
+        self._cancel_timer(self._pending_hide_fallback_timer)
+        self._pending_hide_fallback_timer = None
         self._hub_visible = True
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(
@@ -1462,7 +1515,8 @@ class HerdrEngine:
             )
         if hasattr(self.boss, "focus_os_window"):
             self.boss.focus_os_window(hub_os_wid)
-        self.push_hub_snapshot(shown=not was_visible)
+        sent_cached = self._broadcast_cached_shown() if not was_visible else False
+        self.push_hub_snapshot(shown=(not was_visible) and not sent_cached)
 
     def _focus_and_hide_hub(self, target_os_wid: int) -> None:
         hub_tm = self.find_hub_tm()
@@ -1489,8 +1543,18 @@ class HerdrEngine:
                 )()
             )
         if fdt is not None and is_wayland and hasattr(fdt, "run_with_activation_token"):
+            hide_gen = self._hub_visibility_gen
+            finished = False
 
             def _doit(token: str = "") -> None:
+                nonlocal finished
+                if finished:
+                    return
+                finished = True
+                self._cancel_timer(self._pending_hide_fallback_timer)
+                self._pending_hide_fallback_timer = None
+                if self._hub_visibility_gen != hide_gen:
+                    return
                 try:
                     fdt.focus_os_window(target_os_wid, True, token)
                 finally:
@@ -1498,6 +1562,14 @@ class HerdrEngine:
                         self._hide_hub_window(hub_os_wid)
 
             if fdt.run_with_activation_token(_doit):
+                if not finished:
+                    # Compositors can drop or delay xdg_activation_token_v1.done for
+                    # layer-shell surfaces; hide via fallback timer so one keypress suffices.
+                    self._cancel_timer(self._pending_hide_fallback_timer)
+                    self._pending_hide_fallback_timer = self._schedule_timer(
+                        _ACTIVATION_FALLBACK_SECONDS,
+                        lambda _tid: _doit(""),
+                    )
                 return
         if hasattr(self.boss, "focus_os_window"):
             self.boss.focus_os_window(target_os_wid)
@@ -1538,9 +1610,11 @@ class HerdrEngine:
             self.boss, opts, [kitty_exe, "+kitten", self._status_kitten_path()]
         )
         if win is not None:
+            self._hub_visibility_gen += 1
             self._hub_visible = True
             if hasattr(self.boss, "focus_os_window"):
                 self.boss.focus_os_window(win.os_window_id)
+            self.push_hub_snapshot(shown=True)
         return win
 
     def focus_last_session_or_hide_hub(self) -> bool:
@@ -2075,21 +2149,24 @@ class HerdrEngine:
                             break
                         except OSError:
                             return
-                        conn.settimeout(1.0)
-                        cached: bytes | None
+                        conn.settimeout(_HUB_CLIENT_SEND_TIMEOUT_SECONDS)
+                        # Send cached frame under the same lock as _broadcast_frame so
+                        # concurrent stream writes cannot interleave mid-JSON line.
                         with self._hub_clients_lock:
-                            self._hub_clients.append(conn)
-                            self._hub_client_connected = True
                             cached = self._hub_last_frame
-                        if cached is not None:
-                            self._send_to_client(conn, cached)
+                            if cached is not None and not self._send_to_client(
+                                conn, cached
+                            ):
+                                continue
+                            self._hub_clients.append(conn)
+                        with self._hub_push_lock:
+                            self._hub_client_connected = True
                         self.subscriber.wake()
 
     def _consume_hub_immediate_push(self) -> bool:
-        with self._hub_clients_lock:
+        with self._hub_push_lock:
             connected = self._hub_client_connected
             self._hub_client_connected = False
-        with self._hub_push_lock:
             repush = self._hub_repush_needed
             self._hub_repush_needed = False
         return connected or repush
@@ -2103,19 +2180,34 @@ class HerdrEngine:
             return False
         return True
 
-    def _broadcast_frame(self, frame: bytes) -> None:
+    def _broadcast_frame(
+        self, frame: bytes, *, snapshot: StatusSnapshot | None = None
+    ) -> None:
         with self._hub_clients_lock:
             self._hub_last_frame = frame
-            clients = list(self._hub_clients)
-        dead: list[socket.socket] = []
-        for conn in clients:
-            if not self._send_to_client(conn, frame):
-                dead.append(conn)
-        if dead:
-            with self._hub_clients_lock:
-                for conn in dead:
-                    if conn in self._hub_clients:
-                        self._hub_clients.remove(conn)
+            if snapshot is not None:
+                self._hub_last_snapshot = snapshot
+            dead: list[socket.socket] = []
+            for conn in self._hub_clients:
+                if not self._send_to_client(conn, frame):
+                    dead.append(conn)
+            for conn in dead:
+                self._hub_clients.remove(conn)
+
+    def _broadcast_cached_shown(self) -> bool:
+        with self._hub_clients_lock:
+            snap = self._hub_last_snapshot
+            if snap is None:
+                return False
+            frame = encode_hub_message(snap, shown=True)
+            self._hub_last_frame = frame
+            dead: list[socket.socket] = []
+            for conn in self._hub_clients:
+                if not self._send_to_client(conn, frame):
+                    dead.append(conn)
+            for conn in dead:
+                self._hub_clients.remove(conn)
+            return True
 
     def schedule_hub_push(self) -> None:
         if self._shutting_down or self._hub_debounce_timer is not None:
@@ -2131,6 +2223,7 @@ class HerdrEngine:
     def push_hub_snapshot(self, *, shown: bool = False, sync: bool = False) -> None:
         if self._shutting_down:
             return
+        self._last_hub_push_at = time.monotonic()
         open_sessions, win_by_hc_id = self._collect_kitty_windows()
         if sync:
             self._fetch_and_broadcast(open_sessions, win_by_hc_id, shown=shown)
@@ -2166,7 +2259,7 @@ class HerdrEngine:
         snap = self._build_snapshot_from_listing(
             open_sessions, win_by_hc_id, hc_listing, error=err
         )
-        self._broadcast_frame(encode_hub_message(snap, shown=shown))
+        self._broadcast_frame(encode_hub_message(snap, shown=shown), snapshot=snap)
 
     def _hub_push_worker(
         self,
