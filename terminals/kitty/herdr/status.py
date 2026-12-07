@@ -1059,7 +1059,7 @@ def _run_overlay(remote_control: Callable[..., Any]) -> str:
     return handler.result_payload
 
 
-@kitten_ui(allow_remote_control=True, remote_control_password="ls")
+@kitten_ui(allow_remote_control=True)
 def main(_args: list[str]) -> str:
     return _run_overlay(main.remote_control)
 
