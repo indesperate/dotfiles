@@ -1,0 +1,3 @@
+os_window_title herdr
+new_tab herdr
+launch --var=hc_hub=1 --title=herdr --cwd=~ kitty +kitten herdr/status.py

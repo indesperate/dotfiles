@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import importlib
 import os
-import subprocess
+import secrets
+import signal
 import threading
 import time
 import weakref
@@ -14,7 +15,10 @@ if TYPE_CHECKING:
 
 from .common import (
     LABEL_KITTY_SEEN_MS,
+    LABEL_KITTY_SESSION,
     OSC_UNSEEN_STATES,
+    RECOVERABLE_ERRORS,
+    USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     SessionKey,
@@ -22,11 +26,10 @@ from .common import (
     TabSnap,
     WindowSnap,
     addr_machine,
-    hc_term_jump_priority,
     history_lines,
-    is_task_cmdline,
     make_task_viewer_cmd,
     parse_session_spec,
+    random_session_name,
     term_seen_ms,
 )
 from .layout import build_or_create_session
@@ -36,45 +39,48 @@ from .store import WorkspaceStore
 _AUTOSAVE_DEBOUNCE_SECONDS = 0.4
 _REOPEN_SEEN_TTL_SECONDS = 10.0
 
-RECOVERABLE_ERRORS = (
-    OSError,
-    RuntimeError,
-    ValueError,
-    KeyError,
-    subprocess.SubprocessError,
-)
-
 _autosave_timers: dict[int, int] = {}
 _detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
 _patched_bosses: weakref.WeakSet[Any] = weakref.WeakSet()
-_pending_window_tags: dict[int, tuple[SessionKey, str]] = {}
+_pending_window_tags: dict[int, tuple[SessionKey, str, bool]] = {}
 _window_had_unseen: dict[int, bool] = {}
 _reopen_seen_deadline: dict[str, float] = {}
-_marked_finished_seen: set[str] = set()
 _mark_seen_lock = threading.Lock()
-_mark_seen_in_flight: set[tuple[str, bool]] = set()
+_mark_seen_in_flight: set[str] = set()
+_hub_window_pids: dict[int, int] = {}
+_last_session_os_wid: int | None = None
 
 
-def register_pending_window_tag(window_id: int, key: SessionKey, hc_id: str) -> None:
+def register_pending_window_tag(
+    window_id: int, key: SessionKey, hc_id: str, *, set_os_title: bool = False
+) -> None:
     if window_id:
-        _pending_window_tags[window_id] = (key, hc_id)
+        _pending_window_tags[window_id] = (key, hc_id, set_os_title)
+
+
+def pick_new_session_key(
+    boss: Any, client: HerdrClient, machine: str | None
+) -> SessionKey:
+    used: set[str] = set()
+    for tm in boss.all_tab_managers:
+        if (k := tm_session_key(tm)) is not None and k.machine == machine:
+            used.add(k.name)
+    with suppress(*RECOVERABLE_ERRORS):
+        for addr, term in client.terminals_by_addr(include_finished=True).items():
+            if addr_machine(addr) == machine and (
+                sname := str((term.get("labels") or {}).get(LABEL_KITTY_SESSION) or "")
+            ):
+                used.add(sname)
+    for _ in range(32):
+        cand = random_session_name()
+        if cand not in used:
+            return SessionKey(machine, cand)
+    return SessionKey(machine, f"{random_session_name()}-{secrets.token_hex(2)}")
 
 
 def ensure_herdr_hooks(boss: Any) -> None:
     if boss in _patched_bosses:
         return
-    if hasattr(boss, "confirm_os_window_close"):
-        orig_close = boss.confirm_os_window_close
-
-        def _confirm_os_window_close(os_window_id: int) -> None:
-            tm = boss.os_window_map.get(os_window_id)
-            if tm is not None and tm_session_key(tm) is not None:
-                boss.mark_os_window_for_close(os_window_id)
-                return
-            orig_close(os_window_id)
-
-        boss.confirm_os_window_close = _confirm_os_window_close
-
     if hasattr(boss, "add_child"):
         orig_add_child = boss.add_child
 
@@ -82,9 +88,17 @@ def ensure_herdr_hooks(boss: Any) -> None:
             orig_add_child(window)
             tag = _pending_window_tags.pop(int(window.id), None)
             if tag is not None:
-                key, hc_id = tag
+                key, hc_id, set_os_title = tag
                 window.set_user_var(USER_VAR_HC_SESSION, key.display)
                 window.set_user_var(USER_VAR_HC_ID, hc_id)
+                if set_os_title:
+                    os_wid = int(window.os_window_id)
+                    with suppress(RuntimeError):
+                        importlib.import_module(
+                            "kitty.fast_data_types"
+                        ).set_os_window_title(os_wid, key.window_title)
+                    note_last_session_os_window(os_wid)
+                    _focus_and_hide_hub(boss, os_wid, force_hide=True)
 
         boss.add_child = _add_child
 
@@ -100,7 +114,7 @@ def mark_os_window_detaching(tm: Any) -> None:
         _detaching_tms.add(tm)
 
 
-def unmark_os_window_detaching(tm: Any) -> None:
+def _unmark_os_window_detaching(tm: Any) -> None:
     if tm is not None:
         _detaching_tms.discard(tm)
 
@@ -109,9 +123,84 @@ def is_os_window_detaching(tm: Any) -> bool:
     return tm is not None and tm in _detaching_tms
 
 
-def is_task_window(window: Any) -> bool:
-    child = getattr(window, "child", None)
-    return is_task_cmdline(getattr(child, "argv", None)) if child is not None else False
+def is_hub_window(window: Any) -> bool:
+    return bool((getattr(window, "user_vars", None) or {}).get(USER_VAR_HC_HUB))
+
+
+def _is_hub_tm(tm: Any) -> bool:
+    if tm is None:
+        return False
+    return any(is_hub_window(w) for tab in getattr(tm, "tabs", ()) for w in tab)
+
+
+def find_hub_tm(boss: Any) -> Any:
+    for tm in boss.all_tab_managers:
+        if _is_hub_tm(tm):
+            return tm
+    return None
+
+
+def _signal_hub_pid(wid: int, sig: int) -> None:
+    pid = _hub_window_pids.get(wid)
+    if pid is None:
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        _hub_window_pids.pop(wid, None)
+    except PermissionError:
+        pass
+
+
+def register_hub_window(boss: Any, window_id: int, pid: int) -> None:
+    if window_id <= 0 or pid <= 0:
+        return
+    _hub_window_pids[window_id] = pid
+    win = boss.window_id_map.get(window_id)
+    if win is not None and not getattr(win, "is_focused", True):
+        _signal_hub_pid(window_id, signal.SIGUSR2)
+
+
+def unregister_hub_window(window_id: int) -> None:
+    _hub_window_pids.pop(window_id, None)
+
+
+def notify_hub_focus(window: Any, focused: bool) -> None:
+    _signal_hub_pid(int(window.id), signal.SIGUSR1 if focused else signal.SIGUSR2)
+
+
+def notify_hub_refresh(boss: Any) -> None:
+    for wid in list(_hub_window_pids):
+        win = boss.window_id_map.get(wid)
+        if win is None:
+            _hub_window_pids.pop(wid, None)
+            continue
+        if getattr(win, "is_focused", False):
+            _signal_hub_pid(wid, signal.SIGUSR1)
+
+
+def note_last_session_os_window(os_window_id: int) -> None:
+    global _last_session_os_wid
+    _last_session_os_wid = os_window_id
+
+
+def forget_os_window(os_window_id: int) -> None:
+    global _last_session_os_wid
+    if _last_session_os_wid == os_window_id:
+        _last_session_os_wid = None
+
+
+def focus_last_session(boss: Any) -> bool:
+    if _last_session_os_wid is not None:
+        tm = boss.os_window_map.get(_last_session_os_wid)
+        if tm is not None and tm_session_key(tm) is not None:
+            _focus_and_hide_hub(boss, int(tm.os_window_id))
+            return True
+    for tm in boss.all_tab_managers:
+        if tm_session_key(tm) is not None:
+            _focus_and_hide_hub(boss, int(tm.os_window_id))
+            return True
+    return False
 
 
 def update_window_unseen_state(wid: int, has_unseen: bool) -> bool:
@@ -123,12 +212,10 @@ def update_window_unseen_state(wid: int, has_unseen: bool) -> bool:
 def forget_window_state(wid: int, hc_id: str | None = None) -> None:
     _window_had_unseen.pop(wid, None)
     if hc_id:
-        with _mark_seen_lock:
-            _marked_finished_seen.discard(hc_id)
         _reopen_seen_deadline.pop(hc_id, None)
 
 
-def note_reopened_seen_terminals(hc_ids: set[str]) -> None:
+def _note_reopened_seen_terminals(hc_ids: set[str]) -> None:
     if not hc_ids:
         return
     deadline = time.monotonic() + _REOPEN_SEEN_TTL_SECONDS
@@ -145,44 +232,33 @@ def clear_reopen_seen(hc_id: str) -> None:
     _reopen_seen_deadline.pop(hc_id, None)
 
 
-def mark_hc_terminal_seen(hc_id: str, *, for_finished: bool = False) -> None:
-    op_key = (hc_id, for_finished)
+def mark_hc_terminal_seen(hc_id: str) -> None:
     with _mark_seen_lock:
-        if (for_finished and hc_id in _marked_finished_seen) or (
-            op_key in _mark_seen_in_flight
-        ):
+        if hc_id in _mark_seen_in_flight:
             return
-        _mark_seen_in_flight.add(op_key)
+        _mark_seen_in_flight.add(hc_id)
 
     def _run() -> None:
         client = HerdrClient()
         try:
             term = client.terminal_get(hc_id)
-            if for_finished:
-                if term.get("state") != "finished":
-                    return
-                raw_ts = term.get("finished_ms")
-            else:
-                root = term.get("status")
-                if (
-                    not isinstance(root, dict)
-                    or str(root.get("state") or "") not in OSC_UNSEEN_STATES
-                ):
-                    return
-                raw_ts = term.get("status_ms")
+            root = term.get("status")
+            if (
+                not isinstance(root, dict)
+                or str(root.get("state") or "") not in OSC_UNSEEN_STATES
+            ):
+                return
+            raw_ts = term.get("status_ms")
             if not isinstance(raw_ts, (int, float)):
                 return
             ts = int(raw_ts)
             if ts > term_seen_ms(term):
                 client.terminal_label(hc_id, {LABEL_KITTY_SEEN_MS: str(ts)})
-            if for_finished:
-                with _mark_seen_lock:
-                    _marked_finished_seen.add(hc_id)
         except RECOVERABLE_ERRORS as exc:
             log_kitty_error(f"herdr mark-seen failed for {hc_id}: {exc}")
         finally:
             with _mark_seen_lock:
-                _mark_seen_in_flight.discard(op_key)
+                _mark_seen_in_flight.discard(hc_id)
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -190,6 +266,13 @@ def mark_hc_terminal_seen(hc_id: str, *, for_finished: bool = False) -> None:
 def window_hc_id(window: Any) -> str | None:
     hc_id = (getattr(window, "user_vars", None) or {}).get(USER_VAR_HC_ID)
     return str(hc_id) if hc_id else None
+
+
+def window_screen_size(window: Any) -> tuple[int, int] | None:
+    screen = getattr(window, "screen", None)
+    if screen is None:
+        return None
+    return (max(20, int(screen.columns)), max(5, int(screen.lines)))
 
 
 def window_session_key(window: Any) -> SessionKey | None:
@@ -211,7 +294,7 @@ def tm_session_key(tm: Any) -> SessionKey | None:
     return None
 
 
-def find_open_session_tm(boss: Any, key: SessionKey) -> Any:
+def _find_open_session_tm(boss: Any, key: SessionKey) -> Any:
     for tm in boss.all_tab_managers:
         if tm_session_key(tm) == key:
             return tm
@@ -459,49 +542,173 @@ def launch_hc_window(
     )
 
 
-def _best_jump_window_id(tm: Any, client: HerdrClient) -> int | None:
-    terms_by_addr: dict[str, dict[str, Any]] = {}
-    with suppress(*RECOVERABLE_ERRORS):
-        terms_by_addr = client.terminals_by_addr(include_finished=True)
-    active_win = getattr(tm, "active_window", None)
-    best: tuple[int, int] | None = None
-    for tab in getattr(tm, "tabs", ()):
-        for w in tab:
-            hc_id = window_hc_id(w)
-            prio = max(
-                hc_term_jump_priority(terms_by_addr.get(hc_id) if hc_id else None),
-                1 if w is active_win else 0,
-            )
-            if prio > 0:
-                cand = (prio, -int(w.id))
-                if best is None or cand > best:
-                    best = cand
-    return -best[1] if best is not None else None
-
-
-def open_session_in_new_kitty(boss: Any, key: SessionKey) -> None:
-    existing_tm = find_open_session_tm(boss, key)
+def open_session_in_new_kitty(
+    boss: Any, key: SessionKey, *, hide_hub: bool = True
+) -> int:
+    existing_tm = _find_open_session_tm(boss, key)
     if existing_tm is not None:
-        if existing_tm is not getattr(boss, "active_tab_manager", None):
-            jump_wid = _best_jump_window_id(existing_tm, HerdrClient())
-            if jump_wid is not None:
-                boss.set_active_window(jump_wid, switch_os_window_if_needed=True)
-                return
-        boss.focus_os_window(existing_tm.os_window_id)
-        return
+        os_wid = int(existing_tm.os_window_id)
+        note_last_session_os_window(os_wid)
+        if hide_hub:
+            _focus_and_hide_hub(boss, os_wid)
+        return os_wid
 
     store = WorkspaceStore()
     seen_hc_ids: set[str] = set()
-    session, _ = build_or_create_session(store, key, seen_hc_ids=seen_hc_ids)
-    note_reopened_seen_terminals(seen_hc_ids)
+    session = build_or_create_session(store, key, seen_hc_ids=seen_hc_ids)
+    _note_reopened_seen_terminals(seen_hc_ids)
     os_window_id = int(boss.add_os_window(session))
+    note_last_session_os_window(os_window_id)
+    if hide_hub:
+        _focus_and_hide_hub(boss, os_window_id)
+    return os_window_id
+
+
+def _create_hub_os_window(boss: Any) -> Any:
+    launch_mod = importlib.import_module("kitty.launch")
+    kitty_exe = importlib.import_module("kitty.constants").kitty_exe()
+    opts, _ = launch_mod.parse_launch_args(
+        [
+            "--type=os-window",
+            "--os-window-title=herdr",
+            "--tab-title=herdr",
+            "--title=herdr",
+            f"--var={USER_VAR_HC_HUB}=1",
+            f"--cwd={os.path.expanduser('~')}",
+        ]
+    )
+    win = launch_mod.launch(
+        boss,
+        opts,
+        [kitty_exe, "+kitten", "herdr/status.py"],
+    )
+    if win is not None:
+        boss.focus_os_window(win.os_window_id)
+    return win
+
+
+def _set_hub_visible(os_wid: int, visible: bool) -> None:
+    with suppress(RuntimeError):
+        importlib.import_module("kitty.fast_data_types").toggle_os_window_visibility(
+            os_wid, visible=visible, move_to_active_screen=visible
+        )
+
+
+def _notify_tm_hub_focus(hub_tm: Any, focused: bool) -> None:
+    for tab in getattr(hub_tm, "tabs", ()):
+        for w in tab:
+            if is_hub_window(w):
+                notify_hub_focus(w, focused)
+
+
+def _hide_hub(boss: Any, *, force: bool = False) -> None:
+    hub_tm = find_hub_tm(boss)
+    if hub_tm is None:
+        return
+    if not force and not any(
+        tm_session_key(tm) is not None for tm in boss.all_tab_managers
+    ):
+        return
+    _set_hub_visible(int(hub_tm.os_window_id), False)
+    _notify_tm_hub_focus(hub_tm, False)
+
+
+def _focus_and_hide_hub(
+    boss: Any, os_window_id: int, *, force_hide: bool = False
+) -> None:
+    fdt = importlib.import_module("kitty.fast_data_types")
+    if getattr(fdt, "current_focused_os_window_id", lambda: 0)() == os_window_id:
+        _hide_hub(boss, force=force_hide)
+        return
+    is_wayland = getattr(
+        importlib.import_module("kitty.constants"), "is_wayland", lambda: False
+    )
+    if is_wayland() and hasattr(fdt, "run_with_activation_token"):
+        hub_tm = find_hub_tm(boss)
+        hub_os_wid = int(hub_tm.os_window_id) if hub_tm is not None else 0
+
+        def _doit(token: str = "") -> None:
+            fdt.focus_os_window(os_window_id, True, token)
+            _hide_hub(boss, force=force_hide)
+
+        if (hub_os_wid and fdt.run_with_activation_token(_doit, hub_os_wid)) or (
+            fdt.run_with_activation_token(_doit)
+        ):
+            return
     boss.focus_os_window(os_window_id)
+    _hide_hub(boss, force=force_hide)
+
+
+def focus_window_in_kitty(boss: Any, window_id: int) -> None:
+    os_wid = boss.set_active_window(window_id, switch_os_window_if_needed=False)
+    if os_wid is not None:
+        note_last_session_os_window(int(os_wid))
+        _focus_and_hide_hub(boss, int(os_wid))
+
+
+def open_or_focus_hub(boss: Any, *, toggle: bool = False) -> None:
+    ensure_herdr_hooks(boss)
+    active_tm = getattr(boss, "active_tab_manager", None)
+    if toggle and _is_hub_tm(active_tm):
+        focus_last_session(boss)
+        return
+    if active_tm is not None and tm_session_key(active_tm) is not None:
+        note_last_session_os_window(int(active_tm.os_window_id))
+    hub_tm = find_hub_tm(boss)
+    if hub_tm is not None:
+        _set_hub_visible(int(hub_tm.os_window_id), True)
+        boss.focus_os_window(hub_tm.os_window_id)
+        _notify_tm_hub_focus(hub_tm, True)
+        return
+    _create_hub_os_window(boss)
+
+
+def attach_hc_in_session(
+    boss: Any,
+    key: SessionKey,
+    hc_id: str,
+    *,
+    is_task: bool = True,
+    cwd: str | None = None,
+    title: str | None = None,
+) -> None:
+    tm = _find_open_session_tm(boss, key)
+    if tm is None:
+        open_session_in_new_kitty(boss, key, hide_hub=False)
+        tm = _find_open_session_tm(boss, key)
+        if tm is None:
+            return
+    os_wid = int(tm.os_window_id)
+    for tab in getattr(tm, "tabs", ()):
+        for w in tab:
+            if window_hc_id(w) == hc_id:
+                boss.set_active_window(w.id, switch_os_window_if_needed=False)
+                _focus_and_hide_hub(boss, os_wid)
+                return
+    anchor = getattr(tm, "active_window", None)
+    if anchor is None:
+        for tab in getattr(tm, "tabs", ()):
+            anchor = getattr(tab, "active_window", None) or next(iter(tab), None)
+            if anchor is not None:
+                break
+    new_win = launch_hc_window(
+        boss,
+        key,
+        hc_id,
+        is_task=is_task,
+        cwd=cwd,
+        src_win=anchor,
+        title=title,
+    )
+    if new_win is not None:
+        boss.set_active_window(new_win.id, switch_os_window_if_needed=False)
+    _focus_and_hide_hub(boss, os_wid)
 
 
 def rename_session_in_kitty(
     boss: Any, old_key: SessionKey, new_name: str
 ) -> SessionKey:
-    open_tm = find_open_session_tm(boss, old_key)
+    open_tm = _find_open_session_tm(boss, old_key)
     if open_tm is not None:
         _cancel_autosave_timer(open_tm)
     cleaned = new_name.strip()
@@ -526,7 +733,7 @@ def rename_session_in_kitty(
 
 
 def delete_session_in_kitty(boss: Any, key: SessionKey) -> None:
-    open_tm = find_open_session_tm(boss, key)
+    open_tm = _find_open_session_tm(boss, key)
     if open_tm is not None:
         mark_os_window_detaching(open_tm)
         _cancel_autosave_timer(open_tm)
@@ -534,7 +741,8 @@ def delete_session_in_kitty(boss: Any, key: SessionKey) -> None:
         _session_writer.run_sync(key, lambda: WorkspaceStore().delete(key))
     except BaseException:
         if open_tm is not None:
-            unmark_os_window_detaching(open_tm)
+            _unmark_os_window_detaching(open_tm)
         raise
     if open_tm is not None:
+        forget_os_window(int(open_tm.os_window_id))
         boss.mark_os_window_for_close(open_tm.os_window_id)

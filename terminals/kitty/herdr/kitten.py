@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import base64
 import importlib
+import json
 from typing import Any
 
-from .common import LABEL_KITTY_SESSION
+from .common import LABEL_KITTY_SESSION, RECOVERABLE_ERRORS, parse_session_spec
 from .kitty_bridge import (
-    RECOVERABLE_ERRORS,
+    attach_hc_in_session,
+    delete_session_in_kitty,
+    focus_last_session,
+    focus_window_in_kitty,
     launch_hc_window,
+    open_or_focus_hub,
+    open_session_in_new_kitty,
+    register_hub_window,
+    rename_session_in_kitty,
     resolve_window_cwd,
     tm_session_key,
+    window_screen_size,
 )
 from .store import WorkspaceStore
 
@@ -51,18 +61,12 @@ def _cmd_run(boss: Any, target_window_id: int, argv: list[str]) -> None:
         if not cmd_line:
             return
         try:
-            size: tuple[int, int] | None = None
-            if src_win is not None and getattr(src_win, "screen", None) is not None:
-                size = (
-                    max(20, int(src_win.screen.columns)),
-                    max(5, int(src_win.screen.lines)),
-                )
             created = store.client.terminal_run(
                 on=key.machine,
                 line=cmd_line,
                 cwd=cwd,
                 labels={LABEL_KITTY_SESSION: key.name},
-                size=size,
+                size=window_screen_size(src_win),
             )
             launch_hc_window(
                 boss,
@@ -90,6 +94,44 @@ def _cmd_run(boss: Any, target_window_id: int, argv: list[str]) -> None:
     )
 
 
+def _cmd_hub_action(boss: Any, argv: list[str]) -> None:
+    if not argv:
+        raise ValueError("Missing hub-action payload.")
+    raw = argv[0]
+    padded = raw + "=" * (-len(raw) % 4)
+    payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode())
+    action = payload.get("action")
+    if action == "hub_ready":
+        register_hub_window(
+            boss, int(payload.get("window_id") or 0), int(payload.get("pid") or 0)
+        )
+    elif action == "back":
+        focus_last_session(boss)
+    elif action == "focus" and payload.get("window_id") is not None:
+        focus_window_in_kitty(boss, int(payload["window_id"]))
+    elif action == "open" and payload.get("session"):
+        open_session_in_new_kitty(boss, parse_session_spec(str(payload["session"])))
+    elif action == "attach" and payload.get("hc_id") and payload.get("session"):
+        attach_hc_in_session(
+            boss,
+            parse_session_spec(str(payload["session"])),
+            str(payload["hc_id"]),
+            is_task=bool(payload.get("is_task")),
+            cwd=str(payload.get("cwd") or "") or None,
+            title=str(payload.get("title") or "") or None,
+        )
+    elif action == "rename" and payload.get("session") and payload.get("new_name"):
+        rename_session_in_kitty(
+            boss,
+            parse_session_spec(str(payload["session"])),
+            str(payload["new_name"]),
+        )
+    elif action == "rm" and payload.get("session"):
+        delete_session_in_kitty(boss, parse_session_spec(str(payload["session"])))
+    else:
+        raise ValueError(f"Unsupported hub-action: {action!r}")
+
+
 def main(_args: list[str]) -> str | None:
     return None
 
@@ -99,10 +141,22 @@ def handle_result(
     args: list[str], _answer: str | None, target_window_id: int, boss: Any
 ) -> None:
     cmd_args = args[1:] if len(args) > 1 else []
-    if not cmd_args or cmd_args[0] != "run":
-        boss.show_error("launch_wrapper.py", "Expected command: run.")
+    cmd = cmd_args[0] if cmd_args else ""
+    if cmd == "hub-action":
+        _cmd_hub_action(boss, cmd_args[1:])
+        return
+    if cmd not in ("run", "hub", "hub-toggle"):
+        boss.show_error(
+            "launch_wrapper.py",
+            "Expected command: hub, hub-toggle, run, or hub-action.",
+        )
         return
     try:
-        _cmd_run(boss, target_window_id, cmd_args[1:])
+        if cmd == "hub":
+            open_or_focus_hub(boss, toggle=False)
+        elif cmd == "hub-toggle":
+            open_or_focus_hub(boss, toggle=True)
+        else:
+            _cmd_run(boss, target_window_id, cmd_args[1:])
     except RECOVERABLE_ERRORS as exc:
-        boss.show_error("herdr-core (run)", str(exc))
+        boss.show_error(f"herdr-core ({cmd})", str(exc))

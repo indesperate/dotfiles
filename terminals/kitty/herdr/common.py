@@ -2,24 +2,28 @@ from __future__ import annotations
 
 import importlib
 import secrets
+import subprocess
 from contextlib import suppress
 from typing import Any, NamedTuple, TypedDict
 
 SESSIONS_DOC = "kitty-sessions"
-DEFAULT_HISTORY_LINES = 2000
+_DEFAULT_HISTORY_LINES = 2000
 
+USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 LABEL_KITTY_SESSION = "kitty_session"
 LABEL_KITTY_SEEN_MS = "kitty_seen_ms"
 
-_TASK_ARGV0_MARKER = "herdr-hc-task"
+RECOVERABLE_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    subprocess.SubprocessError,
+)
+
 OSC_UNSEEN_STATES = frozenset({"done", "error"})
-OSC_JUMP_PRIORITY: dict[str, int] = {
-    "blocked": 6,
-    "error": 5,
-    "done": 3,
-}
 _ADJECTIVES = (
     "amber",
     "brisk",
@@ -132,10 +136,6 @@ def qualify_address(address: str, machine: str | None) -> str:
     return address
 
 
-def is_task_cmdline(cmdline: list[str] | tuple[str, ...] | None) -> bool:
-    return bool(cmdline and len(cmdline) >= 4 and cmdline[3] == _TASK_ARGV0_MARKER)
-
-
 def term_seen_ms(term: dict[str, Any]) -> int:
     raw = (term.get("labels") or {}).get(LABEL_KITTY_SEEN_MS)
     if not raw:
@@ -158,18 +158,14 @@ def term_root_status_is_seen(term: dict[str, Any]) -> bool:
     return isinstance(raw_ms, (int, float)) and seen_ms > 0 and int(raw_ms) <= seen_ms
 
 
-def hc_term_osc_records(
-    term: dict[str, Any], *, include_seen: bool = False
-) -> list[dict[str, Any]]:
+def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     root = term.get("status")
     if isinstance(root, dict) and root.get("state"):
-        seen = term_root_status_is_seen(term)
-        if not seen or include_seen:
-            rec: dict[str, Any] = {"id": "", **root}
-            if seen:
-                rec["seen"] = True
-            records.append(rec)
+        rec: dict[str, Any] = {"id": "", **root}
+        if term_root_status_is_seen(term):
+            rec["seen"] = True
+        records.append(rec)
     raw_sub = term.get("records")
     if isinstance(raw_sub, dict):
         for rid, rec in raw_sub.items():
@@ -178,35 +174,13 @@ def hc_term_osc_records(
     return records
 
 
-def hc_term_jump_priority(term: dict[str, Any] | None) -> int:
-    if not term:
-        return 0
-    prio = max(
-        (
-            OSC_JUMP_PRIORITY.get(str(r.get("state") or ""), 0)
-            for r in hc_term_osc_records(term)
-        ),
-        default=0,
-    )
-    if not term.get("rm", True) and term.get("state") != "live":
-        raw_fin = term.get("finished_ms")
-        seen_ms = term_seen_ms(term)
-        if not (
-            isinstance(raw_fin, (int, float))
-            and seen_ms > 0
-            and int(raw_fin) <= seen_ms
-        ):
-            prio = max(prio, 4 if term.get("exit_code") not in (None, 0) else 2)
-    return prio
-
-
 def history_lines() -> int:
     with suppress(RuntimeError):
         opts = importlib.import_module("kitty.fast_data_types").get_options()
         lines = int(opts.scrollback_lines)
         if lines >= 0:
             return lines
-    return DEFAULT_HISTORY_LINES
+    return _DEFAULT_HISTORY_LINES
 
 
 def make_attach_exec_prefix(hc_bin: str, address: str) -> list[str]:
@@ -233,7 +207,7 @@ def make_task_viewer_cmd(hc_bin: str, address: str) -> list[str]:
         "/bin/sh",
         "-c",
         script,
-        _TASK_ARGV0_MARKER,
+        "herdr-hc-task",
         hc_bin,
         str(history_lines()),
         address,

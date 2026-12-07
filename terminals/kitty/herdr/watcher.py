@@ -2,22 +2,28 @@ from __future__ import annotations
 
 from typing import Any
 
-from .common import OSC_UNSEEN_STATES
+from .common import OSC_UNSEEN_STATES, RECOVERABLE_ERRORS
 from .kitty_bridge import (
-    RECOVERABLE_ERRORS,
     clear_reopen_seen,
     consume_reopen_seen,
     ensure_herdr_hooks,
+    find_hub_tm,
+    forget_os_window,
     forget_window_state,
+    is_hub_window,
     is_os_window_detaching,
-    is_task_window,
     log_kitty_error,
     mark_hc_terminal_seen,
     mark_os_window_detaching,
+    note_last_session_os_window,
+    notify_hub_focus,
+    notify_hub_refresh,
+    open_or_focus_hub,
     reconcile_empty_session,
     save_tm_session,
     schedule_autosave,
     tm_session_key,
+    unregister_hub_window,
     update_window_unseen_state,
     window_hc_id,
     window_session_key,
@@ -43,12 +49,18 @@ def on_resize(boss: Any, window: Any, _data: dict[str, Any]) -> None:
         schedule_autosave(boss, boss.os_window_map.get(window.os_window_id))
 
 
-def on_focus_change(_boss: Any, window: Any, data: dict[str, Any]) -> None:
-    if not data.get("focused"):
+def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
+    focused = bool(data.get("focused"))
+    if is_hub_window(window):
+        notify_hub_focus(window, focused)
         return
-    hc_id = window_hc_id(window)
-    if hc_id and is_task_window(window):
-        mark_hc_terminal_seen(hc_id, for_finished=True)
+    if not focused:
+        return
+    if (
+        window_session_key(window) is not None
+        or tm_session_key(_window_tm(boss, window)) is not None
+    ):
+        note_last_session_os_window(int(window.os_window_id))
 
 
 def on_program_status_change(_boss: Any, window: Any, data: dict[str, Any]) -> None:
@@ -73,9 +85,12 @@ def on_program_status_change(_boss: Any, window: Any, data: dict[str, Any]) -> N
 
 
 def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
-    tm = _window_tm(boss, window)
+    wid = int(window.id)
     hc_id = window_hc_id(window)
-    forget_window_state(int(window.id), hc_id)
+    forget_window_state(wid, hc_id)
+    unregister_hub_window(wid)
+
+    tm = _window_tm(boss, window)
     if tm is None or is_os_window_detaching(tm):
         return
 
@@ -87,10 +102,21 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
     if reason in ("os_window", "quit"):
         # Save once before Kitty destroys this OS window's tabs/windows.
         mark_os_window_detaching(tm)
+        forget_os_window(int(window.os_window_id))
         try:
             save_tm_session(tm, WorkspaceStore(), key_override=key)
         except RECOVERABLE_ERRORS as exc:
             log_kitty_error(f"herdr on_close save failed: {exc}")
+        has_other_session = any(
+            other is not tm
+            and not is_os_window_detaching(other)
+            and tm_session_key(other) is not None
+            for other in boss.all_tab_managers
+        )
+        if reason == "os_window" and not has_other_session and find_hub_tm(boss):
+            open_or_focus_hub(boss)
+        else:
+            notify_hub_refresh(boss)
     elif reason == "window" and hc_id:
         store = WorkspaceStore()
         # Explicit close_window / close_tab kills and removes the backend hc terminal.
@@ -114,3 +140,4 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
                 log_kitty_error(
                     f"herdr on_close reconcile failed for {key.display}: {exc}"
                 )
+            notify_hub_refresh(boss)

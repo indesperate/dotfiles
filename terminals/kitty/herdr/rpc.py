@@ -89,7 +89,6 @@ class HerdrClient:
         line: str | None = None,
         cwd: str | None = None,
         on: str | None = None,
-        env: dict[str, str] | None = None,
         labels: dict[str, str] | None = None,
         size: tuple[int, int] | None = None,
         keep: bool = False,
@@ -105,7 +104,7 @@ class HerdrClient:
                 "argv": argv or [],
                 "line": line,
                 "cwd": cwd,
-                "env": env or {},
+                "env": {},
                 "labels": labels or {},
                 "size": {"cols": size[0], "rows": size[1]} if size else None,
             },
@@ -128,6 +127,12 @@ class HerdrClient:
         except HerdrRPCError as err:
             if err.kind not in ("not_found", "live"):
                 raise
+
+    def machine_connect(self, machine: str) -> dict[str, Any]:
+        return self.call("machine.connect", {"machine": machine}) or {}
+
+    def machine_rm(self, machine: str) -> None:
+        self.call("machine.rm", {"machine": machine})
 
     def doc_get(self, name: str, *, on: str | None = None) -> dict[str, Any]:
         return self.call("doc.get", {"name": name, "on": on})

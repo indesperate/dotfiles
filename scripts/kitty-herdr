@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOCKET="${KITTY_HERDR_SOCKET:-unix:${XDG_RUNTIME_DIR:-/tmp}/kitty-herdr-$UID}"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/kitty/kitty-herdr.conf"
+
+if kitten @ --to "$SOCKET" action kitten launch_wrapper.py hub >/dev/null 2>&1; then
+  exit 0
+fi
+
+if [[ "$SOCKET" == unix:* && "$SOCKET" != unix:@* ]]; then
+  rm -f "${SOCKET#unix:}"
+fi
+exec kitty --config "$CONF" --listen-on "$SOCKET" --session herdr/hub.session
