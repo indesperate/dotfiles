@@ -12,6 +12,7 @@ from .common import (
     qualify_address,
     snapshot_layout_payload,
     strip_machine_prefix,
+    term_label_session,
     validate_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
@@ -131,8 +132,7 @@ class WorkspaceStore:
         return [
             a
             for a, info in terms_by_addr.items()
-            if addr_machine(a) == key.machine
-            and (info.get("labels") or {}).get(LABEL_KITTY_SESSION) == key.name
+            if addr_machine(a) == key.machine and term_label_session(info) == key.name
         ]
 
     def rename(

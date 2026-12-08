@@ -48,9 +48,9 @@ prefix_for_launch: Callable[[Any], list[str] | None] = _noop_prefix
 
 if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabled():
     _register_herdr_package()
-    from herdr.kitten import handle_result, main
-    from herdr.launch import prefix_for_launch as _herdr_prefix_for_launch
-    from herdr.watcher import (
+    from herdr.hooks import (
+        handle_result,
+        main,
         on_close,
         on_cwd_change,
         on_focus_change,
@@ -60,6 +60,7 @@ if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabl
         on_resize,
         on_tab_bar_dirty,
     )
+    from herdr.hooks import prefix_for_launch as _herdr_prefix_for_launch
 
     prefix_for_launch = _herdr_prefix_for_launch
 

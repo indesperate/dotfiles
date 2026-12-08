@@ -18,7 +18,7 @@ SESSIONS_DOC = "kitty-sessions"
 SESSION_WINDOW_CLASS = "kitty-herdr"
 HUB_WINDOW_CLASS = "kitty-herdr-hub"
 HUB_PANEL_COLUMNS = 108
-HUB_MIN_ROWS = 10
+HUB_MIN_ROWS = 5
 HUB_MAX_ROWS = 36
 _DEFAULT_HISTORY_LINES = 2000
 
@@ -37,6 +37,10 @@ RECOVERABLE_ERRORS = (
 
 OSC_UNSEEN_STATES = frozenset({"done", "error"})
 OSC_URGENT_STATES = frozenset({"blocked", "error"})
+ACTIVITY_SECTIONS = frozenset({"osc", "task"})
+WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
+WRAPPER_TITLES = WRAPPER_BIN_NAMES | {"sh"}
+SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
 
 _ADJECTIVES = (
     "amber",
@@ -109,7 +113,7 @@ class StatusEntry(NamedTuple):
     key: str
     section: str  # "osc" | "task" | "machine" | "session" | "pane"
     state: str
-    group: str = ""  # "NEEDS ATTENTION" | "WORKING" | "DONE" | "SESSIONS"
+    group: str = ""  # "NEEDS ATTENTION" | "WORKING" | "DONE" | "MACHINES" | ""
     kind: str | None = None
     progress: int | None = None
     app: str = ""
@@ -137,6 +141,10 @@ class StatusSnapshot(NamedTuple):
     error: str = ""
 
 
+def clamp_hub_rows(rows: int) -> int:
+    return max(HUB_MIN_ROWS, min(HUB_MAX_ROWS, rows))
+
+
 def random_session_name() -> str:
     return f"{secrets.choice(_ADJECTIVES)}-{secrets.choice(_NOUNS)}"
 
@@ -148,6 +156,13 @@ def validate_session_name(raw: str) -> str:
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
         )
     return name
+
+
+def split_session_display(session: str) -> tuple[str | None, str]:
+    if ":" in session:
+        machine, name = session.split(":", 1)
+        return machine or None, name
+    return None, session
 
 
 def parse_session_spec(raw: str) -> SessionKey:
@@ -248,6 +263,24 @@ def log_kitty_error(msg: str) -> None:
         importlib.import_module("kitty.utils").log_error(msg)
 
 
+def kitty_remote_action(
+    listen_on: str,
+    action: str,
+    *,
+    no_response: bool = True,
+    timeout: float = 1.0,
+) -> Any:
+    rc = importlib.import_module("kitty.remote_control")
+    cmd = rc.create_basic_command("action", {"action": action}, no_response=no_response)
+    return rc.do_io(
+        listen_on,
+        cmd,
+        no_response=no_response,
+        response_timeout=timeout,
+        encrypter=rc.NoEncryption(),
+    )
+
+
 def addr_machine(address: str) -> str | None:
     if "/" in address:
         return address.partition("/")[0] or None
@@ -266,6 +299,52 @@ def qualify_address(address: str, machine: str | None) -> str:
     return address
 
 
+def term_cwd(term: dict[str, Any]) -> str:
+    fg = term.get("foreground")
+    fg_cwd = fg.get("cwd") if isinstance(fg, dict) else None
+    return str(fg_cwd or term.get("cwd") or "")
+
+
+def term_label_session(term: dict[str, Any]) -> str:
+    labels = term.get("labels")
+    if isinstance(labels, dict):
+        return str(labels.get(LABEL_KITTY_SESSION) or "")
+    return ""
+
+
+def term_root_state(term: dict[str, Any]) -> str:
+    root = term.get("status")
+    return str(root.get("state") or "") if isinstance(root, dict) else ""
+
+
+def term_is_task(term: dict[str, Any]) -> bool:
+    return not term.get("rm", True)
+
+
+def term_is_restorable(term: dict[str, Any]) -> bool:
+    return term.get("state") == "live" or term_is_task(term)
+
+
+def term_is_live_with_pid(term: dict[str, Any]) -> bool:
+    return term.get("state") == "live" and term.get("pid") is not None
+
+
+def listing_terms_by_addr(listing: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    return {
+        str(t["address"]): t
+        for t in ((listing or {}).get("terminals") or ())
+        if isinstance(t, dict) and t.get("address")
+    }
+
+
+def listing_machine_states(listing: dict[str, Any] | None) -> dict[str, str]:
+    return {
+        str(m["name"]): str(m.get("state") or "")
+        for m in ((listing or {}).get("machines") or ())
+        if isinstance(m, dict) and m.get("name")
+    }
+
+
 def term_session_name(
     addr: str, terms_by_addr: dict[str, dict[str, Any]]
 ) -> str | None:
@@ -276,7 +355,7 @@ def term_session_name(
         info = terms_by_addr.get(cur)
         if info is None:
             break
-        if name := str((info.get("labels") or {}).get(LABEL_KITTY_SESSION) or ""):
+        if name := term_label_session(info):
             return name
         raw_parent = info.get("parent")
         if not raw_parent:
@@ -335,28 +414,25 @@ def decode_hub_action(encoded: str) -> dict[str, Any]:
     return data
 
 
-def status_entry_to_dict(entry: StatusEntry) -> dict[str, Any]:
+def _opt_int(val: Any) -> int | None:
+    return int(val) if val is not None else None
+
+
+def _status_entry_to_dict(entry: StatusEntry) -> dict[str, Any]:
     data = entry._asdict()
     data["status_counts"] = [[st, cnt] for st, cnt in entry.status_counts]
     return data
 
 
-def status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
-    raw_counts = raw.get("status_counts") or ()
-    counts = tuple(
-        (str(pair[0]), int(pair[1])) for pair in raw_counts if len(pair) >= 2
-    )
+def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
     raw_kind = raw.get("kind")
-    raw_prog = raw.get("progress")
-    raw_wid = raw.get("window_id")
-    raw_exit = raw.get("exit_code")
     return StatusEntry(
         key=str(raw["key"]),
         section=str(raw["section"]),
         state=str(raw["state"]),
         group=str(raw.get("group") or ""),
         kind=str(raw_kind) if raw_kind is not None else None,
-        progress=int(raw_prog) if raw_prog is not None else None,
+        progress=_opt_int(raw.get("progress")),
         app=str(raw.get("app") or ""),
         record_id=str(raw.get("record_id") or ""),
         title=str(raw.get("title") or ""),
@@ -364,20 +440,24 @@ def status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
         session=str(raw.get("session") or ""),
         tab_title=str(raw.get("tab_title") or ""),
         cwd=str(raw.get("cwd") or ""),
-        window_id=int(raw_wid) if raw_wid is not None else None,
+        window_id=_opt_int(raw.get("window_id")),
         hc_id=str(raw.get("hc_id") or ""),
-        exit_code=int(raw_exit) if raw_exit is not None else None,
+        exit_code=_opt_int(raw.get("exit_code")),
         seen=bool(raw.get("seen", False)),
-        status_counts=counts,
+        status_counts=tuple(
+            (str(pair[0]), int(pair[1]))
+            for pair in (raw.get("status_counts") or ())
+            if len(pair) >= 2
+        ),
         live_count=int(raw.get("live_count") or 0),
     )
 
 
 def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> bytes:
     payload = {
-        "entries": [status_entry_to_dict(e) for e in snapshot.entries],
+        "entries": [_status_entry_to_dict(e) for e in snapshot.entries],
         "session_panes": {
-            sname: [status_entry_to_dict(p) for p in panes]
+            sname: [_status_entry_to_dict(p) for p in panes]
             for sname, panes in snapshot.session_panes.items()
         },
         "error": snapshot.error,
@@ -390,20 +470,18 @@ def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
     data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     if not isinstance(data, dict):
         raise TypeError("Hub message must be a JSON object.")
-    entries = [status_entry_from_dict(item) for item in (data.get("entries") or ())]
-    session_panes = {
-        str(sname): [status_entry_from_dict(p) for p in panes]
-        for sname, panes in (data.get("session_panes") or {}).items()
-    }
     snapshot = StatusSnapshot(
-        entries=entries,
-        session_panes=session_panes,
+        entries=[_status_entry_from_dict(item) for item in (data.get("entries") or ())],
+        session_panes={
+            str(sname): [_status_entry_from_dict(p) for p in panes]
+            for sname, panes in (data.get("session_panes") or {}).items()
+        },
         error=str(data.get("error") or ""),
     )
     return snapshot, bool(data.get("shown", False))
 
 
-def history_lines() -> int:
+def _history_lines() -> int:
     with suppress(ImportError, RuntimeError):
         opts = importlib.import_module("kitty.fast_data_types").get_options()
         lines = int(opts.scrollback_lines)
@@ -420,37 +498,22 @@ def make_attach_exec_prefix(hc_bin: str, address: str) -> list[str]:
         'exec "$1" attach --history "$2" "$3"',
         "herdr-hc-wrap",
         hc_bin,
-        str(history_lines()),
-        address,
-    ]
-
-
-def make_task_viewer_cmd(hc_bin: str, address: str) -> list[str]:
-    script = (
-        '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
-        'printf "\\n[%s — press Enter to close]" "$3"; '
-        "IFS= read -r _; "
-        '"$1" rm "$3" 2>/dev/null || true'
-    )
-    return [
-        "/bin/sh",
-        "-c",
-        script,
-        "herdr-hc-task",
-        hc_bin,
-        str(history_lines()),
+        str(_history_lines()),
         address,
     ]
 
 
 def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
+    hist = str(_history_lines())
     if is_task:
-        return make_task_viewer_cmd(hc_bin, address)
-    return [hc_bin, "attach", "--history", str(history_lines()), address]
-
-
-_WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
-_SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
+        script = (
+            '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
+            'printf "\\n[%s — press Enter to close]" "$3"; '
+            "IFS= read -r _; "
+            '"$1" rm "$3" 2>/dev/null || true'
+        )
+        return ["/bin/sh", "-c", script, "herdr-hc-task", hc_bin, hist, address]
+    return [hc_bin, "attach", "--history", hist, address]
 
 
 def _argv_program_title(argv: Sequence[Any] | None) -> str:
@@ -460,11 +523,11 @@ def _argv_program_title(argv: Sequence[Any] | None) -> str:
     if not parts:
         return ""
     prog = os.path.basename(parts[0]).lstrip("-")
-    if prog in _SHELL_BIN_NAMES and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
+    if prog in SHELL_BIN_NAMES and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
         cmd_line = " ".join(parts[2].split())
         if cmd_line:
             return cmd_line[:40]
-    if prog in _WRAPPER_BIN_NAMES:
+    if prog in WRAPPER_BIN_NAMES:
         return ""
     return prog
 

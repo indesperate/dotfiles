@@ -14,6 +14,9 @@ from .common import (
     WindowSnap,
     addr_machine,
     make_pane_cmd,
+    term_cwd,
+    term_is_restorable,
+    term_is_task,
     term_session_name,
     term_window_titles,
 )
@@ -23,10 +26,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .store import WorkspaceStore
-
-
-def _term_is_restorable(info: dict[str, Any]) -> bool:
-    return info.get("state") == "live" or not info.get("rm", True)
 
 
 def _build_kitty_session(
@@ -51,9 +50,7 @@ def _build_kitty_session(
     def _add_pane(hc_id: str, old_wid: int = 0) -> None:
         nonlocal emitted_panes
         info = terms_by_addr[hc_id]
-        fg = info.get("foreground") or {}
-        cwd = fg.get("cwd") or info.get("cwd")
-        is_task = not info.get("rm", True)
+        cwd = term_cwd(info)
 
         args = [
             "--type=window",
@@ -63,7 +60,7 @@ def _build_kitty_session(
         # `hc attach` runs locally; only pass Kitty --cwd for local sessions.
         if not k.machine and cwd and os.path.isdir(cwd):
             args.append(f"--cwd={cwd}")
-        args.extend(make_pane_cmd(hc_bin, hc_id, is_task=is_task))
+        args.extend(make_pane_cmd(hc_bin, hc_id, is_task=term_is_task(info)))
         session.add_window(args)
         if old_wid:
             session.tabs[-1].windows[-1].serialized_id = old_wid
@@ -79,7 +76,7 @@ def _build_kitty_session(
             for w in tab_spec["windows"]:
                 hc_id = w["hc_id"]
                 info = terms_by_addr.get(hc_id)
-                if hc_id in used_addrs or info is None or not _term_is_restorable(info):
+                if hc_id in used_addrs or info is None or not term_is_restorable(info):
                     continue
                 used_addrs.add(hc_id)
                 surviving.append(w)
@@ -117,11 +114,11 @@ def _build_kitty_session(
             for addr, info in terms_by_addr.items()
             if addr not in used_addrs
             and addr_machine(addr) == k.machine
-            and _term_is_restorable(info)
+            and term_is_restorable(info)
             and term_session_name(addr, terms_by_addr) == k.name
         ),
         key=lambda a: (
-            0 if terms_by_addr[a].get("rm", True) else 1,
+            int(term_is_task(terms_by_addr[a])),
             int(terms_by_addr[a].get("created_ms") or 0),
             a,
         ),

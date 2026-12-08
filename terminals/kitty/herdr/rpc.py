@@ -17,7 +17,12 @@ from .common import (
     OSC_URGENT_STATES,
     RECOVERABLE_ERRORS,
     addr_machine,
+    listing_terms_by_addr,
     qualify_address,
+    term_is_live_with_pid,
+    term_is_task,
+    term_label_session,
+    term_root_state,
     term_status_token,
 )
 
@@ -53,22 +58,34 @@ def find_hc_binary() -> str:
     )
 
 
-def wake_kitty_main_loop(listen_on: str) -> None:
-    if not listen_on:
-        return
-    rc = importlib.import_module("kitty.remote_control")
-    cmd = rc.create_basic_command(
-        "action",
-        {"action": "kitten launch_wrapper.py engine-tick"},
-        no_response=True,
+def _spawn_hc_connect(
+    hc_bin: str | None, env: dict[str, str] | None
+) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        [hc_bin or find_hc_binary(), "connect"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env=env,
     )
-    rc.do_io(
-        listen_on,
-        cmd,
-        no_response=True,
-        response_timeout=1.0,
-        encrypter=rc.NoEncryption(),
-    )
+
+
+def _encode_rpc_request(
+    req_id: int, method: str, params: dict[str, Any] | None = None
+) -> bytes:
+    return (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
 
 
 def _drain_stderr(proc: subprocess.Popen[bytes]) -> str:
@@ -142,21 +159,11 @@ class HerdrClient:
         with self._in_flight_lock:
             return self._in_flight
 
-    def _resolve_bin(self) -> str:
-        return self._hc_bin or find_hc_binary()
-
     def _ensure_connected_locked(self) -> subprocess.Popen[bytes]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         self._close_locked()
-        self._proc = subprocess.Popen(
-            [self._resolve_bin(), "connect"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            env=self._env,
-        )
+        self._proc = _spawn_hc_connect(self._hc_bin, self._env)
         self._rx_buf.clear()
         return self._proc
 
@@ -183,9 +190,7 @@ class HerdrClient:
                     del self._rx_buf[: nl + 1]
                     return line
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"hc connect timed out after {timeout:.1f}s")
-                if not sel.select(remaining):
+                if remaining <= 0 or not sel.select(remaining):
                     raise TimeoutError(f"hc connect timed out after {timeout:.1f}s")
                 chunk = os.read(fd, 65536)
                 if not chunk:
@@ -210,18 +215,7 @@ class HerdrClient:
                     assert proc.stdin is not None
                     self._next_id += 1
                     req_id = self._next_id
-                    payload = (
-                        json.dumps(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "method": method,
-                                "params": params or {},
-                            },
-                            separators=(",", ":"),
-                        )
-                        + "\n"
-                    ).encode("utf-8")
+                    payload = _encode_rpc_request(req_id, method, params)
                     try:
                         proc.stdin.write(payload)
                         proc.stdin.flush()
@@ -274,7 +268,7 @@ class HerdrClient:
             if listing is None
             else listing
         )
-        return {str(t["address"]): t for t in data.get("terminals", [])}
+        return listing_terms_by_addr(data)
 
     def terminal_get(
         self, terminal: str, *, timeout: float | None = None
@@ -503,25 +497,54 @@ class HcEventSubscriber:
         with self._lock:
             return self._term_tokens.get(addr)
 
+    def observe_token(self, addr: str, token: tuple[int, int]) -> None:
+        with self._lock:
+            prev = self._term_tokens.get(addr)
+            if prev is None or token > prev:
+                self._term_tokens[addr] = token
+
+    def _forget_addr_locked(self, addr: str, *, include_recent: bool = False) -> None:
+        self.task_addrs.discard(addr)
+        self.session_by_addr.pop(addr, None)
+        self.last_urgent.pop(addr, None)
+        self.lost_at.pop(addr, None)
+        self._term_tokens.pop(addr, None)
+        if include_recent:
+            self._recently_restarted.pop(addr, None)
+
+    def _queue_restart_locked(self, addr: str, now: float | None = None) -> None:
+        self.lost_at.pop(addr, None)
+        self.restarted_addrs.append(addr)
+        self._recently_restarted[addr] = time.monotonic() if now is None else now
+
+    def _record_urgent_locked(self, addr: str, data: dict[str, Any]) -> bool:
+        state = term_root_state(data)
+        if state in OSC_URGENT_STATES:
+            if self.last_urgent.get(addr) != state:
+                self.last_urgent[addr] = state
+                self.bell_addrs.append(addr)
+                return True
+            return False
+        self.last_urgent.pop(addr, None)
+        return False
+
     def _seed_terminal_locked(
         self, term: dict[str, Any], *, track_urgent: bool = True
     ) -> None:
         addr = str(term.get("address") or "")
         if not addr:
             return
-        if term.get("rm") is False:
+        if term_is_task(term):
             self.task_addrs.add(addr)
         else:
             self.task_addrs.discard(addr)
-        labels = term.get("labels") or {}
-        if sess := str(labels.get(LABEL_KITTY_SESSION) or ""):
+        if sess := term_label_session(term):
             self.session_by_addr[addr] = sess
         else:
             self.session_by_addr.pop(addr, None)
         self._term_tokens[addr] = term_status_token(term)
         if track_urgent:
-            root = term.get("status")
-            state = str(root.get("state") or "") if isinstance(root, dict) else ""
+            state = term_root_state(term)
             if state in OSC_URGENT_STATES:
                 self.last_urgent[addr] = state
             else:
@@ -535,27 +558,26 @@ class HcEventSubscriber:
         seen_addrs: set[str] = set()
         queued_recovery = False
         for term in terminals:
-            if not isinstance(term, dict):
-                continue
-            addr = str(term.get("address") or "")
-            if not addr:
+            if not isinstance(term, dict) or not (
+                addr := str(term.get("address") or "")
+            ):
                 continue
             seen_addrs.add(addr)
             self._seed_terminal_locked(term, track_urgent=True)
             if term.get("state") == "live":
                 live_addrs.add(addr)
                 if term.get("pid") is not None and addr in self.lost_at:
-                    self.lost_at.pop(addr, None)
-                    self.restarted_addrs.append(addr)
-                    self._recently_restarted[addr] = now
+                    self._queue_restart_locked(addr, now)
                     queued_recovery = True
-        for stale in list(self.session_by_addr):
-            if stale not in seen_addrs:
-                self.session_by_addr.pop(stale, None)
-                self.task_addrs.discard(stale)
-                self.last_urgent.pop(stale, None)
-                self.lost_at.pop(stale, None)
-                self._term_tokens.pop(stale, None)
+        tracked = (
+            set(self.session_by_addr)
+            | self.task_addrs
+            | set(self.last_urgent)
+            | set(self.lost_at)
+            | set(self._term_tokens)
+        )
+        for stale in tracked - seen_addrs:
+            self._forget_addr_locked(stale)
         if is_resync and live_addrs:
             self._missed_resync = True
             self._hub_dirty = True
@@ -566,8 +588,7 @@ class HcEventSubscriber:
         self, msg: dict[str, Any], *, is_reconnect: bool = False
     ) -> bool:
         if "result" in msg and msg.get("id") == 1:
-            result = msg.get("result") or {}
-            terms = result.get("terminals") or []
+            terms = (msg.get("result") or {}).get("terminals") or []
             dirty_hub = is_reconnect and self._is_hub_visible()
             with self._lock:
                 should_wake = self._seed_snapshot_locked(terms, is_resync=is_reconnect)
@@ -590,9 +611,8 @@ class HcEventSubscriber:
 
         etype = str(params.get("type") or "")
         addr = str(params.get("terminal") or "")
-        data = params.get("data")
-        if not isinstance(data, dict):
-            data = {}
+        raw_data = params.get("data")
+        data = raw_data if isinstance(raw_data, dict) else {}
 
         inherit_label: tuple[str, str] | None = None
         bell_queued = False
@@ -602,49 +622,30 @@ class HcEventSubscriber:
             self._hub_dirty = True
             if etype == "created":
                 self._seed_terminal_locked(data, track_urgent=False)
-                labels = data.get("labels") or {}
-                if not labels.get(LABEL_KITTY_SESSION) and (
-                    raw_parent := data.get("parent")
-                ):
+                if not term_label_session(data) and (raw_parent := data.get("parent")):
                     parent_addr = qualify_address(str(raw_parent), addr_machine(addr))
                     if parent_sess := self.session_by_addr.get(parent_addr):
                         self.session_by_addr[addr] = parent_sess
                         inherit_label = (addr, parent_sess)
-                root = data.get("status")
-                state = str(root.get("state") or "") if isinstance(root, dict) else ""
-                if state in OSC_URGENT_STATES and self.last_urgent.get(addr) != state:
-                    self.last_urgent[addr] = state
-                    self.bell_addrs.append(addr)
-                    bell_queued = True
+                bell_queued = self._record_urgent_locked(addr, data)
                 if (
                     addr_machine(addr) is not None
                     and self._has_pending_recovery()
-                    and data.get("state") == "live"
-                    and data.get("pid") is not None
+                    and term_is_live_with_pid(data)
                 ):
-                    self.restarted_addrs.append(addr)
-                    self._recently_restarted[addr] = time.monotonic()
+                    self._queue_restart_locked(addr)
                     recovery_queued = True
             elif etype == "labels":
-                labels = data.get("labels") or {}
-                if sess := str(labels.get(LABEL_KITTY_SESSION) or ""):
+                if sess := term_label_session(data):
                     self.session_by_addr[addr] = sess
                 else:
                     self.session_by_addr.pop(addr, None)
             elif etype == "status":
-                root = data.get("status")
-                state = str(root.get("state") or "") if isinstance(root, dict) else ""
                 prev_turn, prev_ms = self._term_tokens.get(addr, (0, 0))
                 raw_ms = data.get("status_ms")
                 new_ms = int(raw_ms) if isinstance(raw_ms, (int, float)) else prev_ms
                 self._term_tokens[addr] = (prev_turn, new_ms)
-                if state in OSC_URGENT_STATES:
-                    if self.last_urgent.get(addr) != state:
-                        self.last_urgent[addr] = state
-                        self.bell_addrs.append(addr)
-                        bell_queued = True
-                else:
-                    self.last_urgent.pop(addr, None)
+                bell_queued = self._record_urgent_locked(addr, data)
             elif etype == "turn":
                 prev_turn, prev_ms = self._term_tokens.get(addr, (0, 0))
                 raw_turn = data.get("turn")
@@ -655,26 +656,18 @@ class HcEventSubscriber:
             elif etype == "lost":
                 self.lost_at[addr] = time.monotonic()
             elif etype == "restarted":
-                self.lost_at.pop(addr, None)
                 self._seed_terminal_locked(data, track_urgent=False)
-                self.restarted_addrs.append(addr)
-                self._recently_restarted[addr] = time.monotonic()
+                self._queue_restart_locked(addr)
                 recovery_queued = True
             elif etype == "finished":
                 was_task = addr in self.task_addrs
                 self.lost_at.pop(addr, None)
                 self.last_urgent.pop(addr, None)
-                exit_code = data.get("exit_code")
-                if was_task and exit_code not in (None, 0):
+                if was_task and data.get("exit_code") not in (None, 0):
                     self.bell_addrs.append(addr)
                     bell_queued = True
             elif etype == "removed":
-                self.task_addrs.discard(addr)
-                self.session_by_addr.pop(addr, None)
-                self.last_urgent.pop(addr, None)
-                self.lost_at.pop(addr, None)
-                self._term_tokens.pop(addr, None)
-                self._recently_restarted.pop(addr, None)
+                self._forget_addr_locked(addr, include_recent=True)
 
             if (
                 not recovery_queued
@@ -700,30 +693,10 @@ class HcEventSubscriber:
         while not self._stop_event.is_set():
             proc: subprocess.Popen[bytes] | None = None
             try:
-                hc_bin = self._hc_bin or find_hc_binary()
-                proc = subprocess.Popen(
-                    [hc_bin, "connect"],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                    env=self._env,
-                )
+                proc = _spawn_hc_connect(self._hc_bin, self._env)
                 self._proc = proc
                 assert proc.stdin is not None and proc.stdout is not None
-                req = (
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "method": "events.subscribe",
-                            "params": {},
-                        },
-                        separators=(",", ":"),
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                proc.stdin.write(req)
+                proc.stdin.write(_encode_rpc_request(1, "events.subscribe"))
                 proc.stdin.flush()
 
                 fd = proc.stdout.fileno()
@@ -733,8 +706,7 @@ class HcEventSubscriber:
                     if self._stop_r >= 0:
                         sel.register(self._stop_r, selectors.EVENT_READ, data="stop")
                     while not self._stop_event.is_set():
-                        events = sel.select()
-                        for key, _ in events:
+                        for key, _ in sel.select():
                             if key.data == "stop":
                                 break
                             chunk = os.read(fd, 65536)
