@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import importlib
 import os
 import secrets
@@ -101,6 +102,209 @@ def _is_wayland() -> bool:
     with suppress(ImportError):
         return bool(importlib.import_module("kitty.constants").is_wayland())
     return False
+
+
+_X11_CLIENT_MESSAGE = 33
+_X11_SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
+_X11_SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
+_X11_XA_ATOM = 4
+_X11_XA_CARDINAL = 6
+_X11_ALL_DESKTOPS = 0xFFFFFFFF
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("xclient", _XClientMessageEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+_x11_lib_loaded = False
+_x11_lib: ctypes.CDLL | None = None
+
+
+def _get_x11_lib() -> ctypes.CDLL | None:
+    global _x11_lib_loaded, _x11_lib
+    if _x11_lib_loaded:
+        return _x11_lib
+    _x11_lib_loaded = True
+    try:
+        lib = ctypes.CDLL("libX11.so.6")
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.POINTER(_XEvent),
+        ]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XRaiseWindow.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XFlush.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        _x11_lib = lib
+    except (OSError, AttributeError):
+        _x11_lib = None
+    return _x11_lib
+
+
+def _x11_get_ulong_prop(
+    lib: ctypes.CDLL,
+    dpy: int,
+    win: int,
+    prop_atom: int,
+    req_type: int,
+    max_items: int,
+) -> list[int]:
+    actual_type = ctypes.c_ulong(0)
+    actual_fmt = ctypes.c_int(0)
+    nitems = ctypes.c_ulong(0)
+    bytes_after = ctypes.c_ulong(0)
+    data = ctypes.c_void_p()
+    status = lib.XGetWindowProperty(
+        dpy,
+        win,
+        prop_atom,
+        0,
+        max_items,
+        0,
+        req_type,
+        ctypes.byref(actual_type),
+        ctypes.byref(actual_fmt),
+        ctypes.byref(nitems),
+        ctypes.byref(bytes_after),
+        ctypes.byref(data),
+    )
+    if not data.value:
+        return []
+    try:
+        if status != 0 or actual_fmt.value != 32 or not nitems.value:
+            return []
+        arr = ctypes.cast(data.value, ctypes.POINTER(ctypes.c_ulong))
+        return [int(arr[i]) for i in range(nitems.value)]
+    finally:
+        lib.XFree(data)
+
+
+def _x11_send_client_message(
+    lib: ctypes.CDLL,
+    dpy: int,
+    root: int,
+    target_win: int,
+    msg_type: int,
+    data: tuple[int, int, int, int, int],
+) -> None:
+    ev = _XEvent()
+    ev.xclient.type = _X11_CLIENT_MESSAGE
+    ev.xclient.send_event = 1
+    ev.xclient.display = dpy
+    ev.xclient.window = target_win
+    ev.xclient.message_type = msg_type
+    ev.xclient.format = 32
+    for idx, val in enumerate(data):
+        ev.xclient.data[idx] = val
+    lib.XSendEvent(
+        dpy,
+        root,
+        0,
+        _X11_SUBSTRUCTURE_REDIRECT_MASK | _X11_SUBSTRUCTURE_NOTIFY_MASK,
+        ctypes.byref(ev),
+    )
+
+
+def _x11_raise_and_activate(os_wid: int) -> bool:
+    if _is_wayland():
+        return False
+    try:
+        fdt = _fdt()
+        dpy = fdt.x11_display()
+        if not dpy:
+            return False
+        target_xid = int(fdt.x11_window_id(os_wid))
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
+        return False
+    if not target_xid:
+        return False
+    lib = _get_x11_lib()
+    if lib is None:
+        return False
+
+    dpy_ptr = int(dpy)
+    root = int(lib.XDefaultRootWindow(dpy_ptr))
+    if not root:
+        return False
+
+    a_supported = int(lib.XInternAtom(dpy_ptr, b"_NET_SUPPORTED", 0))
+    a_active = int(lib.XInternAtom(dpy_ptr, b"_NET_ACTIVE_WINDOW", 0))
+    supported = set(
+        _x11_get_ulong_prop(lib, dpy_ptr, root, a_supported, _X11_XA_ATOM, 256)
+    )
+    if a_active not in supported:
+        # Non-EWMH X11: raise to top of stack and let Kitty's focus_os_window
+        # call XSetInputFocus safely after checking window visibility.
+        lib.XRaiseWindow(dpy_ptr, target_xid)
+        lib.XFlush(dpy_ptr)
+        return False
+
+    a_wm_desk = int(lib.XInternAtom(dpy_ptr, b"_NET_WM_DESKTOP", 0))
+    a_cur_desk = int(lib.XInternAtom(dpy_ptr, b"_NET_CURRENT_DESKTOP", 0))
+    if a_wm_desk in supported and a_cur_desk in supported:
+        win_desks = _x11_get_ulong_prop(
+            lib, dpy_ptr, target_xid, a_wm_desk, _X11_XA_CARDINAL, 1
+        )
+        cur_desks = _x11_get_ulong_prop(
+            lib, dpy_ptr, root, a_cur_desk, _X11_XA_CARDINAL, 1
+        )
+        if (
+            win_desks
+            and cur_desks
+            and win_desks[0] != _X11_ALL_DESKTOPS
+            and win_desks[0] != cur_desks[0]
+        ):
+            _x11_send_client_message(
+                lib, dpy_ptr, root, root, a_cur_desk, (win_desks[0], 0, 0, 0, 0)
+            )
+
+    # EWMH source=2 (pager/switcher) bypasses WM focus-stealing prevention,
+    # unminimizes, raises, and focuses; XRaiseWindow reinforces top-of-stack order.
+    _x11_send_client_message(lib, dpy_ptr, root, target_xid, a_active, (2, 0, 0, 0, 0))
+    lib.XRaiseWindow(dpy_ptr, target_xid)
+    lib.XFlush(dpy_ptr)
+    return True
 
 
 def _term_is_lost(term: dict[str, Any]) -> bool:
@@ -1694,6 +1898,10 @@ class HerdrEngine:
             if set_width:
                 self._hub_sized_os_wid = hub_os_wid
 
+    def _focus_os_window(self, os_wid: int) -> None:
+        if not _x11_raise_and_activate(os_wid):
+            self.boss.focus_os_window(os_wid)
+
     def _show_hub_window(self, hub_os_wid: int) -> None:
         was_visible = self.is_hub_visible()
         was_focused = self._is_hub_focused(hub_os_wid) if was_visible else False
@@ -1710,7 +1918,7 @@ class HerdrEngine:
             with self._hub_clients_lock:
                 est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
             self._resize_hub(hub_os_wid, est_rows, set_width=True)
-        self.boss.focus_os_window(hub_os_wid)
+        self._focus_os_window(hub_os_wid)
         needs_shown = not was_visible or not was_focused
         sent_cached = self._broadcast_cached_shown() if needs_shown else False
         self.push_hub_snapshot(shown=needs_shown and not sent_cached)
@@ -1723,11 +1931,11 @@ class HerdrEngine:
             fdt = _fdt()
         except ImportError:
             fdt = None
-        if fdt is not None and int(fdt.current_focused_os_window_id()) == target_os_wid:
-            if hub_os_wid:
-                self._hide_hub_window(hub_os_wid)
-            return
         if fdt is not None and _is_wayland():
+            if int(fdt.current_focused_os_window_id()) == target_os_wid:
+                if hub_os_wid:
+                    self._hide_hub_window(hub_os_wid)
+                return
             # Mark Hub as hiding immediately so no late resize_hub touches the panel
             # while waiting for xdg_activation_token_v1.done.
             self._hub_visible = False
@@ -1759,9 +1967,15 @@ class HerdrEngine:
                         lambda _tid: _doit(""),
                     )
                 return
-        self.boss.focus_os_window(target_os_wid)
+            self.boss.focus_os_window(target_os_wid)
+            if hub_os_wid:
+                self._hide_hub_window(hub_os_wid)
+            return
+        # On X11, hide Hub before raising/activating target so Hub's UnmapNotify
+        # cannot cause the WM to revert focus back to the previous session window.
         if hub_os_wid:
             self._hide_hub_window(hub_os_wid)
+        self._focus_os_window(target_os_wid)
 
     def _create_hub_window(self) -> Any:
         launch_mod = importlib.import_module("kitty.launch")
@@ -1811,7 +2025,7 @@ class HerdrEngine:
                 self._hub_sized_os_wid = os_wid
             else:
                 self._resize_hub(os_wid, init_rows, set_width=True)
-            self.boss.focus_os_window(win.os_window_id)
+            self._focus_os_window(os_wid)
             self.push_hub_snapshot(shown=True)
         return win
 
