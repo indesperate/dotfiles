@@ -7,6 +7,7 @@ import os
 import sys
 import unicodedata
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 
@@ -31,13 +32,15 @@ def _register_herdr_package() -> None:
 _register_herdr_package()
 
 from herdr.common import (
+    OSC_UNSEEN_STATES,
     RECOVERABLE_ERRORS,
     SessionKey,
     StatusEntry,
     StatusSnapshot,
-    decode_hub_message,
+    decode_hub_frame,
     encode_hub_action,
     hub_socket_address,
+    parse_machine_add_spec,
     parse_session_spec,
     random_session_name,
     short_cwd,
@@ -51,6 +54,7 @@ _HUB_STREAM_LIMIT = 4 * 1024 * 1024
 _RECONNECT_INITIAL_SECONDS = 0.02
 _RECONNECT_MAX_SECONDS = 1.0
 _INITIAL_REFRESH_WAIT_SECONDS = 0.12
+_PEEK_HISTORY_LINES = 20
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
 _NORMAL_MOVE_DELTAS: dict[str, int] = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
 _KEY_MOVE_DELTAS: tuple[tuple[tuple[str, ...], int], ...] = (
@@ -340,7 +344,7 @@ def _dispatch_hub_action(payload: dict[str, Any]) -> str | None:
             listen_on,
             cmd,
             no_response=False,
-            response_timeout=10.0,
+            response_timeout=20.0,
             encrypter=rc.NoEncryption(),
         )
     except (*RECOVERABLE_ERRORS, EOFError) as exc:
@@ -475,6 +479,12 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         )
         if entry.kind == "task" and entry.state == "failed":
             segs.append((f"  failed({entry.exit_code})", "red", True))
+        if (
+            entry.tab_title
+            and entry.tab_title != entry.title
+            and entry.tab_title not in entry.title
+        ):
+            segs.append((f"  [{entry.tab_title}]", "gray", False))
         short_dir = short_cwd(entry.cwd)
         parent_short = short_cwd(row.parent_cwd)
         if (
@@ -538,16 +548,21 @@ _HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("j / k  ↑ / ↓", "Move cursor"),
     ("g / G", "Jump to top / bottom"),
     ("/", "Live filter sessions, panes & agents"),
-    ("l / →", "Expand node (or enter child / open leaf)"),
-    ("h / ←", "Collapse node (or jump to parent)"),
-    ("Space / Tab", "Toggle fold on machine or session"),
+    ("h / l  Space", "Collapse / expand tree node"),
+    ("CREATE (CONTEXT-AWARE)", ""),
+    ("a", "Quick add child (session / tab / auto split)"),
+    ("n", "New menu (p split · v/h · t tab · s sess · m mach · ! task)"),
+    ("!", "Run tracked task in current machine / session / CWD"),
     ("ACTIONS", ""),
-    ("Enter / o", "Open session or focus / attach pane"),
-    ("n / a", "New session on current machine"),
-    ("r", "Rename session"),
-    ("x / d", "Kill terminal / task or delete session / machine"),
-    ("R", "Refresh now"),
-    ("q / Esc / ^D", "Hide Hub / back to last session"),
+    ("Enter / o", "Open session, focus/attach pane, or connect machine"),
+    ("D", "Detach open session (save layout, keep hc alive)"),
+    ("r", "Rename session or open pane tab"),
+    ("m", "Mark done / error agent alert seen in-place"),
+    ("c", "Interrupt live terminal, task, or agent (Esc / ^C)"),
+    ("p", "Toggle inline output peek (hc read)"),
+    ("x / d", "Kill terminal / task or remove session / machine"),
+    ("R", "Refresh snapshot (and open peek)"),
+    ("q / Esc / ^D", "Close peek / clear filter / hide Hub"),
     ("Q", "Quit kitty-herdr daemon"),
     ("? / F1", "Toggle this help"),
 )
@@ -563,6 +578,37 @@ def _render_top_border(*, inner_cols: int, label: str = "herdr") -> str:
         + _styled(title, fg="cyan", bold=True)
         + _styled(f"{'─' * right_fill}╮", dim=True)
     )
+
+
+def _render_labeled_divider(*, inner_cols: int, label: str) -> str:
+    tag = _truncate(f" {label} ", max(1, inner_cols - 2))
+    right_fill = max(0, inner_cols - 1 - _wcswidth(tag))
+    return (
+        _styled("├─", dim=True)
+        + _styled(tag, fg="cyan")
+        + _styled(f"{'─' * right_fill}┤", dim=True)
+    )
+
+
+@dataclass
+class _Prompt:
+    kind: str  # "new_session" | "new_machine" | "run_task" | "rename_session" | "rename_tab"
+    label: str
+    hint: str
+    text: str = ""
+    prefix: str = ""
+    sep: str = ": "
+    error: str = ""
+    ctx: Any = None
+
+
+@dataclass
+class _PeekState:
+    hc_id: str
+    title: str = ""
+    lines: list[str] = field(default_factory=list)
+    loading: bool = True
+    error: str = ""
 
 
 class _StatusHandler(_BaseHandler):
@@ -581,20 +627,20 @@ class _StatusHandler(_BaseHandler):
         self.selected_idx = 0
         self.scroll_offset = 0
         self.status_note = ""
-        # "normal" | "filter" | "new" | "rename" | "confirm_rm" | "help"
+        # "normal" | "filter" | "new_menu" | "prompt" | "confirm_rm" | "help"
         self.mode = "normal"
         self.filter_text = ""
-        self.input_text = ""
-        self.input_error = ""
-        self.new_machine: str | None = None
+        self._prompt: _Prompt | None = None
         self.pending_rm: StatusEntry | None = None
-        self.pending_rename: SessionKey | None = None
+        self._peek: _PeekState | None = None
+        self._peek_gen = 0
         self._closing = False
         self._has_snapshot = False
         self._pending_urgent_snap = False
         self._action_in_flight = False
         self._reader_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
+        self._peek_task: asyncio.Task[None] | None = None
 
     def _resolve_socket_addr(self) -> str:
         if self._socket_addr is not None:
@@ -612,7 +658,7 @@ class _StatusHandler(_BaseHandler):
 
     def finalize(self) -> None:
         self._closing = True
-        for attr in ("_refresh_task", "_reader_task"):
+        for attr in ("_refresh_task", "_reader_task", "_peek_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -664,10 +710,15 @@ class _StatusHandler(_BaseHandler):
                     if not raw_line:
                         break
                     try:
-                        snap, shown = decode_hub_message(raw_line)
+                        kind, data = decode_hub_frame(raw_line)
                     except (TypeError, ValueError, KeyError):
                         continue
-                    self._apply_snapshot(snap, shown=shown)
+                    if kind == "peek":
+                        hc_id, text, err = data
+                        self._apply_peek(hc_id, text, error=err)
+                    else:
+                        snap, shown = data
+                        self._apply_snapshot(snap, shown=shown)
             except asyncio.CancelledError:
                 return
             except OSError:
@@ -724,15 +775,73 @@ class _StatusHandler(_BaseHandler):
         self._rebuild_visible(preserve_key=key)
         self._draw()
 
-    def _reset_transient_state(self, *, clear_filter: bool = True) -> None:
+    def _close_peek(self) -> None:
+        self._peek_gen += 1
+        if self._peek_task is not None:
+            self._peek_task.cancel()
+            self._peek_task = None
+        self._peek = None
+
+    def _apply_peek(self, hc_id: str, text: str, *, error: str = "") -> None:
+        if self._closing or self._peek is None or self._peek.hc_id != hc_id:
+            return
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        self._peek.lines = lines
+        self._peek.error = error
+        self._peek.loading = False
+        self._draw()
+
+    def _open_peek(self, entry: StatusEntry) -> None:
+        if not entry.hc_id:
+            return
+        self._close_peek()
+        gen, hc_id = self._peek_gen, entry.hc_id
+        self._peek = _PeekState(hc_id=hc_id, title=entry.title or entry.app)
+        self._draw()
+
+        async def _request() -> None:
+            try:
+                err = await self.asyncio_loop.run_in_executor(
+                    None,
+                    self._dispatcher,
+                    {"action": "peek", "hc_id": hc_id, "lines": _PEEK_HISTORY_LINES},
+                )
+            except asyncio.CancelledError:
+                return
+            except RECOVERABLE_ERRORS as exc:
+                err = str(exc)
+            if err and not self._closing and gen == self._peek_gen:
+                self._apply_peek(hc_id, "", error=err)
+
+        self._peek_task = self.asyncio_loop.create_task(_request())
+
+    def _toggle_peek(self) -> None:
+        entry = self._current_entry()
+        if entry is None or not entry.hc_id:
+            if self._peek is not None:
+                self._close_peek()
+            else:
+                self.status_note = "peek works on panes, tasks, and agents"
+            self._draw()
+            return
+        if self._peek is not None and self._peek.hc_id == entry.hc_id:
+            self._close_peek()
+            self._draw()
+            return
+        self._open_peek(entry)
+
+    def _reset_transient_state(
+        self, *, clear_filter: bool = True, clear_peek: bool = False
+    ) -> None:
         self.mode = "normal"
         if clear_filter:
             self.filter_text = ""
-        self.input_text = ""
-        self.input_error = ""
-        self.new_machine = None
+        if clear_peek:
+            self._close_peek()
+        self._prompt = None
         self.pending_rm = None
-        self.pending_rename = None
 
     def _apply_snapshot(self, snap: StatusSnapshot, *, shown: bool = False) -> None:
         if self._closing:
@@ -743,7 +852,7 @@ class _StatusHandler(_BaseHandler):
             self._refresh_task = None
         self.snapshot = snap
         if shown:
-            self._reset_transient_state()
+            self._reset_transient_state(clear_filter=True, clear_peek=True)
             self.status_note = ""
             self._pending_urgent_snap = True
         self._rebuild_visible()
@@ -783,7 +892,7 @@ class _StatusHandler(_BaseHandler):
                 return
             self._action_in_flight = True
         if action == "back":
-            self._reset_transient_state()
+            self._reset_transient_state(clear_filter=True, clear_peek=True)
         if busy_note:
             self.status_note = busy_note
             self._draw()
@@ -804,6 +913,14 @@ class _StatusHandler(_BaseHandler):
         if rows:
             self.selected_idx = max(0, min(len(rows) - 1, self.selected_idx + delta))
             self.status_note = ""
+            if self._peek is not None:
+                cur = self._current_entry()
+                if cur is not None and cur.hc_id:
+                    if cur.hc_id != self._peek.hc_id:
+                        self._open_peek(cur)
+                        return
+                else:
+                    self._close_peek()
             self._draw()
 
     def on_resize(self, new_size: Any) -> None:
@@ -831,62 +948,246 @@ class _StatusHandler(_BaseHandler):
         self.status_note = ""
         self._draw()
 
-    def _start_new_session(self, machine: str | None) -> None:
-        self.new_machine = machine
-        self.input_text = random_session_name()
-        self.input_error = ""
-        self.mode = "new"
+    def _create_menu_items(self, entry: StatusEntry | None) -> list[tuple[str, str]]:
+        tail = [("!", "task"), ("s", "session"), ("m", "machine")]
+        if entry is None:
+            return [("s", "session"), ("m", "machine")]
+        if entry.section == "machine":
+            return (
+                [("s", "session"), ("m", "machine"), ("!", "task")]
+                if entry.state == "connected"
+                else [("m", "machine")]
+            )
+        if entry.section == "pane":
+            return [
+                ("p", "split"),
+                ("v", "vsplit"),
+                ("h", "hsplit"),
+                ("t", "tab"),
+                *tail,
+            ]
+        if entry.session:
+            return [
+                ("t", "tab"),
+                ("p", "split"),
+                ("v", "vsplit"),
+                ("h", "hsplit"),
+                *tail,
+            ]
+        return [("s", "session"), ("m", "machine"), ("!", "task")]
+
+    def _start_new_menu(self) -> None:
+        self.mode = "new_menu"
+        self.status_note = ""
         self._draw()
 
-    def _new_session_from_selected(self) -> None:
+    def _quick_add_selected(self) -> None:
         entry = self._current_entry()
-        if entry is None:
-            self._start_new_session(None)
+        self._execute_create_kind(self._create_menu_items(entry)[0][0], entry)
+
+    def _handle_new_menu_key(self, key: str) -> None:
+        entry = self._current_entry()
+        items = self._create_menu_items(entry)
+        chosen = items[0][0] if key == "enter" else key
+        if any(k == chosen for k, _ in items):
+            self._execute_create_kind(chosen, entry)
+
+    def _execute_create_kind(self, kind: str, entry: StatusEntry | None) -> None:
+        self.mode = "normal"
+        if kind == "m":
+            self._start_new_machine()
             return
-        if entry.section == "machine":
+        if kind == "s":
+            self._start_new_session_for_entry(entry)
+            return
+        if kind == "!":
+            self._start_run_task(entry)
+            return
+        loc = {"t": "tab", "p": "split", "v": "vsplit", "h": "hsplit"}.get(kind)
+        if loc is not None and entry is not None and entry.session:
+            self._run_action(
+                {
+                    "action": "new_pane",
+                    "session": entry.session,
+                    "location": loc,
+                    "window_id": entry.window_id,
+                    "cwd": entry.cwd,
+                },
+                busy_note=f"opening {loc} in {entry.session}…",
+            )
+            return
+        self._draw()
+
+    def _open_prompt(self, prompt: _Prompt) -> None:
+        self._prompt = prompt
+        self.mode = "prompt"
+        self._draw()
+
+    def _start_new_session(self, machine: str | None) -> None:
+        self._open_prompt(
+            _Prompt(
+                kind="new_session",
+                label=f"New ({machine or 'local'})",
+                hint="Enter create · Esc cancel",
+                text=random_session_name(),
+                prefix=f"{machine}:" if machine else "",
+                ctx=machine,
+            )
+        )
+
+    def _start_new_session_for_entry(self, entry: StatusEntry | None) -> None:
+        if entry is not None and entry.section == "machine":
             if entry.state != "connected":
                 self.status_note = f"{entry.title}: {entry.state}"
                 self._draw()
                 return
             self._start_new_session(None if entry.title == "local" else entry.title)
             return
-        if entry.session:
+        machine: str | None = None
+        if entry is not None and entry.session:
             with suppress(ValueError):
-                self._start_new_session(parse_session_spec(entry.session).machine)
-                return
-        self._start_new_session(None)
+                machine = parse_session_spec(entry.session).machine
+        self._start_new_session(machine)
 
-    def _start_rename_session(self) -> None:
+    def _start_new_machine(self) -> None:
+        self._open_prompt(
+            _Prompt(
+                kind="new_machine",
+                label="Add machine",
+                hint="user@host or --name <n> --via <cmd> · Esc",
+            )
+        )
+
+    def _start_run_task(self, entry: StatusEntry | None = None) -> None:
+        cur = entry if entry is not None else self._current_entry()
+        target: dict[str, Any] = {
+            "session": "",
+            "machine": None,
+            "window_id": None,
+            "cwd": "",
+        }
+        if cur is not None and cur.section == "machine":
+            if cur.state != "connected":
+                self.status_note = f"{cur.title}: {cur.state}"
+                self._draw()
+                return
+            target["machine"] = None if cur.title == "local" else cur.title
+        elif cur is not None and cur.session:
+            with suppress(ValueError):
+                target["machine"] = parse_session_spec(cur.session).machine
+            target.update(session=cur.session, window_id=cur.window_id, cwd=cur.cwd)
+        where = target["session"] or target["machine"] or "local"
+        cwd_s = short_cwd(str(target["cwd"] or ""))
+        self._open_prompt(
+            _Prompt(
+                kind="run_task",
+                label=f"Run ({where}{(' ' + cwd_s) if cwd_s else ''}) $",
+                hint="Enter run · Esc cancel",
+                sep=" ",
+                ctx=target,
+            )
+        )
+
+    def _start_rename(self) -> None:
         entry = self._current_entry()
-        if entry is None or not entry.session:
+        if entry is None:
             return
-        try:
+        if entry.section == "pane" and entry.window_id is not None:
+            self._open_prompt(
+                _Prompt(
+                    kind="rename_tab",
+                    label="Rename tab",
+                    hint="Enter save · Esc cancel",
+                    text=entry.tab_title,
+                    ctx=entry.window_id,
+                )
+            )
+            return
+        if not entry.session:
+            return
+        with suppress(ValueError):
             key = parse_session_spec(entry.session)
-        except ValueError:
-            return
-        self.pending_rename = key
-        self.input_text, self.input_error, self.mode = key.name, "", "rename"
+            self._open_prompt(
+                _Prompt(
+                    kind="rename_session",
+                    label=f"Rename {key.display}",
+                    hint="Enter save · Esc cancel",
+                    text=key.name,
+                    prefix=f"{key.machine}:" if key.machine else "",
+                    ctx=key,
+                )
+            )
+
+    def _fail_prompt(self, msg: str) -> None:
+        if self._prompt is not None:
+            self._prompt.error = msg
         self._draw()
 
     def _submit_input(self) -> None:
-        try:
-            name = validate_session_name(self.input_text)
-        except ValueError:
-            self.input_error = "Invalid session name: cannot be empty or contain ':'."
-            self._draw()
+        pr = self._prompt
+        if pr is None:
+            self._cancel_mode()
             return
-        if self.mode == "new":
-            key = SessionKey(self.new_machine, name)
+        if pr.kind == "new_machine":
+            try:
+                parse_machine_add_spec(pr.text)
+            except ValueError as exc:
+                self._fail_prompt(str(exc))
+                return
+            spec = pr.text.strip()
+            self._reset_transient_state(clear_filter=False)
+            self._run_action(
+                {"action": "machine_add", "spec": spec},
+                ok_note="machine added",
+                busy_note="adding machine…",
+            )
+            return
+        if pr.kind == "run_task":
+            cmd = pr.text.strip()
+            if not cmd:
+                self._fail_prompt("Command cannot be empty.")
+                return
+            target = dict(pr.ctx or {})
+            self._reset_transient_state(clear_filter=False)
+            self._run_action(
+                {"action": "run_task", "line": cmd, **target},
+                busy_note=f"running {cmd[:24]}…",
+            )
+            return
+        if pr.kind == "new_session":
+            try:
+                name = validate_session_name(pr.text)
+            except ValueError:
+                self._fail_prompt(
+                    "Invalid session name: cannot be empty or contain ':'."
+                )
+                return
+            key = SessionKey(pr.ctx, name)
             self._reset_transient_state(clear_filter=False)
             self._run_action(
                 {"action": "open", "session": key.display},
                 busy_note=f"opening {key.display}…",
             )
             return
-        old_key = self.pending_rename
-        if old_key is None:
-            self._cancel_mode()
+        if pr.kind == "rename_tab":
+            title = pr.text.strip()
+            if not title:
+                self._fail_prompt("Tab title cannot be empty.")
+                return
+            wid = pr.ctx
+            self._reset_transient_state(clear_filter=False)
+            self._run_action(
+                {"action": "rename_tab", "window_id": wid, "title": title},
+                ok_note=f"tab renamed to {title}",
+                busy_note="renaming tab…",
+            )
             return
+        try:
+            name = validate_session_name(pr.text)
+        except ValueError:
+            self._fail_prompt("Invalid session name: cannot be empty or contain ':'.")
+            return
+        old_key: SessionKey = pr.ctx
         new_key = SessionKey(old_key.machine, name)
         if new_key == old_key:
             self._cancel_mode()
@@ -895,8 +1196,7 @@ class _StatusHandler(_BaseHandler):
             e.section == "session" and e.session == new_key.display
             for e in self.snapshot.entries
         ):
-            self.input_error = f"Session {new_key.display!r} already exists."
-            self._draw()
+            self._fail_prompt(f"Session {new_key.display!r} already exists.")
             return
         self._reset_transient_state(clear_filter=False)
         if old_key.display in self.expanded_sessions:
@@ -911,6 +1211,75 @@ class _StatusHandler(_BaseHandler):
             ok_note=f"renamed to {new_key.display}",
             busy_note=f"renaming {old_key.display}…",
         )
+
+    def _detach_selected(self) -> None:
+        entry = self._current_entry()
+        if entry is None or not entry.session:
+            self.status_note = "select an open session to detach"
+            self._draw()
+            return
+        is_open = (entry.section == "session" and entry.state == "open") or any(
+            e.section == "session" and e.session == entry.session and e.state == "open"
+            for e in self.snapshot.entries
+        )
+        if not is_open:
+            self.status_note = f"{entry.session} is already detached"
+            self._draw()
+            return
+        self._run_action(
+            {"action": "detach", "session": entry.session},
+            ok_note=f"detached {entry.session}",
+            busy_note=f"detaching {entry.session}…",
+        )
+
+    def _mark_seen_selected(self) -> None:
+        entry = self._current_entry()
+        if entry is None or entry.section != "osc" or not entry.hc_id:
+            self.status_note = "select an agent alert to mark seen"
+            self._draw()
+            return
+        if entry.seen:
+            self.status_note = "already seen"
+            self._draw()
+            return
+        if entry.state not in OSC_UNSEEN_STATES:
+            self.status_note = "only done/error alerts can be marked seen"
+            self._draw()
+            return
+        self._run_action(
+            {
+                "action": "mark_seen",
+                "hc_id": entry.hc_id,
+                "window_id": entry.window_id,
+            },
+            ok_note="marked seen",
+            busy_note="marking seen…",
+        )
+
+    def _interrupt_selected(self) -> None:
+        entry = self._current_entry()
+        if entry is None or not entry.hc_id:
+            self.status_note = "select a terminal, task, or agent"
+            self._draw()
+            return
+        if _is_task_entry(entry) and entry.state in ("finished", "failed"):
+            self.status_note = f"{entry.hc_id} already finished"
+            self._draw()
+            return
+        self._run_action(
+            {"action": "interrupt", "hc_id": entry.hc_id},
+            ok_note=f"interrupted {entry.hc_id}",
+            busy_note=f"interrupting {entry.hc_id}…",
+        )
+
+    def _refresh_now(self) -> None:
+        self._run_action({"action": "refresh"}, ok_note="refreshed")
+        if (
+            self._peek is not None
+            and (cur := self._current_entry()) is not None
+            and cur.hc_id
+        ):
+            self._open_peek(cur)
 
     def _remove_selected(self) -> None:
         entry = self._current_entry()
@@ -959,6 +1328,8 @@ class _StatusHandler(_BaseHandler):
             )
             return
         if entry.section in ("task", "osc", "pane") and entry.hc_id:
+            if self._peek is not None and self._peek.hc_id == entry.hc_id:
+                self._close_peek()
             self._run_action(
                 {"action": "rm_terminal", "hc_id": entry.hc_id},
                 ok_note=f"killed {entry.hc_id}",
@@ -1031,6 +1402,8 @@ class _StatusHandler(_BaseHandler):
             return
         if row.parent_key and self._select_key(row.parent_key):
             self.status_note = ""
+            if self._peek is not None:
+                self._close_peek()
             self._draw()
 
     def _enter_selected(self) -> None:
@@ -1073,7 +1446,10 @@ class _StatusHandler(_BaseHandler):
         self._draw()
 
     def _on_escape_normal(self) -> None:
-        if self.filter_text:
+        if self._peek is not None:
+            self._close_peek()
+            self._draw()
+        elif self.filter_text:
             self.filter_text = ""
             self._rebuild_visible()
             self._draw()
@@ -1087,16 +1463,21 @@ class _StatusHandler(_BaseHandler):
         actions: dict[str, Callable[[], None]] = {
             "?": self._toggle_help,
             "/": self._start_filter,
+            "!": self._start_run_task,
             "q": lambda: self._run_action({"action": "back"}),
             "Q": lambda: self._run_action({"action": "quit_daemon"}),
             "o": self._open_selected,
             " ": self._toggle_fold,
             "l": self._expand_or_enter_node,
             "h": self._collapse_or_parent,
-            "n": self._new_session_from_selected,
-            "a": self._new_session_from_selected,
-            "r": self._start_rename_session,
-            "R": lambda: self._run_action({"action": "refresh"}, ok_note="refreshed"),
+            "a": self._quick_add_selected,
+            "n": self._start_new_menu,
+            "r": self._start_rename,
+            "D": self._detach_selected,
+            "m": self._mark_seen_selected,
+            "c": self._interrupt_selected,
+            "p": self._toggle_peek,
+            "R": self._refresh_now,
             "x": self._remove_selected,
             "d": self._remove_selected,
         }
@@ -1118,9 +1499,9 @@ class _StatusHandler(_BaseHandler):
             self._rebuild_visible(snap_filter=True)
             self._draw()
             return
-        if self.mode in ("new", "rename"):
-            self.input_text += printable
-            self.input_error = ""
+        if self.mode == "prompt" and self._prompt is not None:
+            self._prompt.text += printable
+            self._prompt.error = ""
             self._draw()
             return
         if _in_bracketed_paste:
@@ -1128,6 +1509,9 @@ class _StatusHandler(_BaseHandler):
         if self.mode == "help":
             if any(c in ("?", "q") for c in printable):
                 self._cancel_mode()
+            return
+        if self.mode == "new_menu":
+            self._handle_new_menu_key(printable[0])
             return
         if self.mode == "confirm_rm":
             self._confirm_rm_key(printable[0])
@@ -1154,6 +1538,23 @@ class _StatusHandler(_BaseHandler):
                 )
             ):
                 self._cancel_mode()
+            return
+        if self.mode == "new_menu":
+            if key_event.type != 1:
+                return
+            if key_event.matches("esc") or key_event.matches("ctrl+c"):
+                self._cancel_mode()
+            elif key_event.matches("enter") or key_event.matches("kp_enter"):
+                self._handle_new_menu_key("enter")
+            elif key_event.text and not (
+                key_event.ctrl or key_event.alt or key_event.super
+            ):
+                self._handle_new_menu_key(key_event.text)
+            else:
+                for k in ("p", "v", "h", "t", "s", "m", "!"):
+                    if key_event.matches(k):
+                        self._handle_new_menu_key(k)
+                        return
             return
         if self.mode == "confirm_rm":
             if key_event.type == 1:
@@ -1188,16 +1589,16 @@ class _StatusHandler(_BaseHandler):
             ):
                 self.on_text(key_event.text)
             return
-        if self.mode in ("new", "rename"):
+        if self.mode == "prompt" and (pr := self._prompt) is not None:
             if key_event.matches("esc") or key_event.matches("ctrl+c"):
                 self._cancel_mode()
             elif key_event.matches("enter") or key_event.matches("kp_enter"):
                 self._submit_input()
             elif key_event.matches("backspace"):
-                self.input_text, self.input_error = self.input_text[:-1], ""
+                pr.text, pr.error = pr.text[:-1], ""
                 self._draw()
             elif key_event.matches("ctrl+u") or key_event.matches("ctrl+w"):
-                self.input_text = self.input_error = ""
+                pr.text = pr.error = ""
                 self._draw()
             elif key_event.text and not (
                 key_event.ctrl or key_event.alt or key_event.super
@@ -1216,6 +1617,9 @@ class _StatusHandler(_BaseHandler):
         if key_event.text == "/" or key_event.matches("/"):
             self._start_filter()
             return
+        if key_event.text == "!" or key_event.matches("!"):
+            self._start_run_task()
+            return
         press_actions: tuple[tuple[tuple[str, ...], Callable[[], None]], ...] = (
             (("f1", "?"), self._toggle_help),
             (("esc",), self._on_escape_normal),
@@ -1226,12 +1630,14 @@ class _StatusHandler(_BaseHandler):
             (("space", "tab"), self._toggle_fold),
             (("right", "l"), self._expand_or_enter_node),
             (("left", "h"), self._collapse_or_parent),
-            (("n", "a"), self._new_session_from_selected),
-            (("r",), self._start_rename_session),
-            (
-                ("shift+r",),
-                lambda: self._run_action({"action": "refresh"}, ok_note="refreshed"),
-            ),
+            (("a",), self._quick_add_selected),
+            (("n",), self._start_new_menu),
+            (("r",), self._start_rename),
+            (("shift+d",), self._detach_selected),
+            (("m",), self._mark_seen_selected),
+            (("c",), self._interrupt_selected),
+            (("p",), self._toggle_peek),
+            (("shift+r",), self._refresh_now),
             (("x", "d"), self._remove_selected),
         )
         for keys, fn in press_actions:
@@ -1239,11 +1645,44 @@ class _StatusHandler(_BaseHandler):
                 fn()
                 return
 
+    def _context_footer_hint(self, entry: StatusEntry | None) -> str:
+        if entry is None:
+            return " a session · n new… · / filter · ? help"
+        if entry.section == "machine":
+            if entry.state != "connected":
+                return " Enter connect · n new… · x rm · ? help"
+            if entry.title == "local":
+                return " a session · n new… · ! task · / filter · ? help"
+            return " a session · n new… · ! task · x rm · ? help"
+        if entry.section == "session":
+            if entry.state == "open":
+                return " Enter open · a tab · n new… · ! task · D detach · r rename · x del · ?"
+            return " Enter reopen · a tab · n new… · ! task · r rename · x del · ?"
+        if entry.section == "pane":
+            if entry.is_open:
+                return " Enter focus · a split · n new… · p peek · r tab · c ^C · x kill · ?"
+            return " Enter attach · a split · n new… · p peek · ! task · x kill · ?"
+        if entry.section == "osc":
+            if not entry.seen and entry.state in OSC_UNSEEN_STATES:
+                return " Enter jump · m seen · p peek · a tab · n new… · x kill · ?"
+            return " Enter jump · p peek · c ^C · a tab · n new… · x kill · ?"
+        if entry.state == "running":
+            return " Enter focus · p peek · c ^C · a tab · n new… · x kill · ?"
+        return " Enter attach · p peek · a tab · n new… · x rm · ?"
+
     def _render_footer(self, inner_cols: int) -> str:
         if self.mode == "help":
             return _styled(
                 _truncate(" Press ?, F1, q, or Esc to close help", inner_cols), dim=True
             )
+        if self.mode == "new_menu":
+            items = self._create_menu_items(self._current_entry())
+            parts = [
+                f"[Enter/{k}] {lbl}" if idx == 0 else f"[{k}] {lbl}"
+                for idx, (k, lbl) in enumerate(items)
+            ]
+            text = " New: " + " · ".join(parts) + "  (Esc)"
+            return _styled(_truncate(text, inner_cols), fg="cyan", bold=True)
         if self.mode == "filter":
             no_match = bool(self.filter_text.strip()) and not self.visible_rows
             hint = (
@@ -1257,24 +1696,16 @@ class _StatusHandler(_BaseHandler):
                 fg="red" if no_match else "cyan",
                 bold=True,
             )
-        if self.mode in ("new", "rename"):
-            if self.mode == "new":
-                pref = f"{self.new_machine}:" if self.new_machine else ""
-                label = f"New ({self.new_machine or 'local'})"
-                ok_hint = "Enter create · Esc cancel"
-            else:
-                rk = self.pending_rename
-                pref = f"{rk.machine}:" if rk and rk.machine else ""
-                label = f"Rename {rk.display}" if rk else "Rename"
-                ok_hint = "Enter save · Esc cancel"
+        if self.mode == "prompt" and (pr := self._prompt) is not None:
+            body_text = f"{pr.label}{pr.sep}{pr.prefix}{pr.text}█"
             text = (
-                f" {self.input_error} | {label}: {pref}{self.input_text}█"
-                if self.input_error
-                else f" {label}: {pref}{self.input_text}█  ({ok_hint})"
+                f" {pr.error} | {body_text}"
+                if pr.error
+                else f" {body_text}  ({pr.hint})"
             )
             return _styled(
                 _truncate(text, inner_cols),
-                fg="red" if self.input_error else "cyan",
+                fg="red" if pr.error else "cyan",
                 bold=True,
             )
         if self.mode == "confirm_rm" and self.pending_rm is not None:
@@ -1305,6 +1736,7 @@ class _StatusHandler(_BaseHandler):
             return _styled(
                 _truncate(f" {what} [y/N]", inner_cols), fg="yellow", bold=True
             )
+        cur = self._current_entry()
         if self.filter_text:
             footer = f" [/{self.filter_text}] · Esc clear · ? help"
         elif self.status_note:
@@ -1312,8 +1744,7 @@ class _StatusHandler(_BaseHandler):
         elif self.snapshot.error:
             footer = f" [err: {self.snapshot.error}] · ? help"
         else:
-            footer = " / filter · ? / F1 help"
-        cur = self._current_entry()
+            footer = self._context_footer_hint(cur)
         if cur is not None and cur.hc_id:
             right = f"{cur.hc_id} "
             right_w = _wcswidth(right)
@@ -1331,6 +1762,9 @@ class _StatusHandler(_BaseHandler):
         cols: int,
         rows: int,
         list_rows: int,
+        peek_label: str = "",
+        peek_body: list[str] | None = None,
+        peek_rows: int = 0,
     ) -> None:
         inner_cols = max(1, cols - 2)
         vbar = _styled("│", dim=True)
@@ -1342,6 +1776,13 @@ class _StatusHandler(_BaseHandler):
         framed.extend(_box_line(line) for line in body[:list_rows])
         while len(framed) < list_rows + 1:
             framed.append(_box_line(""))
+        if peek_rows > 0 and peek_body is not None:
+            framed.append(
+                _render_labeled_divider(inner_cols=inner_cols, label=peek_label)
+            )
+            framed.extend(_box_line(line) for line in peek_body[:peek_rows])
+            while len(framed) < list_rows + 2 + peek_rows:
+                framed.append(_box_line(""))
         framed.extend(
             [
                 _styled(f"├{'─' * inner_cols}┤", dim=True),
@@ -1394,6 +1835,29 @@ class _StatusHandler(_BaseHandler):
             )
             return
 
+        peek_rows = 0
+        peek_label = ""
+        peek_body: list[str] | None = None
+        if (pk := self._peek) is not None and raw_rows >= 9:
+            peek_rows = min(6, max(2, (raw_rows - 4) // 3))
+            list_rows = max(2, raw_rows - 4 - peek_rows - 1)
+            peek_label = (
+                f"peek {pk.hc_id} · {pk.title}" if pk.title else f"peek {pk.hc_id}"
+            )
+            if pk.loading:
+                peek_body = [_styled(_truncate(" Loading…", inner_cols), dim=True)]
+            elif pk.error:
+                peek_body = [
+                    _styled(_truncate(f" err: {pk.error}", inner_cols), fg="red")
+                ]
+            elif not pk.lines:
+                peek_body = [_styled(_truncate(" (empty)", inner_cols), dim=True)]
+            else:
+                peek_body = [
+                    _styled(_truncate(f" {ln}", inner_cols), dim=True)
+                    for ln in pk.lines[-peek_rows:]
+                ]
+
         visible = self.visible_rows
         display_items: list[str | int] = []
         last_group, selected_row = "", 0
@@ -1432,6 +1896,9 @@ class _StatusHandler(_BaseHandler):
             cols=raw_cols,
             rows=raw_rows,
             list_rows=list_rows,
+            peek_label=peek_label,
+            peek_body=peek_body,
+            peek_rows=peek_rows,
         )
 
 

@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import secrets
+import shlex
 import subprocess
 from contextlib import suppress
 from typing import Any, NamedTuple, NotRequired, TypedDict
@@ -163,6 +164,71 @@ def parse_session_spec(raw: str) -> SessionKey:
     return SessionKey(machine, name)
 
 
+def parse_machine_add_spec(raw: str) -> dict[str, Any]:
+    tokens = shlex.split(raw.strip())
+    if not tokens:
+        raise ValueError(
+            "Enter an SSH target (e.g. user@host) or --name <name> --via <cmd>."
+        )
+    opts: dict[str, str] = {}
+    temporary = False
+    pos: list[str] = []
+    it = iter(tokens)
+    for tok in it:
+        if tok in ("--temp", "--temporary"):
+            temporary = True
+        elif tok.startswith("-"):
+            key, has_eq, val = tok.partition("=")
+            dest = {
+                "--name": "name",
+                "-n": "name",
+                "--via": "via",
+                "--session": "session",
+            }.get(key)
+            if dest is None:
+                raise ValueError(f"Unknown option {tok!r}.")
+            if not has_eq:
+                nxt = next(it, None)
+                if nxt is None:
+                    raise ValueError(f"Missing value after {key}.")
+                val = nxt
+            opts[dest] = val
+        else:
+            pos.append(tok)
+
+    name, via, session = opts.get("name"), opts.get("via"), opts.get("session")
+    target: str | None = None
+    if len(pos) == 1:
+        target = pos[0]
+    elif len(pos) == 2 and not name and not via:
+        name, target = pos
+    elif pos:
+        raise ValueError(
+            "Expected <target>, <name> <target>, or --name <name> --via <cmd>."
+        )
+    if target and via:
+        raise ValueError("Specify either an SSH target or --via, not both.")
+    if not target and not via:
+        raise ValueError(
+            "Enter an SSH target (e.g. user@host) or --name <name> --via <cmd>."
+        )
+    if via and not name:
+        raise ValueError("--via requires --name <name>.")
+    if name is not None:
+        name = name.strip()
+        if not name or name == "local" or any(ch in name for ch in ":/ \t\n\r"):
+            raise ValueError(
+                f"Invalid machine name {name!r}: cannot be 'local', empty, or contain ':', '/', or spaces."
+            )
+    return {
+        "target": target,
+        "via": via,
+        "name": name,
+        "session": session,
+        "temporary": temporary,
+    }
+
+
 def short_cwd(cwd: str) -> str:
     if not cwd:
         return ""
@@ -318,23 +384,42 @@ def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> byte
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
-    text = line.decode("utf-8") if isinstance(line, bytes) else line
-    data = json.loads(text)
+def encode_hub_peek(hc_id: str, text: str, *, error: str = "") -> bytes:
+    payload = {"type": "peek", "hc_id": hc_id, "text": text, "error": error}
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def decode_hub_frame(line: str | bytes) -> tuple[str, Any]:
+    data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     if not isinstance(data, dict):
         raise TypeError("Hub message must be a JSON object.")
+    if data.get("type") == "peek":
+        return (
+            "peek",
+            (
+                str(data.get("hc_id") or ""),
+                str(data.get("text") or ""),
+                str(data.get("error") or ""),
+            ),
+        )
     entries = [status_entry_from_dict(item) for item in (data.get("entries") or ())]
-    raw_panes = data.get("session_panes") or {}
     session_panes = {
         str(sname): [status_entry_from_dict(p) for p in panes]
-        for sname, panes in raw_panes.items()
+        for sname, panes in (data.get("session_panes") or {}).items()
     }
     snapshot = StatusSnapshot(
         entries=entries,
         session_panes=session_panes,
         error=str(data.get("error") or ""),
     )
-    return snapshot, bool(data.get("shown", False))
+    return ("snapshot", (snapshot, bool(data.get("shown", False))))
+
+
+def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
+    kind, payload = decode_hub_frame(line)
+    if kind != "snapshot":
+        raise TypeError(f"Expected snapshot hub frame, got {kind!r}.")
+    return payload
 
 
 def history_lines() -> int:
