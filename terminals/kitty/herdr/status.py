@@ -7,7 +7,7 @@ import os
 import sys
 import unicodedata
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 
@@ -39,7 +39,7 @@ from herdr.common import (
     SessionKey,
     StatusEntry,
     StatusSnapshot,
-    decode_hub_frame,
+    decode_hub_message,
     encode_hub_action,
     hub_socket_address,
     parse_machine_add_spec,
@@ -56,7 +56,6 @@ _HUB_STREAM_LIMIT = 4 * 1024 * 1024
 _RECONNECT_INITIAL_SECONDS = 0.02
 _RECONNECT_MAX_SECONDS = 1.0
 _INITIAL_REFRESH_WAIT_SECONDS = 0.12
-_PEEK_HISTORY_LINES = 20
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
 _HUB_HIDING_ACTIONS = frozenset(
     {
@@ -102,11 +101,171 @@ _GROUP_COLORS: dict[str, str] = {
     "NEEDS ATTENTION": "yellow",
     "WORKING": "cyan",
     "DONE": "green",
-    "SESSIONS": "blue",
+    "MACHINES": "gray",
 }
+_ACTIVITY_SECTIONS = frozenset({"osc", "task"})
 _ICON_LOCAL, _ICON_REMOTE = "\U000f0322", "\U000f048b"
 _ICON_TERM = "\ue795"
+_ICON_AGENT = "\U000f06a9"
 _ICON_EXPANDED, _ICON_COLLAPSED = "\uf47c", "\uf460"
+_ACTIVE_PANE_OSC_STATES = frozenset({"blocked", "error", "working", "done"})
+_CMD_WRAPPERS = frozenset(
+    {"env", "sudo", "doas", "time", "nice", "nohup", "exec", "command"}
+)
+_PROGRAM_ICONS: dict[str, tuple[str, str]] = {
+    # Coding agents
+    "claude": (_ICON_AGENT, "magenta"),
+    "codex": (_ICON_AGENT, "cyan"),
+    "pi": (_ICON_AGENT, "magenta"),
+    "opencode": (_ICON_AGENT, "cyan"),
+    "gemini": ("\U000f0674", "blue"),
+    "aider": (_ICON_AGENT, "green"),
+    "amp": (_ICON_AGENT, "magenta"),
+    "goose": (_ICON_AGENT, "magenta"),
+    "copilot": (_ICON_AGENT, "cyan"),
+    # Shells (matching shells/starship/starship.toml)
+    "bash": ("\uebca", "green"),
+    "sh": ("\uebca", "green"),
+    "dash": ("\uebca", "green"),
+    "ash": ("\uebca", "green"),
+    "zsh": ("\U000f0b21", "green"),
+    "fish": ("\U000f023a", "cyan"),
+    "nu": ("\uf27d", "green"),
+    "nushell": ("\uf27d", "green"),
+    "pwsh": ("\uebc7", "blue"),
+    "powershell": ("\uebc7", "blue"),
+    # Editors
+    "nvim": ("\ue6ae", "green"),
+    "vim": ("\ue62b", "green"),
+    "vi": ("\ue62b", "green"),
+    "view": ("\ue62b", "green"),
+    "vimdiff": ("\ue62b", "green"),
+    "hx": ("\uf044", "magenta"),
+    "helix": ("\uf044", "magenta"),
+    "emacs": ("\uf044", "magenta"),
+    "nano": ("\uf044", "green"),
+    "micro": ("\uf044", "green"),
+    # Git / VCS
+    "git": ("\ue702", "yellow"),
+    "lazygit": ("\ue702", "yellow"),
+    "tig": ("\ue702", "yellow"),
+    "gh": ("\ue709", "cyan"),
+    "jj": ("\ue702", "yellow"),
+    # Languages & build tools
+    "python": ("\ue606", "yellow"),
+    "pytest": ("\ue606", "yellow"),
+    "ipython": ("\ue606", "yellow"),
+    "uv": ("\ue606", "yellow"),
+    "pip": ("\ue606", "yellow"),
+    "ruff": ("\ue606", "yellow"),
+    "mypy": ("\ue606", "yellow"),
+    "ty": ("\ue606", "yellow"),
+    "cargo": ("\ue7a8", "yellow"),
+    "rustc": ("\ue7a8", "yellow"),
+    "rustup": ("\ue7a8", "yellow"),
+    "go": ("\ue627", "cyan"),
+    "dlv": ("\ue627", "cyan"),
+    "zig": ("\ue6a9", "yellow"),
+    "gcc": ("\ue61d", "blue"),
+    "g++": ("\ue61d", "blue"),
+    "clang": ("\ue61d", "blue"),
+    "clang++": ("\ue61d", "blue"),
+    "cc": ("\ue61d", "blue"),
+    "c++": ("\ue61d", "blue"),
+    "cmake": ("\ue61d", "blue"),
+    "make": ("\ue61d", "blue"),
+    "ninja": ("\ue61d", "blue"),
+    "gdb": ("\ue61d", "blue"),
+    "lldb": ("\ue61d", "blue"),
+    "ghc": ("\ue61f", "magenta"),
+    "ghci": ("\ue61f", "magenta"),
+    "cabal": ("\ue61f", "magenta"),
+    "stack": ("\ue61f", "magenta"),
+    "node": ("\ue718", "green"),
+    "npm": ("\ue718", "green"),
+    "npx": ("\ue718", "green"),
+    "pnpm": ("\ue718", "green"),
+    "yarn": ("\ue718", "green"),
+    "bun": ("\ue718", "yellow"),
+    "deno": ("\ue718", "cyan"),
+    "tsc": ("\ue718", "blue"),
+    "tsx": ("\ue718", "blue"),
+    "vite": ("\ue718", "magenta"),
+    "eslint": ("\ue718", "magenta"),
+    "lua": ("\ue620", "blue"),
+    "luajit": ("\ue620", "blue"),
+    "ruby": ("\ue739", "red"),
+    "bundle": ("\ue739", "red"),
+    "rails": ("\ue739", "red"),
+    "java": ("\ue738", "yellow"),
+    "mvn": ("\ue738", "yellow"),
+    "gradle": ("\ue738", "yellow"),
+    # Containers / remote
+    "docker": ("\uf308", "blue"),
+    "podman": ("\uf308", "blue"),
+    "kubectl": ("\U000f10fe", "blue"),
+    "k9s": ("\U000f10fe", "blue"),
+    "helm": ("\U000f10fe", "blue"),
+    "ssh": (_ICON_REMOTE, "cyan"),
+    "mosh": (_ICON_REMOTE, "cyan"),
+    "scp": (_ICON_REMOTE, "cyan"),
+    "rsync": (_ICON_REMOTE, "cyan"),
+    # Monitors / files / docs / search / db / web
+    "htop": ("\uf080", "cyan"),
+    "btop": ("\uf080", "cyan"),
+    "top": ("\uf080", "cyan"),
+    "nvtop": ("\uf080", "green"),
+    "btm": ("\uf080", "cyan"),
+    "yazi": ("\uf07b", "yellow"),
+    "ranger": ("\uf07b", "yellow"),
+    "lf": ("\uf07b", "yellow"),
+    "man": ("\uf02d", "blue"),
+    "less": ("\uf02d", "gray"),
+    "bat": ("\uf02d", "yellow"),
+    "rg": ("\uf002", "cyan"),
+    "fzf": ("\uf002", "cyan"),
+    "fd": ("\uf002", "cyan"),
+    "psql": ("\uf1c0", "blue"),
+    "sqlite3": ("\uf1c0", "blue"),
+    "mysql": ("\uf1c0", "blue"),
+    "redis-cli": ("\uf1c0", "red"),
+    "mongosh": ("\uf1c0", "green"),
+    "curl": ("\uf0ac", "cyan"),
+    "http": ("\uf0ac", "cyan"),
+    "wget": ("\uf0ac", "cyan"),
+}
+
+
+def _extract_program_name(raw: str) -> str:
+    saw_wrapper = False
+    for tok in raw.strip().split():
+        if "=" in tok and not tok.startswith("-"):
+            continue
+        if saw_wrapper and tok.startswith("-"):
+            continue
+        base = os.path.basename(tok).lower().lstrip("-")
+        if base in _CMD_WRAPPERS:
+            saw_wrapper = True
+            continue
+        if base in _PROGRAM_ICONS:
+            return base
+        trimmed = base.rstrip("0123456789.-")
+        if trimmed in _PROGRAM_ICONS:
+            return trimmed
+        return base
+    return ""
+
+
+def _program_icon(
+    app: str = "",
+    title: str = "",
+    *,
+    fallback: tuple[str, str] = (_ICON_TERM, "green"),
+) -> tuple[str, str]:
+    for raw in (app, title):
+        if raw and (name := _extract_program_name(raw)) in _PROGRAM_ICONS:
+            return _PROGRAM_ICONS[name]
+    return fallback
 
 
 def _optional_import(name: str) -> Any:
@@ -139,9 +298,10 @@ class _VisibleRow(NamedTuple):
     entry: StatusEntry
     parent_key: str = ""
     expanded: bool = False
-    child_count: int = 0
+    has_children: bool = False
     parent_cwd: str = ""
-    direct_match: bool = True
+    match_score: int = 2
+    group: str = ""
 
 
 def _is_task_entry(entry: StatusEntry) -> bool:
@@ -183,24 +343,30 @@ def _truncate(text: str, max_cols: int) -> str:
     return clean[: _truncate_index(clean, max_cols - 1)] + "…"
 
 
-def matches_filter(query: str, *fields: str) -> bool:
+def _filter_score(query: str, *fields: str) -> int:
     tokens = query.strip().lower().split()
     if not tokens:
-        return True
+        return 2
     haystack = " ".join(f for f in fields if f).lower()
+    score = 2
     for tok in tokens:
         if tok in haystack:
             continue
         it = iter(haystack)
         if not all(ch in it for ch in tok):
-            return False
-    return True
+            return 0
+        score = 1
+    return score
 
 
-def _entry_matches_filter(
+def matches_filter(query: str, *fields: str) -> bool:
+    return _filter_score(query, *fields) > 0
+
+
+def _entry_filter_score(
     entry: StatusEntry, query: str, *, machine_name: str = ""
-) -> bool:
-    return matches_filter(
+) -> int:
+    return _filter_score(
         query,
         machine_name,
         entry.session,
@@ -218,124 +384,130 @@ def _entry_matches_filter(
 
 def _build_visible_rows(
     snapshot: StatusSnapshot,
-    collapsed_machines: set[str],
-    expanded_sessions: set[str],
+    collapsed_sessions: set[str],
     filter_query: str = "",
+    *,
+    tab: str | None = None,
 ) -> list[_VisibleRow]:
     query = filter_query.strip()
     rows: list[_VisibleRow] = []
     entries = snapshot.entries
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        if entry.section != "machine":
-            if not query or _entry_matches_filter(entry, query):
-                rows.append(_VisibleRow(entry=entry))
-            i += 1
-            continue
 
-        j = i + 1
-        while j < len(entries) and entries[j].section == "session":
-            j += 1
-        sess_rows = entries[i + 1 : j]
-
-        if not query:
-            m_expanded = entry.title not in collapsed_machines
-            rows.append(
-                _VisibleRow(
-                    entry=entry,
-                    expanded=m_expanded,
-                    child_count=len(sess_rows),
-                )
-            )
-            if m_expanded:
-                for s_entry in sess_rows:
-                    panes = snapshot.session_panes.get(s_entry.session) or []
-                    s_expanded = s_entry.session in expanded_sessions and bool(panes)
+    if tab in (None, "activity"):
+        for entry in entries:
+            if entry.section in _ACTIVITY_SECTIONS:
+                score = _entry_filter_score(entry, query) if query else 2
+                if score:
                     rows.append(
                         _VisibleRow(
-                            entry=s_entry,
-                            parent_key=entry.key,
-                            expanded=s_expanded,
-                            child_count=len(panes),
+                            entry=entry,
+                            match_score=score,
+                            group=entry.group,
                         )
                     )
-                    if s_expanded:
-                        for p_entry in panes:
-                            rows.append(
-                                _VisibleRow(
-                                    entry=p_entry,
-                                    parent_key=s_entry.key,
-                                    parent_cwd=s_entry.cwd,
-                                )
-                            )
-            i = j
-            continue
+        if tab == "activity":
+            return rows
 
-        m_direct = _entry_matches_filter(entry, query, machine_name=entry.title)
-        matched_sessions: list[
-            tuple[StatusEntry, list[StatusEntry], bool, int, bool]
-        ] = []
-        for s_entry in sess_rows:
-            panes = snapshot.session_panes.get(s_entry.session) or []
-            s_direct = _entry_matches_filter(s_entry, query, machine_name=entry.title)
-            matched_panes = [
-                p
-                for p in panes
-                if _entry_matches_filter(p, query, machine_name=entry.title)
-            ]
-            if matched_panes:
-                matched_sessions.append(
-                    (s_entry, matched_panes, True, len(matched_panes), s_direct)
-                )
-            elif m_direct or s_direct:
-                s_expanded = s_entry.session in expanded_sessions and bool(panes)
-                matched_sessions.append(
-                    (
-                        s_entry,
-                        panes if s_expanded else [],
-                        s_expanded,
-                        len(panes),
-                        s_direct,
-                    )
-                )
+    remote_machines: list[StatusEntry] = []
+    sessions: list[StatusEntry] = []
+    remote_session_counts: dict[str, int] = {}
+    for entry in entries:
+        if entry.section == "machine":
+            if entry.title != "local":
+                remote_machines.append(entry)
+        elif entry.section == "session":
+            sessions.append(entry)
+            if ":" in entry.session:
+                mach = entry.session.split(":", 1)[0]
+                remote_session_counts[mach] = remote_session_counts.get(mach, 0) + 1
+        elif entry.section not in _ACTIVITY_SECTIONS:
+            score = _entry_filter_score(entry, query) if query else 2
+            if score:
+                rows.append(_VisibleRow(entry=entry, match_score=score))
 
-        if m_direct or matched_sessions:
-            m_expanded = bool(matched_sessions)
+    for s_entry in sessions:
+        panes = snapshot.session_panes.get(s_entry.session) or []
+        if not query:
+            s_expanded = s_entry.session not in collapsed_sessions and bool(panes)
             rows.append(
                 _VisibleRow(
-                    entry=entry,
-                    expanded=m_expanded,
-                    child_count=len(matched_sessions),
-                    direct_match=m_direct,
+                    entry=s_entry,
+                    expanded=s_expanded,
+                    has_children=bool(panes),
                 )
             )
-            for (
-                s_entry,
-                visible_panes,
-                s_expanded,
-                child_count,
-                s_direct,
-            ) in matched_sessions:
+            if s_expanded:
+                for p_entry in panes:
+                    rows.append(
+                        _VisibleRow(
+                            entry=p_entry,
+                            parent_key=s_entry.key,
+                            parent_cwd=s_entry.cwd,
+                        )
+                    )
+            continue
+
+        m_name = s_entry.session.split(":", 1)[0] if ":" in s_entry.session else "local"
+        s_score = _entry_filter_score(s_entry, query, machine_name=m_name)
+        matched_panes = [
+            (p, p_score)
+            for p in panes
+            if (p_score := _entry_filter_score(p, query, machine_name=m_name))
+        ]
+        if matched_panes:
+            rows.append(
+                _VisibleRow(
+                    entry=s_entry,
+                    expanded=True,
+                    has_children=True,
+                    match_score=s_score,
+                )
+            )
+            for p_entry, p_score in matched_panes:
                 rows.append(
                     _VisibleRow(
-                        entry=s_entry,
-                        parent_key=entry.key,
-                        expanded=s_expanded,
-                        child_count=child_count,
-                        direct_match=s_direct,
+                        entry=p_entry,
+                        parent_key=s_entry.key,
+                        parent_cwd=s_entry.cwd,
+                        match_score=p_score,
                     )
                 )
-                if s_expanded:
-                    for p_entry in visible_panes:
-                        rows.append(
-                            _VisibleRow(
-                                entry=p_entry,
-                                parent_key=s_entry.key,
-                                parent_cwd=s_entry.cwd,
-                            )
+        elif s_score:
+            s_expanded = s_entry.session not in collapsed_sessions and bool(panes)
+            rows.append(
+                _VisibleRow(
+                    entry=s_entry,
+                    expanded=s_expanded,
+                    has_children=bool(panes),
+                    match_score=s_score,
+                )
+            )
+            if s_expanded:
+                for p_entry in panes:
+                    rows.append(
+                        _VisibleRow(
+                            entry=p_entry,
+                            parent_key=s_entry.key,
+                            parent_cwd=s_entry.cwd,
+                            match_score=0,
                         )
-        i = j
+                    )
+
+    for m_entry in remote_machines:
+        m_score = (
+            _entry_filter_score(m_entry, query, machine_name=m_entry.title)
+            if query
+            else 2
+        )
+        if m_score:
+            rows.append(
+                _VisibleRow(
+                    entry=m_entry,
+                    has_children=bool(remote_session_counts.get(m_entry.title)),
+                    match_score=m_score,
+                    group="MACHINES",
+                )
+            )
     return rows
 
 
@@ -426,65 +598,68 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
     entry = row.entry
 
     if entry.section == "machine":
-        chevron = (
-            (_ICON_EXPANDED if row.expanded else _ICON_COLLAPSED) + " "
-            if row.child_count
-            else "  "
-        )
         if entry.title == "local":
             icon, color, bold = _ICON_LOCAL, "green", False
         else:
             color, bold = _MACHINE_COLOR.get(entry.state, ("gray", False))
             icon = _ICON_REMOTE
         segs: list[tuple[str, str, bool]] = [
-            (" " + chevron, "gray", False),
+            ("  ", "", False),
             (f"{icon} {entry.title}", color, bold),
         ]
-        if not row.expanded and row.child_count:
-            segs.append((f"  ({row.child_count})", "gray", False))
-        if entry.msg:
-            segs.append(("  " + entry.msg, "gray", False))
+        msg = entry.msg or (
+            "no sessions" if entry.state == "connected" and not row.has_children else ""
+        )
+        if msg:
+            segs.append(("  " + msg, "gray", False))
         return _render_segments(segs, cols, selected=selected)
 
     if entry.section == "session":
         chevron = (
             (_ICON_EXPANDED if row.expanded else _ICON_COLLAPSED) + " "
-            if row.child_count
+            if row.has_children
             else "  "
         )
         is_open = entry.state == "open"
-        sym, color = ("●", "green") if is_open else ("○", "gray")
-        segs = [
-            (" │ " + chevron, "gray", False),
-            (f"{sym} ", color, False),
-            (entry.session.rsplit(":", 1)[-1], "" if is_open else "gray", is_open),
-        ]
+        segs = [(" " + chevron, "gray", False)]
+        if ":" in entry.session:
+            mach, sname = entry.session.split(":", 1)
+            segs.append(
+                (f"{_ICON_REMOTE} {mach}:", "cyan" if is_open else "gray", False)
+            )
+            segs.append((sname, "" if is_open else "gray", is_open))
+        else:
+            segs.append((entry.session, "" if is_open else "gray", is_open))
         if entry.status_counts:
             segs.append(("  ", "", False))
             for i, (st, cnt) in enumerate(entry.status_counts):
                 s_sym, s_fg, s_bold = _OSC_STYLE.get(st, ("·", "gray", False))
                 segs.append((f"{' ' if i else ''}{s_sym}×{cnt}", s_fg, s_bold))
-        if not row.expanded and row.child_count:
-            segs.append((f"  ({row.child_count})", "gray", False))
-        elif entry.title:
+        if entry.title:
             segs.append(("  " + entry.title, "gray", False))
         if short_dir := short_cwd(entry.cwd):
             segs.append(("  " + short_dir, "gray", False))
         return _render_segments(segs, cols, selected=selected)
 
     if entry.section == "pane":
+        segs = [("     ", "", False)]
         if entry.kind == "task":
             sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
-        elif entry.is_open:
-            sym, color, bold = _ICON_TERM, "green", False
+            prog_icon, prog_color = _program_icon(
+                title=entry.title, fallback=("$", "gray")
+            )
+            segs.append((f"{sym} ", color, bold))
+            segs.append(
+                (f"{prog_icon} ", prog_color if entry.is_open else "gray", False)
+            )
         else:
-            sym, color, bold = "○", "gray", False
-        segs = [
-            (" │ │   ", "gray", False),
-            (f"{sym} ", color, bold),
-        ]
-        if entry.kind == "task":
-            segs.append(("$ ", "gray", False))
+            prog_icon, prog_color = _program_icon(entry.app, entry.title)
+            if entry.state in _ACTIVE_PANE_OSC_STATES:
+                sym, s_color, s_bold = _OSC_STYLE[entry.state]
+                segs.append((f"{sym} ", s_color, s_bold))
+            segs.append(
+                (f"{prog_icon} ", prog_color if entry.is_open else "gray", False)
+            )
         segs.append(
             (
                 entry.title or entry.hc_id,
@@ -524,6 +699,9 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         primary = entry.record_id.rsplit("/", 1)[-1] if entry.record_id else entry.app
         title = entry.title or (entry.tab_title if not entry.app else "")
         text_fg = "gray" if entry.seen else ""
+        if not entry.record_id:
+            prog_icon, prog_color = _program_icon(entry.app, title)
+            segs.append((f"{prog_icon} ", "gray" if entry.seen else prog_color, False))
         if primary:
             segs.append((primary, text_fg, not entry.seen and not entry.record_id))
         if title:
@@ -543,10 +721,11 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         return _render_segments(segs, cols, selected=selected)
 
     sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
+    prog_icon, prog_color = _program_icon(title=entry.title, fallback=("$", "gray"))
     segs = [
         ("  ", "", False),
         (f"{sym} ", color, bold),
-        ("$ ", "gray", False),
+        (f"{prog_icon} ", prog_color, False),
         (entry.title or entry.hc_id, "", False),
     ]
     if entry.state == "failed":
@@ -561,23 +740,23 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
 _HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("NAVIGATION", ""),
     ("j / k  ↑ / ↓", "Move cursor"),
+    ("Tab / 1 / 2", "Switch between Activity and Sessions tabs"),
     ("g / G", "Jump to top / bottom"),
     ("/", "Live filter sessions, panes & agents"),
-    ("h / l  Space", "Collapse / expand tree node"),
+    ("h / l  Space", "Collapse / expand session panes"),
     ("CREATE (CONTEXT-AWARE)", ""),
-    ("a", "Quick add child (session / tab / auto split)"),
+    ("a", "Quick add (session / tab / auto split)"),
     ("n", "New menu (p split · v/h · t tab · s sess · m mach · ! task)"),
     ("!", "Run tracked task in current machine / session / CWD"),
     ("ACTIONS", ""),
-    ("Enter / o", "Open session, focus/attach pane, or connect machine"),
+    ("Enter / o", "Open session, focus/attach pane, or connect/new on machine"),
     ("D", "Detach open session (save layout, keep hc alive)"),
     ("r", "Rename session or open pane tab"),
     ("m", "Mark done / error agent alert seen in-place"),
     ("c", "Interrupt live terminal, task, or agent (Esc / ^C)"),
-    ("p", "Toggle inline output peek (hc read)"),
     ("x / d", "Kill terminal / task or remove session / machine"),
-    ("R", "Refresh snapshot (and open peek)"),
-    ("q / Esc / ^D", "Close peek / clear filter / hide Hub"),
+    ("R", "Refresh snapshot"),
+    ("q / Esc / ^D", "Clear filter / hide Hub"),
     ("Q", "Quit kitty-herdr daemon"),
     ("? / F1", "Toggle this help"),
 )
@@ -595,13 +774,35 @@ def _render_top_border(*, inner_cols: int, label: str = "herdr") -> str:
     )
 
 
-def _render_labeled_divider(*, inner_cols: int, label: str) -> str:
-    tag = _truncate(f" {label} ", max(1, inner_cols - 2))
-    right_fill = max(0, inner_cols - 1 - _wcswidth(tag))
+def _render_tabs_top_border(
+    *,
+    inner_cols: int,
+    active_tab: str,
+    activity_count: int,
+    has_urgent: bool,
+) -> str:
+    act_label = f"[1] activity ({activity_count})" if activity_count else "[1] activity"
+    sess_label = "[2] sessions"
+    plain = f"  {act_label} · {sess_label}  "
+    if _wcswidth(plain) > inner_cols:
+        return _render_top_border(inner_cols=inner_cols, label=f"herdr · {active_tab}")
+    avail = max(0, inner_cols - _wcswidth(plain))
+    left_fill = avail // 2
+    right_fill = avail - left_fill
+    act_fg = (
+        "cyan" if active_tab == "activity" else ("yellow" if has_urgent else "gray")
+    )
+    act_bold = active_tab == "activity" or has_urgent
+    sess_fg = "cyan" if active_tab == "sessions" else "gray"
+    sess_bold = active_tab == "sessions"
     return (
-        _styled("├─", dim=True)
-        + _styled(tag, fg="cyan")
-        + _styled(f"{'─' * right_fill}┤", dim=True)
+        _styled(f"╭{'─' * left_fill}", dim=True)
+        + "  "
+        + _styled(act_label, fg=act_fg, bold=act_bold)
+        + _styled(" · ", dim=True)
+        + _styled(sess_label, fg=sess_fg, bold=sess_bold)
+        + "  "
+        + _styled(f"{'─' * right_fill}╮", dim=True)
     )
 
 
@@ -617,15 +818,6 @@ class _Prompt:
     ctx: Any = None
 
 
-@dataclass
-class _PeekState:
-    hc_id: str
-    title: str = ""
-    lines: list[str] = field(default_factory=list)
-    loading: bool = True
-    error: str = ""
-
-
 class _StatusHandler(_BaseHandler):
     def __init__(
         self,
@@ -636,8 +828,10 @@ class _StatusHandler(_BaseHandler):
         self._socket_addr = socket_addr
         self._dispatcher = dispatcher or _dispatch_hub_action
         self.snapshot = StatusSnapshot(entries=[], session_panes={})
-        self.collapsed_machines: set[str] = set()
-        self.expanded_sessions: set[str] = set()
+        self.collapsed_sessions: set[str] = set()
+        self.active_tab = "sessions"  # "activity" | "sessions"
+        self._tab_selected_key: dict[str, str] = {}
+        self._tab_scroll: dict[str, int] = {}
         self.visible_rows: list[_VisibleRow] = []
         self.selected_idx = 0
         self.scroll_offset = 0
@@ -647,8 +841,6 @@ class _StatusHandler(_BaseHandler):
         self.filter_text = ""
         self._prompt: _Prompt | None = None
         self.pending_rm: StatusEntry | None = None
-        self._peek: _PeekState | None = None
-        self._peek_gen = 0
         self._closing = False
         self._has_snapshot = False
         self._pending_urgent_snap = False
@@ -656,7 +848,6 @@ class _StatusHandler(_BaseHandler):
         self._requested_rows: int | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
-        self._peek_task: asyncio.Task[None] | None = None
         self._resize_task: asyncio.Task[None] | None = None
 
     def _resolve_socket_addr(self) -> str:
@@ -675,7 +866,7 @@ class _StatusHandler(_BaseHandler):
 
     def finalize(self) -> None:
         self._closing = True
-        for attr in ("_refresh_task", "_reader_task", "_peek_task", "_resize_task"):
+        for attr in ("_refresh_task", "_reader_task", "_resize_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -727,15 +918,10 @@ class _StatusHandler(_BaseHandler):
                     if not raw_line:
                         break
                     try:
-                        kind, data = decode_hub_frame(raw_line)
+                        snap, shown = decode_hub_message(raw_line)
                     except (TypeError, ValueError, KeyError):
                         continue
-                    if kind == "peek":
-                        hc_id, text, err = data
-                        self._apply_peek(hc_id, text, error=err)
-                    else:
-                        snap, shown = data
-                        self._apply_snapshot(snap, shown=shown)
+                    self._apply_snapshot(snap, shown=shown)
             except asyncio.CancelledError:
                 return
             except OSError:
@@ -746,6 +932,37 @@ class _StatusHandler(_BaseHandler):
                     writer.close()
                     with suppress(OSError):
                         await writer.wait_closed()
+
+    def _activity_counts(self) -> tuple[int, bool, bool]:
+        total = 0
+        has_urgent = False
+        has_active = False
+        for e in self.snapshot.entries:
+            if e.section in _ACTIVITY_SECTIONS:
+                total += 1
+                if e.group == "NEEDS ATTENTION" and not e.seen:
+                    has_urgent = True
+                if not e.seen:
+                    has_active = True
+        return total, has_urgent, has_active
+
+    def _switch_tab(self, target: str | None = None, *, draw: bool = True) -> None:
+        nxt = (
+            target
+            if target in ("activity", "sessions")
+            else ("sessions" if self.active_tab == "activity" else "activity")
+        )
+        if nxt == self.active_tab:
+            return
+        if (cur := self._current_entry()) is not None:
+            self._tab_selected_key[self.active_tab] = cur.key
+        self._tab_scroll[self.active_tab] = self.scroll_offset
+        self.active_tab = nxt
+        self.status_note = ""
+        self.scroll_offset = self._tab_scroll.get(nxt, 0)
+        self._rebuild_visible(preserve_key=self._tab_selected_key.get(nxt))
+        if draw:
+            self._draw()
 
     def _current_row(self) -> _VisibleRow | None:
         rows = self.visible_rows
@@ -771,16 +988,34 @@ class _StatusHandler(_BaseHandler):
             target_key = prev.key if prev is not None else None
         self.visible_rows = _build_visible_rows(
             self.snapshot,
-            self.collapsed_machines,
-            self.expanded_sessions,
+            self.collapsed_sessions,
             self.filter_text,
+            tab=self.active_tab,
         )
+        if snap_filter and self.filter_text.strip():
+            best_here = max((r.match_score for r in self.visible_rows), default=0)
+            if best_here < 2:
+                other = "sessions" if self.active_tab == "activity" else "activity"
+                alt_rows = _build_visible_rows(
+                    self.snapshot,
+                    self.collapsed_sessions,
+                    self.filter_text,
+                    tab=other,
+                )
+                if max((r.match_score for r in alt_rows), default=0) > best_here:
+                    self.active_tab = other
+                    self.visible_rows = alt_rows
+                    target_key = None
         rows = self.visible_rows
         found = target_key is not None and self._select_key(target_key)
         if self.filter_text.strip() and rows:
-            if not found or (snap_filter and not rows[self.selected_idx].direct_match):
+            best_score = max(r.match_score for r in rows)
+            if not found or (
+                snap_filter and rows[self.selected_idx].match_score < best_score
+            ):
                 self.selected_idx = next(
-                    (idx for idx, r in enumerate(rows) if r.direct_match), 0
+                    (idx for idx, r in enumerate(rows) if r.match_score == best_score),
+                    0,
                 )
                 self.scroll_offset = 0
         elif not found:
@@ -792,71 +1027,10 @@ class _StatusHandler(_BaseHandler):
         self._rebuild_visible(preserve_key=key)
         self._draw()
 
-    def _close_peek(self) -> None:
-        self._peek_gen += 1
-        if self._peek_task is not None:
-            self._peek_task.cancel()
-            self._peek_task = None
-        self._peek = None
-
-    def _apply_peek(self, hc_id: str, text: str, *, error: str = "") -> None:
-        if self._closing or self._peek is None or self._peek.hc_id != hc_id:
-            return
-        lines = text.splitlines()
-        while lines and not lines[-1].strip():
-            lines.pop()
-        self._peek.lines = lines
-        self._peek.error = error
-        self._peek.loading = False
-        self._draw()
-
-    def _open_peek(self, entry: StatusEntry) -> None:
-        if not entry.hc_id:
-            return
-        self._close_peek()
-        gen, hc_id = self._peek_gen, entry.hc_id
-        self._peek = _PeekState(hc_id=hc_id, title=entry.title or entry.app)
-        self._draw()
-
-        async def _request() -> None:
-            try:
-                err = await self.asyncio_loop.run_in_executor(
-                    None,
-                    self._dispatcher,
-                    {"action": "peek", "hc_id": hc_id, "lines": _PEEK_HISTORY_LINES},
-                )
-            except asyncio.CancelledError:
-                return
-            except RECOVERABLE_ERRORS as exc:
-                err = str(exc)
-            if err and not self._closing and gen == self._peek_gen:
-                self._apply_peek(hc_id, "", error=err)
-
-        self._peek_task = self.asyncio_loop.create_task(_request())
-
-    def _toggle_peek(self) -> None:
-        entry = self._current_entry()
-        if entry is None or not entry.hc_id:
-            if self._peek is not None:
-                self._close_peek()
-            else:
-                self.status_note = "peek works on panes, tasks, and agents"
-            self._draw()
-            return
-        if self._peek is not None and self._peek.hc_id == entry.hc_id:
-            self._close_peek()
-            self._draw()
-            return
-        self._open_peek(entry)
-
-    def _reset_transient_state(
-        self, *, clear_filter: bool = True, clear_peek: bool = False
-    ) -> None:
+    def _reset_transient_state(self, *, clear_filter: bool = True) -> None:
         self.mode = "normal"
         if clear_filter:
             self.filter_text = ""
-        if clear_peek:
-            self._close_peek()
         self._prompt = None
         self.pending_rm = None
 
@@ -893,19 +1067,22 @@ class _StatusHandler(_BaseHandler):
             self._refresh_task.cancel()
             self._refresh_task = None
         self.snapshot = snap
+        _, has_urgent, has_active = self._activity_counts()
         if shown:
-            self._reset_transient_state(clear_filter=True, clear_peek=True)
+            self._reset_transient_state(clear_filter=True)
             self._requested_rows = None
             self.status_note = ""
             self._pending_urgent_snap = True
+            self.active_tab = "activity" if (has_urgent or has_active) else "sessions"
         self._rebuild_visible()
         if self._pending_urgent_snap:
-            if self.visible_rows:
-                first = self.visible_rows[0].entry
-                if first.group == "NEEDS ATTENTION" and not first.seen:
-                    self.selected_idx = 0
-                    self.scroll_offset = 0
-                    self._pending_urgent_snap = False
+            desired_tab = "activity" if (has_urgent or has_active) else "sessions"
+            if self.active_tab != desired_tab:
+                self.active_tab = desired_tab
+                self._rebuild_visible()
+            if has_urgent:
+                self.selected_idx = 0
+                self.scroll_offset = 0
             if not shown:
                 self._pending_urgent_snap = False
         self._draw()
@@ -938,7 +1115,7 @@ class _StatusHandler(_BaseHandler):
             self._resize_task.cancel()
             self._resize_task = None
         if action == "back":
-            self._reset_transient_state(clear_filter=True, clear_peek=True)
+            self._reset_transient_state(clear_filter=True)
         if busy_note:
             self.status_note = busy_note
             self._draw()
@@ -959,14 +1136,6 @@ class _StatusHandler(_BaseHandler):
         if rows:
             self.selected_idx = max(0, min(len(rows) - 1, self.selected_idx + delta))
             self.status_note = ""
-            if self._peek is not None:
-                cur = self._current_entry()
-                if cur is not None and cur.hc_id:
-                    if cur.hc_id != self._peek.hc_id:
-                        self._open_peek(cur)
-                        return
-                else:
-                    self._close_peek()
             self._draw()
 
     def on_resize(self, new_size: Any) -> None:
@@ -1156,7 +1325,7 @@ class _StatusHandler(_BaseHandler):
             self._open_prompt(
                 _Prompt(
                     kind="rename_session",
-                    label=f"Rename {key.display}",
+                    label="Rename session",
                     hint="Enter save · Esc cancel",
                     text=key.name,
                     prefix=f"{key.machine}:" if key.machine else "",
@@ -1182,6 +1351,7 @@ class _StatusHandler(_BaseHandler):
                 return
             spec = pr.text.strip()
             self._reset_transient_state(clear_filter=False)
+            self._switch_tab("sessions", draw=False)
             self._run_action(
                 {"action": "machine_add", "spec": spec},
                 ok_note="machine added",
@@ -1245,9 +1415,9 @@ class _StatusHandler(_BaseHandler):
             self._fail_prompt(f"Session {new_key.display!r} already exists.")
             return
         self._reset_transient_state(clear_filter=False)
-        if old_key.display in self.expanded_sessions:
-            self.expanded_sessions.discard(old_key.display)
-            self.expanded_sessions.add(new_key.display)
+        if old_key.display in self.collapsed_sessions:
+            self.collapsed_sessions.discard(old_key.display)
+            self.collapsed_sessions.add(new_key.display)
         self._run_action(
             {
                 "action": "rename",
@@ -1320,12 +1490,6 @@ class _StatusHandler(_BaseHandler):
 
     def _refresh_now(self) -> None:
         self._run_action({"action": "refresh"}, ok_note="refreshed")
-        if (
-            self._peek is not None
-            and (cur := self._current_entry()) is not None
-            and cur.hc_id
-        ):
-            self._open_peek(cur)
 
     def _remove_selected(self) -> None:
         entry = self._current_entry()
@@ -1359,7 +1523,7 @@ class _StatusHandler(_BaseHandler):
             self._draw()
             return
         if entry.section == "session":
-            self.expanded_sessions.discard(entry.session)
+            self.collapsed_sessions.discard(entry.session)
             self._run_action(
                 {"action": "rm", "session": entry.session},
                 ok_note=f"deleted {entry.session}",
@@ -1374,8 +1538,6 @@ class _StatusHandler(_BaseHandler):
             )
             return
         if entry.section in ("task", "osc", "pane") and entry.hc_id:
-            if self._peek is not None and self._peek.hc_id == entry.hc_id:
-                self._close_peek()
             self._run_action(
                 {"action": "rm_terminal", "hc_id": entry.hc_id},
                 ok_note=f"killed {entry.hc_id}",
@@ -1396,17 +1558,11 @@ class _StatusHandler(_BaseHandler):
         if row is None:
             return
         entry = row.entry
-        if entry.section == "machine":
-            if entry.title in self.collapsed_machines:
-                self.collapsed_machines.discard(entry.title)
-            else:
-                self.collapsed_machines.add(entry.title)
-            self._redraw_preserving(entry.key)
-        elif entry.section == "session":
-            if entry.session in self.expanded_sessions:
-                self.expanded_sessions.discard(entry.session)
+        if entry.section == "session":
+            if entry.session in self.collapsed_sessions:
+                self.collapsed_sessions.discard(entry.session)
             elif self.snapshot.session_panes.get(entry.session):
-                self.expanded_sessions.add(entry.session)
+                self.collapsed_sessions.add(entry.session)
             self._redraw_preserving(entry.key)
 
     def _expand_or_enter_node(self) -> None:
@@ -1415,17 +1571,12 @@ class _StatusHandler(_BaseHandler):
             return
         entry = row.entry
         if entry.section == "machine":
-            if entry.title in self.collapsed_machines:
-                self.collapsed_machines.discard(entry.title)
-                self._redraw_preserving(entry.key)
-            elif row.child_count and self.selected_idx + 1 < len(self.visible_rows):
-                self._move(1)
             return
         if entry.section == "session":
             if not self.snapshot.session_panes.get(entry.session):
                 return
-            if entry.session not in self.expanded_sessions:
-                self.expanded_sessions.add(entry.session)
+            if entry.session in self.collapsed_sessions:
+                self.collapsed_sessions.discard(entry.session)
                 self._redraw_preserving(entry.key)
             elif self.selected_idx + 1 < len(self.visible_rows):
                 self._move(1)
@@ -1437,33 +1588,17 @@ class _StatusHandler(_BaseHandler):
         if row is None:
             return
         entry = row.entry
-        if entry.section == "machine":
-            if entry.title not in self.collapsed_machines and row.child_count:
-                self.collapsed_machines.add(entry.title)
-                self._redraw_preserving(entry.key)
-            return
-        if entry.section == "session" and entry.session in self.expanded_sessions:
-            self.expanded_sessions.discard(entry.session)
+        if (
+            entry.section == "session"
+            and entry.session not in self.collapsed_sessions
+            and row.has_children
+        ):
+            self.collapsed_sessions.add(entry.session)
             self._redraw_preserving(entry.key)
             return
         if row.parent_key and self._select_key(row.parent_key):
             self.status_note = ""
-            if self._peek is not None:
-                self._close_peek()
             self._draw()
-
-    def _enter_selected(self) -> None:
-        row = self._current_row()
-        if row is None:
-            return
-        entry = row.entry
-        if entry.section == "machine":
-            if entry.state != "connected" and not row.child_count:
-                self._connect_machine(entry.title)
-                return
-            self._toggle_fold()
-            return
-        self._open_selected()
 
     def _open_selected(self) -> None:
         entry = self._current_entry()
@@ -1492,10 +1627,7 @@ class _StatusHandler(_BaseHandler):
         self._draw()
 
     def _on_escape_normal(self) -> None:
-        if self._peek is not None:
-            self._close_peek()
-            self._draw()
-        elif self.filter_text:
+        if self.filter_text:
             self.filter_text = ""
             self._rebuild_visible()
             self._draw()
@@ -1510,6 +1642,8 @@ class _StatusHandler(_BaseHandler):
             "?": self._toggle_help,
             "/": self._start_filter,
             "!": self._start_run_task,
+            "1": lambda: self._switch_tab("activity"),
+            "2": lambda: self._switch_tab("sessions"),
             "q": lambda: self._run_action({"action": "back"}),
             "Q": lambda: self._run_action({"action": "quit_daemon"}),
             "o": self._open_selected,
@@ -1522,7 +1656,6 @@ class _StatusHandler(_BaseHandler):
             "D": self._detach_selected,
             "m": self._mark_seen_selected,
             "c": self._interrupt_selected,
-            "p": self._toggle_peek,
             "R": self._refresh_now,
             "x": self._remove_selected,
             "d": self._remove_selected,
@@ -1536,6 +1669,13 @@ class _StatusHandler(_BaseHandler):
         self._pending_urgent_snap = False
         if not _in_bracketed_paste and text == "\x1b":
             self.on_interrupt()
+            return
+        if (
+            not _in_bracketed_paste
+            and text == "\t"
+            and self.mode in ("normal", "filter")
+        ):
+            self._switch_tab()
             return
         printable = "".join(c for c in text if c.isprintable())
         if not printable:
@@ -1617,7 +1757,9 @@ class _StatusHandler(_BaseHandler):
                 self._cancel_mode()
             elif key_event.matches("enter") or key_event.matches("kp_enter"):
                 self.mode = "normal"
-                self._enter_selected()
+                self._open_selected()
+            elif key_event.matches("tab") or key_event.matches("shift+tab"):
+                self._switch_tab()
             elif key_event.matches("down") or key_event.matches("ctrl+n"):
                 self._move(1)
             elif key_event.matches("up") or key_event.matches("ctrl+p"):
@@ -1671,9 +1813,11 @@ class _StatusHandler(_BaseHandler):
             (("esc",), self._on_escape_normal),
             (("ctrl+c", "q"), lambda: self._run_action({"action": "back"})),
             (("shift+q",), lambda: self._run_action({"action": "quit_daemon"})),
-            (("enter", "kp_enter"), self._enter_selected),
-            (("o",), self._open_selected),
-            (("space", "tab"), self._toggle_fold),
+            (("tab", "shift+tab"), self._switch_tab),
+            (("1",), lambda: self._switch_tab("activity")),
+            (("2",), lambda: self._switch_tab("sessions")),
+            (("enter", "kp_enter", "o"), self._open_selected),
+            (("space",), self._toggle_fold),
             (("right", "l"), self._expand_or_enter_node),
             (("left", "h"), self._collapse_or_parent),
             (("a",), self._quick_add_selected),
@@ -1682,7 +1826,6 @@ class _StatusHandler(_BaseHandler):
             (("shift+d",), self._detach_selected),
             (("m",), self._mark_seen_selected),
             (("c",), self._interrupt_selected),
-            (("p",), self._toggle_peek),
             (("shift+r",), self._refresh_now),
             (("x", "d"), self._remove_selected),
         )
@@ -1691,30 +1834,13 @@ class _StatusHandler(_BaseHandler):
                 fn()
                 return
 
-    def _context_footer_hint(self, entry: StatusEntry | None) -> str:
-        if entry is None:
-            return " a session · n new… · / filter · ? help"
-        if entry.section == "machine":
-            if entry.state != "connected":
-                return " Enter connect · n new… · x rm · ? help"
-            if entry.title == "local":
-                return " a session · n new… · ! task · / filter · ? help"
-            return " a session · n new… · ! task · x rm · ? help"
-        if entry.section == "session":
-            if entry.state == "open":
-                return " Enter open · a tab · n new… · ! task · D detach · r rename · x del · ?"
-            return " Enter reopen · a tab · n new… · ! task · r rename · x del · ?"
-        if entry.section == "pane":
-            if entry.is_open:
-                return " Enter focus · a split · n new… · p peek · r tab · c ^C · x kill · ?"
-            return " Enter attach · a split · n new… · p peek · ! task · x kill · ?"
-        if entry.section == "osc":
-            if not entry.seen and entry.state in OSC_UNSEEN_STATES:
-                return " Enter jump · m seen · p peek · a tab · n new… · x kill · ?"
-            return " Enter jump · p peek · c ^C · a tab · n new… · x kill · ?"
-        if entry.state == "running":
-            return " Enter focus · p peek · c ^C · a tab · n new… · x kill · ?"
-        return " Enter attach · p peek · a tab · n new… · x rm · ?"
+    def _has_footer(self) -> bool:
+        return (
+            self.mode in ("help", "new_menu", "filter", "prompt", "confirm_rm")
+            or bool(self.filter_text)
+            or bool(self.status_note)
+            or bool(self.snapshot.error)
+        )
 
     def _render_footer(self, inner_cols: int) -> str:
         if self.mode == "help":
@@ -1745,7 +1871,7 @@ class _StatusHandler(_BaseHandler):
             hint = (
                 "no matches · Esc clear"
                 if no_match
-                else "Enter open · ↑/↓ select · Esc clear"
+                else "Enter open · Tab switch · Esc clear"
             )
             text = f" / {self.filter_text}█  ({hint})"
             return _styled(
@@ -1793,35 +1919,27 @@ class _StatusHandler(_BaseHandler):
             return _styled(
                 _truncate(f" {what} [y/N]", inner_cols), fg="yellow", bold=True
             )
-        cur = self._current_entry()
         if self.filter_text:
-            footer = f" [/{self.filter_text}] · Esc clear · ? help"
-        elif self.status_note:
-            footer = f" [{self.status_note}] · ? help"
-        elif self.snapshot.error:
-            footer = f" [err: {self.snapshot.error}] · ? help"
-        else:
-            footer = self._context_footer_hint(cur)
-        if cur is not None and cur.hc_id:
-            right = f"{cur.hc_id} "
-            right_w = _wcswidth(right)
-            if inner_cols > right_w + 14:
-                left = _truncate(footer, inner_cols - right_w - 2)
-                pad = max(1, inner_cols - _wcswidth(left) - right_w)
-                return _styled(left + (" " * pad) + right, dim=True)
-        return _styled(_truncate(footer, inner_cols), dim=True)
+            return _styled(
+                _truncate(f" [/{self.filter_text}] · Esc clear", inner_cols), dim=True
+            )
+        if self.status_note:
+            return _styled(_truncate(f" {self.status_note}", inner_cols), dim=True)
+        if self.snapshot.error:
+            return _styled(
+                _truncate(f" err: {self.snapshot.error}", inner_cols), fg="red"
+            )
+        return ""
 
     def _write_frame(
         self,
         *,
-        label: str,
+        top_border: str,
         body: list[str],
         cols: int,
         rows: int,
         list_rows: int,
-        peek_label: str = "",
-        peek_body: list[str] | None = None,
-        peek_rows: int = 0,
+        show_footer: bool,
     ) -> None:
         inner_cols = max(1, cols - 2)
         vbar = _styled("│", dim=True)
@@ -1829,24 +1947,14 @@ class _StatusHandler(_BaseHandler):
         def _box_line(content: str) -> str:
             return f"{vbar}{content}\x1b[{cols}G{vbar}\x1b[K"
 
-        framed = [_render_top_border(inner_cols=inner_cols, label=label)]
+        framed = [top_border]
         framed.extend(_box_line(line) for line in body[:list_rows])
         while len(framed) < list_rows + 1:
             framed.append(_box_line(""))
-        if peek_rows > 0 and peek_body is not None:
-            framed.append(
-                _render_labeled_divider(inner_cols=inner_cols, label=peek_label)
-            )
-            framed.extend(_box_line(line) for line in peek_body[:peek_rows])
-            while len(framed) < list_rows + 2 + peek_rows:
-                framed.append(_box_line(""))
-        framed.extend(
-            [
-                _styled(f"├{'─' * inner_cols}┤", dim=True),
-                _box_line(self._render_footer(inner_cols)),
-                _styled(f"╰{'─' * inner_cols}╯", dim=True),
-            ]
-        )
+        if show_footer:
+            framed.append(_styled(f"├{'─' * inner_cols}┤", dim=True))
+            framed.append(_box_line(self._render_footer(inner_cols)))
+        framed.append(_styled(f"╰{'─' * inner_cols}╯", dim=True))
         with _pending_update(self.write):
             self.cmd.clear_screen()
             self.cmd.set_cursor_position(0, 0)
@@ -1856,7 +1964,9 @@ class _StatusHandler(_BaseHandler):
         raw_cols = max(4, int(self.screen_size.cols))
         raw_rows = max(5, int(self.screen_size.rows))
         inner_cols = max(1, raw_cols - 2)
-        list_rows = max(1, raw_rows - 4)
+        show_footer = self._has_footer()
+        chrome = 4 if show_footer else 2
+        list_rows = max(1, raw_rows - chrome)
 
         if self.mode == "help":
             self._sync_hub_height(4 + len(_HELP_ROWS))
@@ -1875,64 +1985,49 @@ class _StatusHandler(_BaseHandler):
                 for key_col, desc in _HELP_ROWS[:list_rows]
             ]
             self._write_frame(
-                label="herdr · help",
+                top_border=_render_top_border(
+                    inner_cols=inner_cols, label="herdr · help"
+                ),
                 body=body,
                 cols=raw_cols,
                 rows=raw_rows,
                 list_rows=list_rows,
+                show_footer=True,
             )
             return
 
         if not self._has_snapshot:
             self._write_frame(
-                label="herdr",
+                top_border=_render_top_border(inner_cols=inner_cols, label="herdr"),
                 body=[_styled(_truncate(" Loading…", inner_cols), dim=True)],
                 cols=raw_cols,
                 rows=raw_rows,
                 list_rows=list_rows,
+                show_footer=show_footer,
             )
             return
 
-        peek_rows = 0
-        peek_label = ""
-        peek_body: list[str] | None = None
-        if (pk := self._peek) is not None and raw_rows >= 9:
-            peek_rows = min(6, max(2, (raw_rows - 5) // 2))
-            list_rows = max(2, raw_rows - 5 - peek_rows)
-            peek_label = (
-                f"peek {pk.hc_id} · {pk.title}" if pk.title else f"peek {pk.hc_id}"
-            )
-            if pk.loading:
-                peek_body = [_styled(_truncate(" Loading…", inner_cols), dim=True)]
-            elif pk.error:
-                peek_body = [
-                    _styled(_truncate(f" err: {pk.error}", inner_cols), fg="red")
-                ]
-            elif not pk.lines:
-                peek_body = [_styled(_truncate(" (empty)", inner_cols), dim=True)]
-            else:
-                peek_body = [
-                    _styled(_truncate(f" {ln}", inner_cols), dim=True)
-                    for ln in pk.lines[-peek_rows:]
-                ]
+        act_count, has_urgent, _ = self._activity_counts()
+        top_border = _render_tabs_top_border(
+            inner_cols=inner_cols,
+            active_tab=self.active_tab,
+            activity_count=act_count,
+            has_urgent=has_urgent,
+        )
 
         visible = self.visible_rows
         display_items: list[str | int] = []
         last_group, selected_row = "", 0
         for idx, vrow in enumerate(visible):
-            if (group := vrow.entry.group) and group != last_group:
+            if (group := vrow.group) and group != last_group:
                 last_group = group
                 display_items.append(group)
             if idx == self.selected_idx:
                 selected_row = len(display_items)
             display_items.append(idx)
 
-        if self.mode != "filter" and not self.filter_text:
-            desired_rows = (
-                4
-                + max(5, len(display_items) + 1)
-                + (7 if self._peek is not None else 0)
-            )
+        if self.mode == "normal" and not self.filter_text:
+            desired_rows = 4 + max(5, len(display_items))
             self._sync_hub_height(desired_rows)
 
         if selected_row < self.scroll_offset:
@@ -1940,31 +2035,39 @@ class _StatusHandler(_BaseHandler):
         elif selected_row >= self.scroll_offset + list_rows:
             self.scroll_offset = selected_row - list_rows + 1
 
-        body = [
-            _styled(
-                _truncate(f" {item}", inner_cols),
-                fg=_GROUP_COLORS.get(item, "blue"),
-                bold=True,
+        if not display_items:
+            empty_msg = (
+                "  No matches"
+                if self.filter_text
+                else "  No active agents or tasks — press Tab or 2 for sessions"
+                if self.active_tab == "activity"
+                else "  No sessions — press a or n to create one"
             )
-            if isinstance(item, str)
-            else _render_entry_row(
-                visible[item],
-                inner_cols,
-                selected=(item == self.selected_idx),
-            )
-            for item in display_items[
-                self.scroll_offset : self.scroll_offset + list_rows
+            body = [_styled(_truncate(empty_msg, inner_cols), fg="gray")]
+        else:
+            body = [
+                _styled(
+                    _truncate(f" {item}", inner_cols),
+                    fg=_GROUP_COLORS.get(item, "blue"),
+                    bold=True,
+                )
+                if isinstance(item, str)
+                else _render_entry_row(
+                    visible[item],
+                    inner_cols,
+                    selected=(item == self.selected_idx),
+                )
+                for item in display_items[
+                    self.scroll_offset : self.scroll_offset + list_rows
+                ]
             ]
-        ]
         self._write_frame(
-            label="herdr",
+            top_border=top_border,
             body=body,
             cols=raw_cols,
             rows=raw_rows,
             list_rows=list_rows,
-            peek_label=peek_label,
-            peek_body=peek_body,
-            peek_rows=peek_rows,
+            show_footer=show_footer,
         )
 
 

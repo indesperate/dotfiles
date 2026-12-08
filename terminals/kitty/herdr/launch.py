@@ -12,6 +12,7 @@ from .common import (
     SessionKey,
     make_attach_exec_prefix,
     parse_session_spec,
+    term_window_titles,
 )
 from .engine import get_engine
 from .rpc import find_hc_binary
@@ -80,10 +81,15 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         rm=True,
     )
     address = str(created["address"])
+    default_title, initial_title = term_window_titles(
+        created, fallback_argv=ctx.argv or (), fallback=key.display
+    )
     engine.register_pending_tag(
         int(ctx.window_id or 0),
         key,
         address,
         is_os_window=is_os_window,
+        default_title=default_title,
+        initial_title=initial_title,
     )
     return make_attach_exec_prefix(hc_bin, address)

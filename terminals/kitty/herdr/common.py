@@ -8,7 +8,10 @@ import secrets
 import shlex
 import subprocess
 from contextlib import suppress
-from typing import Any, NamedTuple, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
@@ -383,24 +386,10 @@ def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> byte
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def encode_hub_peek(hc_id: str, text: str, *, error: str = "") -> bytes:
-    payload = {"type": "peek", "hc_id": hc_id, "text": text, "error": error}
-    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
-
-
-def decode_hub_frame(line: str | bytes) -> tuple[str, Any]:
+def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
     data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     if not isinstance(data, dict):
         raise TypeError("Hub message must be a JSON object.")
-    if data.get("type") == "peek":
-        return (
-            "peek",
-            (
-                str(data.get("hc_id") or ""),
-                str(data.get("text") or ""),
-                str(data.get("error") or ""),
-            ),
-        )
     entries = [status_entry_from_dict(item) for item in (data.get("entries") or ())]
     session_panes = {
         str(sname): [status_entry_from_dict(p) for p in panes]
@@ -411,14 +400,7 @@ def decode_hub_frame(line: str | bytes) -> tuple[str, Any]:
         session_panes=session_panes,
         error=str(data.get("error") or ""),
     )
-    return ("snapshot", (snapshot, bool(data.get("shown", False))))
-
-
-def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
-    kind, payload = decode_hub_frame(line)
-    if kind != "snapshot":
-        raise TypeError(f"Expected snapshot hub frame, got {kind!r}.")
-    return payload
+    return snapshot, bool(data.get("shown", False))
 
 
 def history_lines() -> int:
@@ -465,3 +447,45 @@ def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
     if is_task:
         return make_task_viewer_cmd(hc_bin, address)
     return [hc_bin, "attach", "--history", str(history_lines()), address]
+
+
+_WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
+_SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
+
+
+def _argv_program_title(argv: Sequence[Any] | None) -> str:
+    if not argv:
+        return ""
+    parts = [str(x).strip() for x in argv if str(x).strip()]
+    if not parts:
+        return ""
+    prog = os.path.basename(parts[0]).lstrip("-")
+    if prog in _SHELL_BIN_NAMES and len(parts) >= 3 and parts[1] in ("-c", "-lc"):
+        cmd_line = " ".join(parts[2].split())
+        if cmd_line:
+            return cmd_line[:40]
+    if prog in _WRAPPER_BIN_NAMES:
+        return ""
+    return prog
+
+
+def term_window_titles(
+    term: dict[str, Any] | None,
+    *,
+    fallback_argv: Sequence[Any] = (),
+    fallback: str = "",
+) -> tuple[str, str]:
+    info = term if isinstance(term, dict) else {}
+    live_title = " ".join(str(info.get("title") or "").split())
+    fg = info.get("foreground")
+    fg_argv = fg.get("argv") if isinstance(fg, dict) else None
+    root_argv = info.get("argv")
+
+    fg_prog = _argv_program_title(fg_argv if isinstance(fg_argv, list) else None)
+    root_prog = _argv_program_title(root_argv if isinstance(root_argv, list) else None)
+    fb_prog = _argv_program_title(fallback_argv)
+    fb_clean = " ".join(fallback.split())
+
+    default_title = root_prog or fb_prog or fg_prog or fb_clean
+    initial_title = live_title or fg_prog or default_title
+    return default_title, initial_title

@@ -15,6 +15,7 @@ from .common import (
     addr_machine,
     make_pane_cmd,
     term_session_name,
+    term_window_titles,
 )
 from .rpc import find_hc_binary
 
@@ -37,6 +38,7 @@ def _build_kitty_session(
     opts: Any,
     seen_hc_ids: set[str] | None = None,
     is_seen: Callable[[dict[str, Any]], bool] | None = None,
+    pane_titles: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[Any, int]:
     session = importlib.import_module("kitty.session").Session()
     session.os_window_class = SESSION_WINDOW_CLASS
@@ -66,6 +68,8 @@ def _build_kitty_session(
         if old_wid:
             session.tabs[-1].windows[-1].serialized_id = old_wid
         emitted_panes += 1
+        if pane_titles is not None:
+            pane_titles[hc_id] = term_window_titles(info, fallback=k.display)
         if seen_hc_ids is not None and is_seen is not None and is_seen(info):
             seen_hc_ids.add(hc_id)
 
@@ -142,6 +146,7 @@ def build_or_create_session(
     *,
     seen_hc_ids: set[str] | None = None,
     is_seen: Callable[[dict[str, Any]], bool] | None = None,
+    pane_titles: dict[str, tuple[str, str]] | None = None,
 ) -> Any:
     hc_bin = find_hc_binary()
     kitty_opts = importlib.import_module("kitty.fast_data_types").get_options()
@@ -156,6 +161,7 @@ def build_or_create_session(
         opts=kitty_opts,
         seen_hc_ids=seen_hc_ids,
         is_seen=is_seen,
+        pane_titles=pane_titles,
     )
     if pane_count == 0:
         created = store.client.terminal_run(
@@ -187,5 +193,6 @@ def build_or_create_session(
             opts=kitty_opts,
             seen_hc_ids=seen_hc_ids,
             is_seen=is_seen,
+            pane_titles=pane_titles,
         )
     return session
