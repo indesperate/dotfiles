@@ -444,19 +444,12 @@ def build_status_snapshot(
         if not name:
             continue
         state = str(m.get("state") or "unreachable")
-        host = str(m.get("host") or "")
-        target = str(m.get("target") or "")
         why = str(m.get("why") or "")
-        detail = (
-            target or (host if host != name else "")
-            if state == "connected"
-            else (f"{state} — {why}" if why else state)
-        )
+        detail = "" if state == "connected" else (f"{state} — {why}" if why else state)
         remote_machines_by_name[name] = StatusEntry(
             key=f"machine:{name}",
             section="machine",
             state=state,
-            group="MACHINES",
             title=name,
             msg=detail,
         )
@@ -466,7 +459,6 @@ def build_status_snapshot(
                 key=f"machine:{mname}",
                 section="machine",
                 state="unreachable",
-                group="MACHINES",
                 title=mname,
             )
 
@@ -480,10 +472,21 @@ def build_status_snapshot(
             machine.title,
         )
 
-    ordered_remotes = sorted(remote_machines_by_name.values(), key=_remote_sort_key)
-    session_entries: list[StatusEntry] = []
-    for machine_key in (None, *(m.title for m in ordered_remotes)):
-        session_entries.extend(
+    local_machine = StatusEntry(
+        key="machine:local",
+        section="machine",
+        state="connected",
+        title="local",
+    )
+    ordered_machines = [
+        local_machine,
+        *sorted(remote_machines_by_name.values(), key=_remote_sort_key),
+    ]
+    tree_entries: list[StatusEntry] = []
+    for m_entry in ordered_machines:
+        tree_entries.append(m_entry)
+        machine_key = None if m_entry.title == "local" else m_entry.title
+        tree_entries.extend(
             e
             for _, e in sorted(
                 sessions_by_machine.get(machine_key) or (), key=lambda x: x[0]
@@ -491,7 +494,7 @@ def build_status_snapshot(
         )
 
     return StatusSnapshot(
-        entries=[*inbox_entries, *session_entries, *ordered_remotes],
+        entries=[*inbox_entries, *tree_entries],
         session_panes=session_panes,
         error=error,
     )
@@ -1594,6 +1597,7 @@ class HerdrEngine:
             "_pending_hide_fallback_timer", "_hub_deferred_hide_timer"
         )
         self._hub_visible = False
+        self._hub_rows = 0
         # Kitty's Wayland layer_surface_handle_configure queues a post-swap
         # layer_set_properties commit after set_layer_shell_config and acks
         # configures even after unmap; wait briefly if a panel resize just ran
@@ -1614,26 +1618,18 @@ class HerdrEngine:
 
     @staticmethod
     def _estimate_snapshot_rows(snap: StatusSnapshot | None) -> int:
-        if snap is None or not snap.entries:
+        if snap is None:
             return HUB_MIN_ROWS
+        chrome = 4 if snap.error else 2
         act_entries = [e for e in snap.entries if e.section in ACTIVITY_SECTIONS]
-        if any(e.group == "NEEDS ATTENTION" and not e.seen for e in act_entries):
-            groups = 0
-            last_group = ""
-            for entry in act_entries:
-                if entry.group and entry.group != last_group:
-                    last_group = entry.group
-                    groups += 1
-            items = len(act_entries) + groups
-        else:
-            sessions_items = sum(
-                1 + len(snap.session_panes.get(e.session) or [])
-                for e in snap.entries
-                if e.section == "session"
-            )
-            remote_machines = sum(1 for e in snap.entries if e.section == "machine")
-            items = sessions_items + (1 + remote_machines if remote_machines else 0)
-        return clamp_hub_rows(4 + max(1, items))
+        groups = 0
+        last_group = ""
+        for entry in act_entries:
+            if entry.group and entry.group != last_group:
+                last_group = entry.group
+                groups += 1
+        items = len(act_entries) + groups
+        return clamp_hub_rows(chrome + max(1, items))
 
     def _resize_hub(
         self, hub_os_wid: int, rows: int, *, set_width: bool = False
