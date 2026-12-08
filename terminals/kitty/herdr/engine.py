@@ -75,6 +75,7 @@ _HUB_DEBOUNCE_SECONDS = 0.05
 _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _HUB_CLIENT_SEND_TIMEOUT_SECONDS = 0.2
 _ACTIVATION_FALLBACK_SECONDS = 0.12
+_X11_HUB_FOCUS_VERIFY_SECONDS = 0.05
 _PANEL_RESIZE_SETTLE_SECONDS = 0.15
 _PANEL_RESIZE_TIMEOUT_SECONDS = 0.35
 _DROPPED_SESSION_TTL_SECONDS = 60.0
@@ -104,11 +105,16 @@ def _is_wayland() -> bool:
     return False
 
 
+_X11_PROPERTY_NOTIFY = 28
 _X11_CLIENT_MESSAGE = 33
 _X11_SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
 _X11_SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
+_X11_PROPERTY_CHANGE_MASK = 1 << 22
 _X11_XA_ATOM = 4
 _X11_XA_CARDINAL = 6
+_X11_XA_WINDOW = 33
+_X11_PROP_MODE_REPLACE = 0
+_X11_PROP_MODE_APPEND = 2
 _X11_ALL_DESKTOPS = 0xFFFFFFFF
 
 
@@ -125,15 +131,31 @@ class _XClientMessageEvent(ctypes.Structure):
     ]
 
 
+class _XPropertyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("atom", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("state", ctypes.c_int),
+    ]
+
+
 class _XEvent(ctypes.Union):
     _fields_ = [
         ("xclient", _XClientMessageEvent),
+        ("xproperty", _XPropertyEvent),
         ("pad", ctypes.c_long * 24),
     ]
 
 
 _x11_lib_loaded = False
 _x11_lib: ctypes.CDLL | None = None
+_x11_leader_dpy = 0
+_x11_leader_win = 0
 
 
 def _get_x11_lib() -> ctypes.CDLL | None:
@@ -145,6 +167,20 @@ def _get_x11_lib() -> ctypes.CDLL | None:
         lib = ctypes.CDLL("libX11.so.6")
         lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XCreateSimpleWindow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        lib.XCreateSimpleWindow.restype = ctypes.c_ulong
+        lib.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        lib.XSelectInput.restype = ctypes.c_int
         lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         lib.XInternAtom.restype = ctypes.c_ulong
         lib.XGetWindowProperty.argtypes = [
@@ -162,6 +198,19 @@ def _get_x11_lib() -> ctypes.CDLL | None:
             ctypes.POINTER(ctypes.c_void_p),
         ]
         lib.XGetWindowProperty.restype = ctypes.c_int
+        lib.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.XChangeProperty.restype = ctypes.c_int
+        lib.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
+        lib.XDeleteProperty.restype = ctypes.c_int
         lib.XSendEvent.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -170,8 +219,17 @@ def _get_x11_lib() -> ctypes.CDLL | None:
             ctypes.POINTER(_XEvent),
         ]
         lib.XSendEvent.restype = ctypes.c_int
+        lib.XCheckTypedWindowEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.POINTER(_XEvent),
+        ]
+        lib.XCheckTypedWindowEvent.restype = ctypes.c_int
         lib.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         lib.XRaiseWindow.restype = ctypes.c_int
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XSync.restype = ctypes.c_int
         lib.XFlush.argtypes = [ctypes.c_void_p]
         lib.XFlush.restype = ctypes.c_int
         lib.XFree.argtypes = [ctypes.c_void_p]
@@ -180,6 +238,32 @@ def _get_x11_lib() -> ctypes.CDLL | None:
     except (OSError, AttributeError):
         _x11_lib = None
     return _x11_lib
+
+
+def _x11_display_and_root() -> tuple[ctypes.CDLL, int, int] | None:
+    if _is_wayland():
+        return None
+    try:
+        dpy = _fdt().x11_display()
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
+        return None
+    if not dpy:
+        return None
+    lib = _get_x11_lib()
+    if lib is None:
+        return None
+    dpy_ptr = int(dpy)
+    root = int(lib.XDefaultRootWindow(dpy_ptr))
+    if not root:
+        return None
+    return lib, dpy_ptr, root
+
+
+def _x11_window_xid(os_wid: int) -> int:
+    try:
+        return int(_fdt().x11_window_id(os_wid))
+    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
+        return 0
 
 
 def _x11_get_ulong_prop(
@@ -220,6 +304,110 @@ def _x11_get_ulong_prop(
         lib.XFree(data)
 
 
+def _x11_set_ulong_prop(
+    lib: ctypes.CDLL,
+    dpy: int,
+    win: int,
+    prop_atom: int,
+    prop_type: int,
+    value: int,
+) -> None:
+    val = ctypes.c_ulong(value)
+    lib.XChangeProperty(
+        dpy,
+        win,
+        prop_atom,
+        prop_type,
+        32,
+        _X11_PROP_MODE_REPLACE,
+        ctypes.byref(val),
+        1,
+    )
+
+
+def _x11_get_leader_window(lib: ctypes.CDLL, dpy: int, root: int) -> int:
+    global _x11_leader_dpy, _x11_leader_win
+    if _x11_leader_win and _x11_leader_dpy == dpy:
+        return _x11_leader_win
+    leader = int(lib.XCreateSimpleWindow(dpy, root, -1, -1, 1, 1, 0, 0, 0))
+    if not leader:
+        return 0
+    lib.XSelectInput(dpy, leader, _X11_PROPERTY_CHANGE_MASK)
+    a_leader = int(lib.XInternAtom(dpy, b"WM_CLIENT_LEADER", 0))
+    a_pid = int(lib.XInternAtom(dpy, b"_NET_WM_PID", 0))
+    _x11_set_ulong_prop(lib, dpy, leader, a_leader, _X11_XA_WINDOW, leader)
+    _x11_set_ulong_prop(lib, dpy, leader, a_pid, _X11_XA_CARDINAL, os.getpid())
+    _x11_leader_dpy = dpy
+    _x11_leader_win = leader
+    return leader
+
+
+def _x11_server_time(lib: ctypes.CDLL, dpy: int, leader: int) -> int:
+    if not leader:
+        return 0
+    a_user_time = int(lib.XInternAtom(dpy, b"_NET_WM_USER_TIME", 0))
+    lib.XChangeProperty(
+        dpy,
+        leader,
+        a_user_time,
+        _X11_XA_CARDINAL,
+        32,
+        _X11_PROP_MODE_APPEND,
+        None,
+        0,
+    )
+    lib.XSync(dpy, 0)
+    ev = _XEvent()
+    ts = 0
+    while lib.XCheckTypedWindowEvent(
+        dpy, leader, _X11_PROPERTY_NOTIFY, ctypes.byref(ev)
+    ):
+        ts = int(ev.xproperty.time) & _X11_ALL_DESKTOPS
+    return ts
+
+
+def _x11_tag_client_leader(os_wids: Iterable[int]) -> None:
+    ctx = _x11_display_and_root()
+    if ctx is None:
+        return
+    lib, dpy_ptr, root = ctx
+    leader = _x11_get_leader_window(lib, dpy_ptr, root)
+    if not leader:
+        return
+    a_leader = int(lib.XInternAtom(dpy_ptr, b"WM_CLIENT_LEADER", 0))
+    tagged = False
+    for os_wid in os_wids:
+        if xid := _x11_window_xid(os_wid):
+            _x11_set_ulong_prop(lib, dpy_ptr, xid, a_leader, _X11_XA_WINDOW, leader)
+            tagged = True
+    if tagged:
+        lib.XFlush(dpy_ptr)
+
+
+def _x11_prepare_window_for_map(target_os_wid: int, all_os_wids: Iterable[int]) -> None:
+    ctx = _x11_display_and_root()
+    if ctx is None:
+        return
+    lib, dpy_ptr, root = ctx
+    target_xid = _x11_window_xid(target_os_wid)
+    if not target_xid:
+        return
+    leader = _x11_get_leader_window(lib, dpy_ptr, root)
+    if leader:
+        a_leader = int(lib.XInternAtom(dpy_ptr, b"WM_CLIENT_LEADER", 0))
+        for os_wid in set(all_os_wids) | {target_os_wid}:
+            if xid := _x11_window_xid(os_wid):
+                _x11_set_ulong_prop(lib, dpy_ptr, xid, a_leader, _X11_XA_WINDOW, leader)
+    # Clear any stale startup notification ID on the pre-created hidden Hub and
+    # stamp a fresh X server timestamp so KWin/Mutter grant initial focus on map.
+    a_startup_id = int(lib.XInternAtom(dpy_ptr, b"_NET_STARTUP_ID", 0))
+    lib.XDeleteProperty(dpy_ptr, target_xid, a_startup_id)
+    if ts := _x11_server_time(lib, dpy_ptr, leader):
+        a_user_time = int(lib.XInternAtom(dpy_ptr, b"_NET_WM_USER_TIME", 0))
+        _x11_set_ulong_prop(lib, dpy_ptr, target_xid, a_user_time, _X11_XA_CARDINAL, ts)
+    lib.XFlush(dpy_ptr)
+
+
 def _x11_send_client_message(
     lib: ctypes.CDLL,
     dpy: int,
@@ -247,25 +435,12 @@ def _x11_send_client_message(
 
 
 def _x11_raise_and_activate(os_wid: int) -> bool:
-    if _is_wayland():
+    ctx = _x11_display_and_root()
+    if ctx is None:
         return False
-    try:
-        fdt = _fdt()
-        dpy = fdt.x11_display()
-        if not dpy:
-            return False
-        target_xid = int(fdt.x11_window_id(os_wid))
-    except (ImportError, AttributeError, RuntimeError, ValueError, TypeError):
-        return False
+    lib, dpy_ptr, root = ctx
+    target_xid = _x11_window_xid(os_wid)
     if not target_xid:
-        return False
-    lib = _get_x11_lib()
-    if lib is None:
-        return False
-
-    dpy_ptr = int(dpy)
-    root = int(lib.XDefaultRootWindow(dpy_ptr))
-    if not root:
         return False
 
     a_supported = int(lib.XInternAtom(dpy_ptr, b"_NET_SUPPORTED", 0))
@@ -289,15 +464,14 @@ def _x11_raise_and_activate(os_wid: int) -> bool:
         cur_desks = _x11_get_ulong_prop(
             lib, dpy_ptr, root, a_cur_desk, _X11_XA_CARDINAL, 1
         )
-        if (
-            win_desks
-            and cur_desks
-            and win_desks[0] != _X11_ALL_DESKTOPS
-            and win_desks[0] != cur_desks[0]
-        ):
-            _x11_send_client_message(
-                lib, dpy_ptr, root, root, a_cur_desk, (win_desks[0], 0, 0, 0, 0)
-            )
+        if win_desks and cur_desks:
+            # libX11 sign-extends 32-bit 0xFFFFFFFF (sticky/all desktops) on 64-bit.
+            win_desk = win_desks[0] & _X11_ALL_DESKTOPS
+            cur_desk = cur_desks[0] & _X11_ALL_DESKTOPS
+            if win_desk != _X11_ALL_DESKTOPS and win_desk != cur_desk:
+                _x11_send_client_message(
+                    lib, dpy_ptr, root, root, a_cur_desk, (win_desk, 0, 0, 0, 0)
+                )
 
     # EWMH source=2 (pager/switcher) bypasses WM focus-stealing prevention,
     # unminimizes, raises, and focuses; XRaiseWindow reinforces top-of-stack order.
@@ -765,6 +939,7 @@ class HerdrEngine:
         self._hub_panel_resized_at = 0.0
         self._hub_deferred_hide_timer: int | None = None
         self._pending_hide_fallback_timer: int | None = None
+        self._hub_focus_retry_timer: int | None = None
         self._hub_debounce_timer: int | None = None
         self._gil_pump_timer: int | None = None
         self._gil_pump_delay = float("inf")
@@ -880,6 +1055,7 @@ class HerdrEngine:
                 self.boot(mode)
             except RECOVERABLE_ERRORS as exc:
                 self.boss.show_error(f"herdr-core (boot {mode})", str(exc))
+        _x11_tag_client_leader(self.boss.os_window_map.keys())
         with self._hub_clients_lock:
             has_cached = self._hub_last_frame is not None
         with self._hub_push_lock:
@@ -954,6 +1130,7 @@ class HerdrEngine:
         )
         if is_os_window:
             os_wid = int(window.os_window_id)
+            _x11_tag_client_leader((os_wid,))
             self.note_last_session_os_window(os_wid)
             self._focus_and_hide_hub(os_wid)
         tm = self.boss.os_window_map.get(window.os_window_id)
@@ -1241,6 +1418,7 @@ class HerdrEngine:
                     or self._hub_deferred_hide_timer is not None
                 ):
                     return
+                self._cancel_timer_attr("_hub_focus_retry_timer")
                 was_visible = self._hub_visible
                 self._hub_visible = True
                 if not was_visible:
@@ -1511,7 +1689,9 @@ class HerdrEngine:
 
         if self.is_hub_window(window):
             self._cancel_timer_attr(
-                "_pending_hide_fallback_timer", "_hub_deferred_hide_timer"
+                "_pending_hide_fallback_timer",
+                "_hub_deferred_hide_timer",
+                "_hub_focus_retry_timer",
             )
             self._hub_visible = False
             self._hub_rows = None
@@ -1612,6 +1792,7 @@ class HerdrEngine:
             "_hub_debounce_timer",
             "_pending_hide_fallback_timer",
             "_hub_deferred_hide_timer",
+            "_hub_focus_retry_timer",
             "_pending_flush_timer",
             "_gil_pump_timer",
         )
@@ -1804,7 +1985,9 @@ class HerdrEngine:
         self._hub_visibility_gen += 1
         hide_gen = self._hub_visibility_gen
         self._cancel_timer_attr(
-            "_pending_hide_fallback_timer", "_hub_deferred_hide_timer"
+            "_pending_hide_fallback_timer",
+            "_hub_deferred_hide_timer",
+            "_hub_focus_retry_timer",
         )
         self._hub_visible = False
         self._hub_rows = 0
@@ -1842,22 +2025,29 @@ class HerdrEngine:
         return clamp_hub_rows(chrome + max(1, items))
 
     def _resize_hub(
-        self, hub_os_wid: int, rows: int, *, set_width: bool = False
-    ) -> None:
+        self,
+        hub_os_wid: int,
+        rows: int,
+        *,
+        set_width: bool = False,
+        allow_invisible: bool = False,
+    ) -> bool:
         clamped = clamp_hub_rows(rows)
         with suppress(ImportError, AttributeError, RuntimeError, TypeError, ValueError):
             fdt = _fdt()
             metrics = fdt.get_os_window_size(hub_os_wid)
             if not metrics:
-                return
+                return False
             if metrics.get("is_layer_shell"):
                 if not set_width and self._hub_rows == clamped:
-                    return
-                if not self._hub_visible or fdt.os_window_is_invisible(hub_os_wid):
-                    return
+                    return True
+                if not allow_invisible and (
+                    not self._hub_visible or fdt.os_window_is_invisible(hub_os_wid)
+                ):
+                    return False
                 lsc = fdt.layer_shell_config_for_os_window(hub_os_wid)
                 if lsc is None:
-                    return
+                    return False
                 if not (
                     lsc.get("y_size_in_cells") == clamped
                     and (
@@ -1878,6 +2068,8 @@ class HerdrEngine:
                         self._hub_panel_resize_pending = True
                         self._hub_panel_resized_at = time.monotonic()
             else:
+                if allow_invisible:
+                    return False
                 cell_h = int(metrics.get("cell_height") or 0)
                 cur_rows = (
                     int(metrics.get("height") or 0) // cell_h if cell_h > 0 else 0
@@ -1885,7 +2077,7 @@ class HerdrEngine:
                 if not set_width and (
                     cur_rows == clamped if cur_rows > 0 else self._hub_rows == clamped
                 ):
-                    return
+                    return True
                 self.boss.resize_os_window(
                     hub_os_wid,
                     HUB_PANEL_COLUMNS if set_width else 0,
@@ -1897,28 +2089,69 @@ class HerdrEngine:
             self._hub_rows = clamped
             if set_width:
                 self._hub_sized_os_wid = hub_os_wid
+            return True
+        return False
 
     def _focus_os_window(self, os_wid: int) -> None:
         if not _x11_raise_and_activate(os_wid):
             self.boss.focus_os_window(os_wid)
 
+    def _schedule_x11_hub_focus_verify(self, hub_os_wid: int, show_gen: int) -> None:
+        if _is_wayland():
+            return
+        self._cancel_timer_attr("_hub_focus_retry_timer")
+
+        def _verify(_tid: int | None = None) -> None:
+            self._hub_focus_retry_timer = None
+            if (
+                self._shutting_down
+                or self._hub_visibility_gen != show_gen
+                or not self._hub_visible
+                or self._is_hub_focused(hub_os_wid)
+            ):
+                return
+            self._focus_os_window(hub_os_wid)
+
+        self._hub_focus_retry_timer = self._schedule_timer(
+            _X11_HUB_FOCUS_VERIFY_SECONDS, _verify
+        )
+
     def _show_hub_window(self, hub_os_wid: int) -> None:
         was_visible = self.is_hub_visible()
         was_focused = self._is_hub_focused(hub_os_wid) if was_visible else False
         self._hub_visibility_gen += 1
+        show_gen = self._hub_visibility_gen
         self._cancel_timer_attr(
-            "_pending_hide_fallback_timer", "_hub_deferred_hide_timer"
+            "_pending_hide_fallback_timer",
+            "_hub_deferred_hide_timer",
+            "_hub_focus_retry_timer",
         )
         self._hub_visible = True
+        need_initial_size = self._hub_sized_os_wid != hub_os_wid
+        est_rows = HUB_MIN_ROWS
+        if need_initial_size or (not was_visible and not _is_wayland()):
+            with self._hub_clients_lock:
+                est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
+        pre_sized = False
+        if not _is_wayland() and not was_visible:
+            # Configure X11 layer-shell size before XMapWindow so update_wm_hints
+            # does not rewrite _NET_WM_STATE after the WM starts managing the window.
+            pre_sized = self._resize_hub(
+                hub_os_wid,
+                est_rows,
+                set_width=need_initial_size,
+                allow_invisible=True,
+            )
+            _x11_prepare_window_for_map(hub_os_wid, self.boss.os_window_map.keys())
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(
                 hub_os_wid, visible=True, move_to_active_screen=True
             )
-        if self._hub_sized_os_wid != hub_os_wid:
-            with self._hub_clients_lock:
-                est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
+        if need_initial_size and not pre_sized:
             self._resize_hub(hub_os_wid, est_rows, set_width=True)
         self._focus_os_window(hub_os_wid)
+        if not _is_wayland():
+            self._schedule_x11_hub_focus_verify(hub_os_wid, show_gen)
         needs_shown = not was_visible or not was_focused
         sent_cached = self._broadcast_cached_shown() if needs_shown else False
         self.push_hub_snapshot(shown=needs_shown and not sent_cached)
@@ -2018,14 +2251,24 @@ class HerdrEngine:
             win = launch_mod.launch(self.boss, opts, cmd)
         if win is not None:
             self._hub_visibility_gen += 1
+            show_gen = self._hub_visibility_gen
+            self._cancel_timer_attr(
+                "_pending_hide_fallback_timer",
+                "_hub_deferred_hide_timer",
+                "_hub_focus_retry_timer",
+            )
             self._hub_visible = True
             os_wid = int(win.os_window_id)
+            if not _is_wayland():
+                _x11_tag_client_leader(self.boss.os_window_map.keys())
             if use_panel:
                 self._hub_rows = init_rows
                 self._hub_sized_os_wid = os_wid
             else:
                 self._resize_hub(os_wid, init_rows, set_width=True)
             self._focus_os_window(os_wid)
+            if not _is_wayland():
+                self._schedule_x11_hub_focus_verify(os_wid, show_gen)
             self.push_hub_snapshot(shown=True)
         return win
 
@@ -2192,6 +2435,7 @@ class HerdrEngine:
         )
         self._reopen_seen.update(seen_hc_ids)
         os_window_id = int(self.boss.add_os_window(session))
+        _x11_tag_client_leader((os_window_id,))
         if (tm := self.boss.os_window_map.get(os_window_id)) is not None:
             for win in self._iter_tm_windows(tm):
                 if hc_id := self.window_hc_id(win):

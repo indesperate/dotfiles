@@ -8,6 +8,9 @@ LOG="${KITTY_HERDR_LOG:-/dev/null}"
 
 if [[ "${1:-}" == "--_daemon" ]]; then
   export HERDR_BOOT_MODE="${2:-session}"
+  # Clear startup notification IDs so the hidden initial Hub panel does not
+  # carry a stale _NET_STARTUP_ID that triggers WM focus-stealing prevention.
+  unset DESKTOP_STARTUP_ID
   SECONDS=0
   rc=0
   kitten panel \
