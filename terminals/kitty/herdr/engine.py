@@ -97,6 +97,12 @@ def _fdt() -> Any:
     return importlib.import_module("kitty.fast_data_types")
 
 
+def _is_wayland() -> bool:
+    with suppress(ImportError):
+        return bool(importlib.import_module("kitty.constants").is_wayland())
+    return False
+
+
 def _term_is_lost(term: dict[str, Any]) -> bool:
     return term.get("state") == "live" and (
         term.get("pid") is None or term.get("reason") is not None
@@ -1635,14 +1641,14 @@ class HerdrEngine:
         self, hub_os_wid: int, rows: int, *, set_width: bool = False
     ) -> None:
         clamped = clamp_hub_rows(rows)
-        if not set_width and self._hub_rows == clamped:
-            return
         with suppress(ImportError, AttributeError, RuntimeError, TypeError, ValueError):
             fdt = _fdt()
             metrics = fdt.get_os_window_size(hub_os_wid)
             if not metrics:
                 return
             if metrics.get("is_layer_shell"):
+                if not set_width and self._hub_rows == clamped:
+                    return
                 if not self._hub_visible or fdt.os_window_is_invisible(hub_os_wid):
                     return
                 lsc = fdt.layer_shell_config_for_os_window(hub_os_wid)
@@ -1664,9 +1670,18 @@ class HerdrEngine:
                         hub_os_wid,
                         panel_mod.incrementally_update_layer_shell_config(lsc, opts),
                     )
-                    self._hub_panel_resize_pending = True
-                    self._hub_panel_resized_at = time.monotonic()
+                    if _is_wayland():
+                        self._hub_panel_resize_pending = True
+                        self._hub_panel_resized_at = time.monotonic()
             else:
+                cell_h = int(metrics.get("cell_height") or 0)
+                cur_rows = (
+                    int(metrics.get("height") or 0) // cell_h if cell_h > 0 else 0
+                )
+                if not set_width and (
+                    cur_rows == clamped if cur_rows > 0 else self._hub_rows == clamped
+                ):
+                    return
                 self.boss.resize_os_window(
                     hub_os_wid,
                     HUB_PANEL_COLUMNS if set_width else 0,
@@ -1681,22 +1696,24 @@ class HerdrEngine:
 
     def _show_hub_window(self, hub_os_wid: int) -> None:
         was_visible = self.is_hub_visible()
+        was_focused = self._is_hub_focused(hub_os_wid) if was_visible else False
         self._hub_visibility_gen += 1
         self._cancel_timer_attr(
             "_pending_hide_fallback_timer", "_hub_deferred_hide_timer"
         )
         self._hub_visible = True
-        if self._hub_sized_os_wid != hub_os_wid:
-            with self._hub_clients_lock:
-                est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
-            self._resize_hub(hub_os_wid, est_rows, set_width=True)
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(
                 hub_os_wid, visible=True, move_to_active_screen=True
             )
+        if self._hub_sized_os_wid != hub_os_wid:
+            with self._hub_clients_lock:
+                est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
+            self._resize_hub(hub_os_wid, est_rows, set_width=True)
         self.boss.focus_os_window(hub_os_wid)
-        sent_cached = self._broadcast_cached_shown() if not was_visible else False
-        self.push_hub_snapshot(shown=(not was_visible) and not sent_cached)
+        needs_shown = not was_visible or not was_focused
+        sent_cached = self._broadcast_cached_shown() if needs_shown else False
+        self.push_hub_snapshot(shown=needs_shown and not sent_cached)
         self._kick_gil_pump()
 
     def _focus_and_hide_hub(self, target_os_wid: int) -> None:
@@ -1710,10 +1727,7 @@ class HerdrEngine:
             if hub_os_wid:
                 self._hide_hub_window(hub_os_wid)
             return
-        is_wayland = False
-        with suppress(ImportError):
-            is_wayland = bool(importlib.import_module("kitty.constants").is_wayland())
-        if fdt is not None and is_wayland:
+        if fdt is not None and _is_wayland():
             # Mark Hub as hiding immediately so no late resize_hub touches the panel
             # while waiting for xdg_activation_token_v1.done.
             self._hub_visible = False
@@ -1757,30 +1771,37 @@ class HerdrEngine:
             use_panel = bool(_fdt().is_layer_shell_supported())
         with self._hub_clients_lock:
             init_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
+        base_args = [
+            f"--os-window-class={HUB_WINDOW_CLASS}",
+            f"--os-window-name={HUB_WINDOW_CLASS}",
+            f"--var={USER_VAR_HC_HUB}=1",
+            f"--cwd={HOME}",
+        ]
+        status_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "status.py"
+        )
+        cmd = [kitty_exe, "+kitten", status_path]
+        win = None
         if use_panel:
-            launch_args = [
+            panel_args = [
                 "--type=os-panel",
                 "--os-panel=edge=center-sized",
                 "--os-panel=layer=top",
                 "--os-panel=focus-policy=on-demand",
                 f"--os-panel=columns={HUB_PANEL_COLUMNS}",
                 f"--os-panel=lines={init_rows}",
-                f"--os-window-class={HUB_WINDOW_CLASS}",
-                f"--var={USER_VAR_HC_HUB}=1",
-                f"--cwd={HOME}",
+                *base_args,
             ]
-        else:
-            launch_args = [
-                "--type=os-window",
-                f"--os-window-class={HUB_WINDOW_CLASS}",
-                f"--var={USER_VAR_HC_HUB}=1",
-                f"--cwd={HOME}",
-            ]
-        opts, _ = launch_mod.parse_launch_args(launch_args)
-        status_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "status.py"
-        )
-        win = launch_mod.launch(self.boss, opts, [kitty_exe, "+kitten", status_path])
+            opts, _ = launch_mod.parse_launch_args(panel_args)
+            try:
+                win = launch_mod.launch(self.boss, opts, cmd)
+            except (OSError, RuntimeError):
+                win = None
+            if win is None:
+                use_panel = False
+        if win is None:
+            opts, _ = launch_mod.parse_launch_args(["--type=os-window", *base_args])
+            win = launch_mod.launch(self.boss, opts, cmd)
         if win is not None:
             self._hub_visibility_gen += 1
             self._hub_visible = True

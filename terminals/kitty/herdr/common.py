@@ -17,7 +17,7 @@ HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
 SESSION_WINDOW_CLASS = "kitty-herdr"
 HUB_WINDOW_CLASS = "kitty-herdr-hub"
-HUB_PANEL_COLUMNS = 108
+HUB_PANEL_COLUMNS = 72
 HUB_MIN_ROWS = 3
 HUB_MAX_ROWS = 36
 _DEFAULT_HISTORY_LINES = 2000
@@ -248,14 +248,68 @@ def parse_machine_add_spec(raw: str) -> dict[str, Any]:
     }
 
 
-def short_cwd(cwd: str) -> str:
+_CWD_MAX_LEN = 22
+_CWD_LEAF_MAX_LEN = 16
+
+
+def _fish_shorten_segment(seg: str) -> str:
+    if not seg or seg == "~":
+        return seg
+    dots = len(seg) - len(seg.lstrip("."))
+    return seg[: dots + 1] if dots < len(seg) else seg
+
+
+def _truncate_segment(seg: str, max_len: int) -> str:
+    if len(seg) <= max_len:
+        return seg
+    return seg[: max(1, max_len - 1)] + "…"
+
+
+def short_cwd(
+    cwd: str,
+    *,
+    max_len: int = _CWD_MAX_LEN,
+    max_leaf: int = _CWD_LEAF_MAX_LEN,
+) -> str:
     if not cwd:
         return ""
     path = cwd.rstrip("/") or "/"
-    if path == HOME or path.startswith(HOME + "/"):
-        path = "~" + path[len(HOME) :]
-    parts = [p for p in path.split("/") if p]
-    return "…/" + "/".join(parts[-3:]) if len(parts) > 4 else path
+    in_home = path == HOME or path.startswith(HOME + "/")
+    if in_home:
+        rel = path[len(HOME) :].lstrip("/")
+        if not rel:
+            return "~"
+        parts = [p for p in rel.split("/") if p]
+        lead = "~/"
+    elif path == "/":
+        return "/"
+    else:
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            return path
+        lead = "/" if path.startswith("/") else ""
+
+    leaf = _truncate_segment(parts[-1], max_leaf)
+    parents = [_fish_shorten_segment(p) for p in parts[:-1]]
+
+    def _assemble(cur_parents: list[str], *, clipped: bool = False) -> str:
+        prefix = ("~/…/" if in_home else "…/") if clipped else lead
+        if cur_parents:
+            prefix += "/".join(cur_parents) + "/"
+        return prefix + leaf
+
+    result = _assemble(parents)
+    if len(result) <= max_len:
+        return result
+
+    while parents and len(_assemble(parents, clipped=True)) > max_len:
+        parents.pop(0)
+    result = _assemble(parents, clipped=bool(parts[:-1]))
+    if len(result) <= max_len:
+        return result
+
+    prefix_len = len(result) - len(leaf)
+    return result[:prefix_len] + _truncate_segment(leaf, max(2, max_len - prefix_len))
 
 
 def log_kitty_error(msg: str) -> None:

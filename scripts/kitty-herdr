@@ -19,7 +19,7 @@ if [[ "${1:-}" == "--_daemon" ]]; then
     --layer top \
     --focus-policy on-demand \
     --lines 3 \
-    --columns 108 \
+    --columns 72 \
     kitty +kitten "$STATUS_KITTEN" || rc=$?
   if ((rc == 1 && SECONDS < 5)); then
     exec kitty --start-as=hidden --config "$CONF" --listen-on "$SOCKET" \
@@ -41,7 +41,7 @@ if [[ "$SOCKET" == unix:* && "$SOCKET" != unix:@* ]]; then
   fi
 fi
 
-if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
   setsid -f bash "$0" --_daemon "$MODE" </dev/null >>"$LOG" 2>&1
   exit 0
 fi

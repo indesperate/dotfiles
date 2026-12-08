@@ -632,39 +632,33 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         return _render_segments(segs, cols, selected=selected)
 
     if entry.section == "pane":
-        segs = [("     ", "", False)]
+        prefix_segs: list[tuple[str, str, bool]] = [("     ", "", False)]
         if entry.kind == "task":
             sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
             prog_icon, prog_color = _program_icon(
                 title=entry.title, fallback=("$", "gray")
             )
-            segs.append((f"{sym} ", color, bold))
-            segs.append(
+            prefix_segs.append((f"{sym} ", color, bold))
+            prefix_segs.append(
                 (f"{prog_icon} ", prog_color if entry.is_open else "gray", False)
             )
         else:
             prog_icon, prog_color = _program_icon(entry.app, entry.title)
             if entry.state in _ACTIVE_PANE_OSC_STATES:
                 sym, s_color, s_bold = _OSC_STYLE[entry.state]
-                segs.append((f"{sym} ", s_color, s_bold))
-            segs.append(
+                prefix_segs.append((f"{sym} ", s_color, s_bold))
+            prefix_segs.append(
                 (f"{prog_icon} ", prog_color if entry.is_open else "gray", False)
             )
-        segs.append(
-            (
-                entry.title or entry.hc_id,
-                "" if (entry.is_open or entry.kind == "task") else "gray",
-                False,
-            )
-        )
+        tail_segs: list[tuple[str, str, bool]] = []
         if entry.kind == "task" and entry.state == "failed":
-            segs.append((f"  failed({entry.exit_code})", "red", True))
+            tail_segs.append((f"  failed({entry.exit_code})", "red", True))
         if (
             entry.tab_title
             and entry.tab_title != entry.title
             and entry.tab_title not in entry.title
         ):
-            segs.append((f"  [{entry.tab_title}]", "gray", False))
+            tail_segs.append((f"  [{entry.tab_title}]", "gray", False))
         short_dir = short_cwd(entry.cwd)
         parent_short = short_cwd(row.parent_cwd)
         if (
@@ -673,7 +667,17 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
             and short_dir not in entry.title
             and entry.cwd not in entry.title
         ):
-            segs.append(("  " + short_dir, "gray", False))
+            tail_segs.append(("  " + short_dir, "gray", False))
+        title = entry.title or entry.hc_id
+        fixed_w = sum(_wcswidth(t) for t, _, _ in (*prefix_segs, *tail_segs))
+        budget = cols - fixed_w
+        if title and budget >= 12 and _wcswidth(title) > budget:
+            title = _truncate(title, budget)
+        segs = [
+            *prefix_segs,
+            (title, "" if (entry.is_open or entry.kind == "task") else "gray", False),
+            *tail_segs,
+        ]
         return _render_segments(segs, cols, selected=selected)
 
     if entry.section == "osc":
@@ -685,7 +689,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         indent = (
             "  " * (entry.record_id.count("/") + 1) + "└ " if entry.record_id else ""
         )
-        prefix_segs: list[tuple[str, str, bool]] = [
+        prefix_segs = [
             ("  " + indent, "gray", False),
             (f"{sym} ", color, bold),
         ]
@@ -707,7 +711,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
                 badge_segs.append((f"  ({entry.kind})", "yellow", True))
             elif entry.state in ("working", "blocked") and entry.progress is not None:
                 badge_segs.extend(_progress_segments(entry.progress, color))
-        tail_segs: list[tuple[str, str, bool]] = []
+        tail_segs = []
         if not entry.record_id:
             if pill := _session_pill(entry.session, is_open=entry.is_open):
                 tail_segs.append(pill)
@@ -721,11 +725,11 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
             _wcswidth(t) for t, _, _ in (*prefix_segs, *badge_segs, *tail_segs)
         )
         budget = cols - fixed_w - _wcswidth(title_sep) - _wcswidth(msg_sep)
-        if (title or msg) and budget >= 16:
+        if (title or msg) and budget >= 12:
             tw, mw = _wcswidth(title), _wcswidth(msg)
             if tw + mw > budget:
                 if title and msg:
-                    t_cap = min(tw, max(12, budget - min(mw, budget // 2)))
+                    t_cap = min(tw, max(8, budget - min(mw, budget // 2)))
                     m_cap = max(4, budget - t_cap)
                     title = _truncate(title, t_cap)
                     msg = _truncate(msg, m_cap)
@@ -745,18 +749,24 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
 
     sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
     prog_icon, prog_color = _program_icon(title=entry.title, fallback=("$", "gray"))
-    segs = [
+    prefix_segs = [
         ("  ", "", False),
         (f"{sym} ", color, bold),
         (f"{prog_icon} ", prog_color, False),
-        (entry.title or entry.hc_id, "", False),
     ]
+    tail_segs = []
     if entry.state == "failed":
-        segs.append((f"  failed({entry.exit_code})", "red", True))
+        tail_segs.append((f"  failed({entry.exit_code})", "red", True))
     if pill := _session_pill(entry.session, is_open=entry.is_open):
-        segs.append(pill)
+        tail_segs.append(pill)
     if short_dir := short_cwd(entry.cwd):
-        segs.append(("  " + short_dir, "gray", False))
+        tail_segs.append(("  " + short_dir, "gray", False))
+    title = entry.title or entry.hc_id
+    fixed_w = sum(_wcswidth(t) for t, _, _ in (*prefix_segs, *tail_segs))
+    budget = cols - fixed_w
+    if title and budget >= 12 and _wcswidth(title) > budget:
+        title = _truncate(title, budget)
+    segs = [*prefix_segs, (title, "", False), *tail_segs]
     return _render_segments(segs, cols, selected=selected)
 
 
@@ -768,10 +778,10 @@ _HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("/", "Live filter sessions, panes & agents"),
     ("CREATE (CONTEXT-AWARE)", ""),
     ("a", "Quick add (session / tab / auto split)"),
-    ("n", "New menu (p split · v/h · t tab · s sess · m mach · ! task)"),
+    ("n", "New menu (split · tab · session · machine · task)"),
     ("!", "Run tracked task in current machine / session / CWD"),
     ("ACTIONS", ""),
-    ("Enter / o", "Open session, focus/attach pane, or connect/new on machine"),
+    ("Enter / o", "Open session, focus pane, or connect/new on machine"),
     ("D", "Detach open session (save layout, keep hc alive)"),
     ("r", "Rename session or open pane tab"),
     ("m", "Mark done / error agent alert seen in-place"),
@@ -1905,7 +1915,7 @@ class _StatusHandler(_BaseHandler):
                 else _render_segments(
                     [
                         ("  ", "", False),
-                        (f"{key_col:<16}", "cyan", True),
+                        (f"{key_col:<14}", "cyan", True),
                         (desc, "", False),
                     ],
                     inner_cols,
@@ -1962,10 +1972,12 @@ class _StatusHandler(_BaseHandler):
         else:
             self._sync_hub_height(desired_rows)
 
+        max_scroll = max(0, len(display_items) - list_rows)
+        self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
         if selected_row < self.scroll_offset:
             self.scroll_offset = max(0, selected_row - 1)
         elif selected_row >= self.scroll_offset + list_rows:
-            self.scroll_offset = selected_row - list_rows + 1
+            self.scroll_offset = min(max_scroll, selected_row - list_rows + 1)
 
         if not display_items:
             empty_msg = (
