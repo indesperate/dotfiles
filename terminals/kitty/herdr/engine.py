@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
     HOME,
+    HUB_MAX_ROWS,
+    HUB_MIN_ROWS,
     HUB_PANEL_COLUMNS,
-    HUB_PANEL_LINES,
     HUB_WINDOW_CLASS,
     LABEL_KITTY_SESSION,
     OSC_UNSEEN_STATES,
@@ -66,6 +67,8 @@ _HUB_DEBOUNCE_SECONDS = 0.05
 _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _HUB_CLIENT_SEND_TIMEOUT_SECONDS = 0.2
 _ACTIVATION_FALLBACK_SECONDS = 0.12
+_PANEL_RESIZE_SETTLE_SECONDS = 0.15
+_PANEL_RESIZE_TIMEOUT_SECONDS = 0.35
 _DROPPED_SESSION_TTL_SECONDS = 60.0
 _GIL_PUMP_KICK_SECONDS = 0.005
 _GIL_PUMP_FAST_INTERVAL_SECONDS = 0.02
@@ -559,6 +562,11 @@ class HerdrEngine:
 
         self._hub_visible = False
         self._hub_visibility_gen = 0
+        self._hub_sized_os_wid: int | None = None
+        self._hub_rows: int | None = None
+        self._hub_panel_resize_pending = False
+        self._hub_panel_resized_at = 0.0
+        self._hub_deferred_hide_timer: int | None = None
         self._pending_hide_fallback_timer: int | None = None
         self._hub_debounce_timer: int | None = None
         self._gil_pump_timer: int | None = None
@@ -969,6 +977,11 @@ class HerdrEngine:
         focused = bool(data.get("focused"))
         if self.is_hub_window(window):
             if focused:
+                if (
+                    self._pending_hide_fallback_timer is not None
+                    or self._hub_deferred_hide_timer is not None
+                ):
+                    return
                 was_visible = self._hub_visible
                 self._hub_visible = True
                 if not was_visible:
@@ -1021,6 +1034,17 @@ class HerdrEngine:
             self.schedule_hub_push()
 
     def on_resize(self, window: Any, _data: dict[str, Any]) -> None:
+        if self.is_hub_window(window):
+            if self._hub_panel_resize_pending:
+                self._hub_panel_resize_pending = False
+                self._hub_panel_resized_at = time.monotonic()
+                if self._hub_deferred_hide_timer is not None and not self._hub_visible:
+                    self._schedule_panel_deferred_hide(
+                        int(window.os_window_id),
+                        self._hub_visibility_gen,
+                        _PANEL_RESIZE_SETTLE_SECONDS,
+                    )
+            return
         if self.window_hc_id(window):
             self.schedule_autosave(
                 self.boss.os_window_map.get(window.os_window_id), reset=True
@@ -1225,7 +1249,15 @@ class HerdrEngine:
             self._sync_seen_addrs.discard(hc_id)
 
         if self.is_hub_window(window):
+            self._cancel_timer(self._pending_hide_fallback_timer)
+            self._pending_hide_fallback_timer = None
+            self._cancel_timer(self._hub_deferred_hide_timer)
+            self._hub_deferred_hide_timer = None
             self._hub_visible = False
+            self._hub_rows = None
+            self._hub_sized_os_wid = None
+            self._hub_panel_resize_pending = False
+            self._hub_panel_resized_at = 0.0
             return
 
         tm = self._window_tm(window)
@@ -1318,6 +1350,8 @@ class HerdrEngine:
         self._hub_debounce_timer = None
         self._cancel_timer(self._pending_hide_fallback_timer)
         self._pending_hide_fallback_timer = None
+        self._cancel_timer(self._hub_deferred_hide_timer)
+        self._hub_deferred_hide_timer = None
         self._cancel_timer(self._pending_flush_timer)
         self._pending_flush_timer = None
         self._cancel_timer(self._gil_pump_timer)
@@ -1486,6 +1520,8 @@ class HerdrEngine:
         self._kick_gil_pump()
 
     def is_hub_visible(self) -> bool:
+        if self._hub_deferred_hide_timer is not None:
+            return False
         hub_tm = self.find_hub_tm()
         if hub_tm is None:
             return False
@@ -1494,6 +1530,8 @@ class HerdrEngine:
         return self._hub_visible
 
     def _is_hub_focused(self, hub_os_wid: int) -> bool:
+        if self._hub_deferred_hide_timer is not None:
+            return False
         with suppress(ImportError, RuntimeError):
             fdt = _fdt()
             if fdt.os_window_is_invisible(hub_os_wid):
@@ -1501,20 +1539,120 @@ class HerdrEngine:
             return int(fdt.current_focused_os_window_id()) == hub_os_wid
         return self._hub_visible
 
+    def _schedule_panel_deferred_hide(
+        self, hub_os_wid: int, hide_gen: int, delay: float
+    ) -> None:
+        self._cancel_timer(self._hub_deferred_hide_timer)
+
+        def _finish_hide(_tid: int | None = None) -> None:
+            self._hub_deferred_hide_timer = None
+            self._hub_panel_resize_pending = False
+            if self._hub_visibility_gen != hide_gen or self._hub_visible:
+                return
+            with suppress(ImportError, RuntimeError):
+                _fdt().toggle_os_window_visibility(hub_os_wid, False)
+
+        self._hub_deferred_hide_timer = self._schedule_timer(delay, _finish_hide)
+
     def _hide_hub_window(self, hub_os_wid: int) -> None:
         self._hub_visibility_gen += 1
+        hide_gen = self._hub_visibility_gen
         self._cancel_timer(self._pending_hide_fallback_timer)
         self._pending_hide_fallback_timer = None
+        self._cancel_timer(self._hub_deferred_hide_timer)
+        self._hub_deferred_hide_timer = None
         self._hub_visible = False
+        # Kitty's Wayland layer_surface_handle_configure queues a post-swap
+        # layer_set_properties commit after set_layer_shell_config and acks
+        # configures even after unmap; wait briefly if a panel resize just ran
+        # so wlroots does not abort with "wrong configure serial".
+        if self._hub_panel_resize_pending:
+            self._schedule_panel_deferred_hide(
+                hub_os_wid, hide_gen, _PANEL_RESIZE_TIMEOUT_SECONDS
+            )
+            return
+        if (
+            rem := _PANEL_RESIZE_SETTLE_SECONDS
+            - (time.monotonic() - self._hub_panel_resized_at)
+        ) > 0:
+            self._schedule_panel_deferred_hide(hub_os_wid, hide_gen, rem)
+            return
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(hub_os_wid, False)
+
+    @staticmethod
+    def _estimate_snapshot_rows(snap: StatusSnapshot | None) -> int:
+        if snap is None or not snap.entries:
+            return HUB_MIN_ROWS
+        groups = 0
+        last_group = ""
+        for entry in snap.entries:
+            if entry.group and entry.group != last_group:
+                last_group = entry.group
+                groups += 1
+        return 4 + max(5, len(snap.entries) + groups + 1)
+
+    def _resize_hub(
+        self, hub_os_wid: int, rows: int, *, set_width: bool = False
+    ) -> None:
+        clamped = max(HUB_MIN_ROWS, min(HUB_MAX_ROWS, rows))
+        if not set_width and self._hub_rows == clamped:
+            return
+        with suppress(ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+            fdt = _fdt()
+            metrics = fdt.get_os_window_size(hub_os_wid)
+            if not metrics:
+                return
+            if metrics.get("is_layer_shell"):
+                if not self._hub_visible or fdt.os_window_is_invisible(hub_os_wid):
+                    return
+                lsc = fdt.layer_shell_config_for_os_window(hub_os_wid)
+                if lsc is None:
+                    return
+                if lsc.get("y_size_in_cells") == clamped and (
+                    not set_width or lsc.get("x_size_in_cells") == HUB_PANEL_COLUMNS
+                ):
+                    self._hub_rows = clamped
+                    if set_width:
+                        self._hub_sized_os_wid = hub_os_wid
+                    return
+                panel_mod = importlib.import_module("kittens.panel.main")
+                opts = (
+                    [f"columns={HUB_PANEL_COLUMNS}", f"lines={clamped}"]
+                    if set_width
+                    else [f"lines={clamped}"]
+                )
+                fdt.set_layer_shell_config(
+                    hub_os_wid,
+                    panel_mod.incrementally_update_layer_shell_config(lsc, opts),
+                )
+                self._hub_panel_resize_pending = True
+                self._hub_panel_resized_at = time.monotonic()
+            else:
+                self.boss.resize_os_window(
+                    hub_os_wid,
+                    HUB_PANEL_COLUMNS if set_width else 0,
+                    clamped,
+                    "cells",
+                    False,
+                    metrics,
+                )
+            self._hub_rows = clamped
+            if set_width:
+                self._hub_sized_os_wid = hub_os_wid
 
     def _show_hub_window(self, hub_os_wid: int) -> None:
         was_visible = self.is_hub_visible()
         self._hub_visibility_gen += 1
         self._cancel_timer(self._pending_hide_fallback_timer)
         self._pending_hide_fallback_timer = None
+        self._cancel_timer(self._hub_deferred_hide_timer)
+        self._hub_deferred_hide_timer = None
         self._hub_visible = True
+        if self._hub_sized_os_wid != hub_os_wid:
+            with self._hub_clients_lock:
+                est_rows = self._estimate_snapshot_rows(self._hub_last_snapshot)
+            self._resize_hub(hub_os_wid, est_rows, set_width=True)
         with suppress(ImportError, RuntimeError):
             _fdt().toggle_os_window_visibility(
                 hub_os_wid, visible=True, move_to_active_screen=True
@@ -1539,6 +1677,9 @@ class HerdrEngine:
         with suppress(ImportError):
             is_wayland = bool(importlib.import_module("kitty.constants").is_wayland())
         if fdt is not None and is_wayland:
+            # Mark Hub as hiding immediately so no late resize_hub touches the panel
+            # while waiting for xdg_activation_token_v1.done.
+            self._hub_visible = False
             hide_gen = self._hub_visibility_gen
             finished = False
 
@@ -1577,6 +1718,13 @@ class HerdrEngine:
         use_panel = False
         with suppress(ImportError, RuntimeError):
             use_panel = bool(_fdt().is_layer_shell_supported())
+        with self._hub_clients_lock:
+            init_rows = max(
+                HUB_MIN_ROWS,
+                min(
+                    HUB_MAX_ROWS, self._estimate_snapshot_rows(self._hub_last_snapshot)
+                ),
+            )
         if use_panel:
             launch_args = [
                 "--type=os-panel",
@@ -1584,7 +1732,7 @@ class HerdrEngine:
                 "--os-panel=layer=top",
                 "--os-panel=focus-policy=on-demand",
                 f"--os-panel=columns={HUB_PANEL_COLUMNS}",
-                f"--os-panel=lines={HUB_PANEL_LINES}",
+                f"--os-panel=lines={init_rows}",
                 f"--os-window-class={HUB_WINDOW_CLASS}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
@@ -1603,6 +1751,12 @@ class HerdrEngine:
         if win is not None:
             self._hub_visibility_gen += 1
             self._hub_visible = True
+            os_wid = int(win.os_window_id)
+            if use_panel:
+                self._hub_rows = init_rows
+                self._hub_sized_os_wid = os_wid
+            else:
+                self._resize_hub(os_wid, init_rows, set_width=True)
             self.boss.focus_os_window(win.os_window_id)
             self.push_hub_snapshot(shown=True)
         return win
@@ -2077,6 +2231,10 @@ class HerdrEngine:
             return
         if action == "refresh":
             self.push_hub_snapshot()
+            return
+        if action == "resize_hub" and payload.get("rows") is not None:
+            if (hub_tm := self.find_hub_tm()) is not None:
+                self._resize_hub(int(hub_tm.os_window_id), int(payload["rows"]))
             return
         if action == "focus" and payload.get("window_id") is not None:
             self.focus_window(int(payload["window_id"]))

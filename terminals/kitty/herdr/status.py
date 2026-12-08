@@ -32,6 +32,8 @@ def _register_herdr_package() -> None:
 _register_herdr_package()
 
 from herdr.common import (
+    HUB_MAX_ROWS,
+    HUB_MIN_ROWS,
     OSC_UNSEEN_STATES,
     RECOVERABLE_ERRORS,
     SessionKey,
@@ -56,6 +58,19 @@ _RECONNECT_MAX_SECONDS = 1.0
 _INITIAL_REFRESH_WAIT_SECONDS = 0.12
 _PEEK_HISTORY_LINES = 20
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
+_HUB_HIDING_ACTIONS = frozenset(
+    {
+        "back",
+        "quit_daemon",
+        "open",
+        "focus",
+        "attach_orphan",
+        "new_session",
+        "new_tab",
+        "new_split",
+        "run_task",
+    }
+)
 _NORMAL_MOVE_DELTAS: dict[str, int] = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
 _KEY_MOVE_DELTAS: tuple[tuple[tuple[str, ...], int], ...] = (
     (("down", "j"), 1),
@@ -638,9 +653,11 @@ class _StatusHandler(_BaseHandler):
         self._has_snapshot = False
         self._pending_urgent_snap = False
         self._action_in_flight = False
+        self._requested_rows: int | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
         self._peek_task: asyncio.Task[None] | None = None
+        self._resize_task: asyncio.Task[None] | None = None
 
     def _resolve_socket_addr(self) -> str:
         if self._socket_addr is not None:
@@ -658,7 +675,7 @@ class _StatusHandler(_BaseHandler):
 
     def finalize(self) -> None:
         self._closing = True
-        for attr in ("_refresh_task", "_reader_task", "_peek_task"):
+        for attr in ("_refresh_task", "_reader_task", "_peek_task", "_resize_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -843,6 +860,31 @@ class _StatusHandler(_BaseHandler):
         self._prompt = None
         self.pending_rm = None
 
+    def _sync_hub_height(self, desired_rows: int) -> None:
+        clamped = max(HUB_MIN_ROWS, min(HUB_MAX_ROWS, desired_rows))
+        if self._closing or not self._has_snapshot or self._requested_rows == clamped:
+            return
+        if self._requested_rows is None and clamped == int(self.screen_size.rows):
+            self._requested_rows = clamped
+            return
+        self._requested_rows = clamped
+        if self._resize_task is not None and not self._resize_task.done():
+            self._resize_task.cancel()
+        try:
+            loop = self.asyncio_loop
+        except (AttributeError, RuntimeError):
+            return
+
+        async def _send() -> None:
+            with suppress(asyncio.CancelledError, *RECOVERABLE_ERRORS):
+                await loop.run_in_executor(
+                    None,
+                    self._dispatcher,
+                    {"action": "resize_hub", "rows": clamped},
+                )
+
+        self._resize_task = loop.create_task(_send())
+
     def _apply_snapshot(self, snap: StatusSnapshot, *, shown: bool = False) -> None:
         if self._closing:
             return
@@ -853,6 +895,7 @@ class _StatusHandler(_BaseHandler):
         self.snapshot = snap
         if shown:
             self._reset_transient_state(clear_filter=True, clear_peek=True)
+            self._requested_rows = None
             self.status_note = ""
             self._pending_urgent_snap = True
         self._rebuild_visible()
@@ -891,6 +934,9 @@ class _StatusHandler(_BaseHandler):
             if self._action_in_flight:
                 return
             self._action_in_flight = True
+        if action in _HUB_HIDING_ACTIONS and self._resize_task is not None:
+            self._resize_task.cancel()
+            self._resize_task = None
         if action == "back":
             self._reset_transient_state(clear_filter=True, clear_peek=True)
         if busy_note:
@@ -1682,6 +1728,17 @@ class _StatusHandler(_BaseHandler):
                 for idx, (k, lbl) in enumerate(items)
             ]
             text = " New: " + " · ".join(parts) + "  (Esc)"
+            if _wcswidth(text) > inner_cols:
+                short = {
+                    "split": "sp",
+                    "vsplit": "v",
+                    "hsplit": "h",
+                    "session": "sess",
+                    "machine": "mach",
+                }
+                text = " New: " + " ".join(
+                    f"[{k}]{short.get(lbl, lbl)}" for k, lbl in items
+                )
             return _styled(_truncate(text, inner_cols), fg="cyan", bold=True)
         if self.mode == "filter":
             no_match = bool(self.filter_text.strip()) and not self.visible_rows
@@ -1802,6 +1859,7 @@ class _StatusHandler(_BaseHandler):
         list_rows = max(1, raw_rows - 4)
 
         if self.mode == "help":
+            self._sync_hub_height(4 + len(_HELP_ROWS))
             body = [
                 _styled(_truncate(f" {key_col}", inner_cols), fg="blue", bold=True)
                 if not desc
@@ -1839,8 +1897,8 @@ class _StatusHandler(_BaseHandler):
         peek_label = ""
         peek_body: list[str] | None = None
         if (pk := self._peek) is not None and raw_rows >= 9:
-            peek_rows = min(6, max(2, (raw_rows - 4) // 3))
-            list_rows = max(2, raw_rows - 4 - peek_rows - 1)
+            peek_rows = min(6, max(2, (raw_rows - 5) // 2))
+            list_rows = max(2, raw_rows - 5 - peek_rows)
             peek_label = (
                 f"peek {pk.hc_id} · {pk.title}" if pk.title else f"peek {pk.hc_id}"
             )
@@ -1868,6 +1926,14 @@ class _StatusHandler(_BaseHandler):
             if idx == self.selected_idx:
                 selected_row = len(display_items)
             display_items.append(idx)
+
+        if self.mode != "filter" and not self.filter_text:
+            desired_rows = (
+                4
+                + max(5, len(display_items) + 1)
+                + (7 if self._peek is not None else 0)
+            )
+            self._sync_hub_height(desired_rows)
 
         if selected_row < self.scroll_offset:
             self.scroll_offset = max(0, selected_row - 1)

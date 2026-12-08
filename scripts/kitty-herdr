@@ -18,7 +18,7 @@ if [[ "${1:-}" == "--_daemon" ]]; then
     --edge center-sized \
     --layer top \
     --focus-policy on-demand \
-    --lines 28 \
+    --lines 10 \
     --columns 108 \
     kitty +kitten "$STATUS_KITTEN" || rc=$?
   if ((rc == 1 && SECONDS < 5)); then

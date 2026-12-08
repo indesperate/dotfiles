@@ -15,7 +15,8 @@ SESSIONS_DOC = "kitty-sessions"
 SESSION_WINDOW_CLASS = "kitty-herdr"
 HUB_WINDOW_CLASS = "kitty-herdr-hub"
 HUB_PANEL_COLUMNS = 108
-HUB_PANEL_LINES = 28
+HUB_MIN_ROWS = 10
+HUB_MAX_ROWS = 36
 _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_HUB = "hc_hub"
@@ -234,11 +235,9 @@ def short_cwd(cwd: str) -> str:
         return ""
     path = cwd.rstrip("/") or "/"
     if path == HOME or path.startswith(HOME + "/"):
-        short = "~" + path[len(HOME) :]
-        parts = short.split("/")
-        return "…/" + "/".join(parts[-2:]) if len(parts) > 3 else short
+        path = "~" + path[len(HOME) :]
     parts = [p for p in path.split("/") if p]
-    return "…/" + "/".join(parts[-2:]) if len(parts) > 2 else path
+    return "…/" + "/".join(parts[-3:]) if len(parts) > 4 else path
 
 
 def log_kitty_error(msg: str) -> None:
