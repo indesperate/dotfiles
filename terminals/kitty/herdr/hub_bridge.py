@@ -120,7 +120,7 @@ class HubBridge:
             is_ready = hub_wid in self._ready_hub_wids
             cached = self._hub_last_snapshot
         if not is_ready or not needs_shown:
-            # Hub process is still booting; on_hub_ready sends shown=True once raw mode is active.
+            # Still booting (on_hub_ready sends shown=True) or already visible on this view.
             self.push_hub_snapshot()
             return
         self._send_shown(hub_wid, cached, view)

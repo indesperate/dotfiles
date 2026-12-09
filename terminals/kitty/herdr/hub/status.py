@@ -90,7 +90,7 @@ def _event_char(ev: Any) -> str:
     if len(text) == 1 and _printable(text):
         return text
     key = str(getattr(ev, "key", "") or "")
-    if not text and len(key) == 1 and ord(key) >= 0x20:
+    if not text and len(key) == 1 and _printable(key):
         if ev.shift:
             shifted = str(getattr(ev, "shifted_key", "") or "")
             if len(shifted) == 1:
@@ -859,6 +859,10 @@ class _StatusHandler(Handler):
                 if _printable(ch) and self.prompt is not None:
                     self._prompt_edit.add_text(ch)
                     self._prompt_edited()
+                elif (
+                    ch == "\t" and self.prompt is not None and self.prompt.kind == "new"
+                ):
+                    self._cycle_prompt_machine(1)
                 elif ch in ("\r", "\n"):
                     self._submit_prompt()
                 elif ch == "\x1b":

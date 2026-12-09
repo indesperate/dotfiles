@@ -615,7 +615,8 @@ class HcEventSubscriber:
             try:
                 proc = _spawn_hc_connect(self._hc_bin, self._env)
                 self._proc = proc
-                assert proc.stdin is not None and proc.stdout is not None
+                if proc.stdin is None or proc.stdout is None:
+                    raise RuntimeError("hc connect missing stdio pipes")
                 proc.stdin.write(_encode_rpc_request(1, "events.subscribe"))
                 proc.stdin.flush()
 

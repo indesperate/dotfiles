@@ -419,19 +419,19 @@ def _render_left_row(
         if machine:
             suf = f"@{machine}"
             rem_icon = f"{T.ICON_REMOTE} "
+            rem_w, suf_w = T.wcswidth(rem_icon), T.wcswidth(suf)
+            show_suf = rem_w + 1 + suf_w <= budget
+            short_budget = max(1, budget - rem_w - (suf_w if show_suf else 0))
             name.append(T.Seg(rem_icon, T.OV1 if is_open else T.OV0, bg))
             name.append(
                 T.Seg(
-                    T.truncate(
-                        short,
-                        max(1, budget - T.wcswidth(rem_icon) - T.wcswidth(suf)),
-                    ),
+                    T.truncate(short, short_budget),
                     T.TEXT if is_open else T.OV1,
                     bg,
                     bold=is_open,
                 )
             )
-            if T.segs_width(name) + T.wcswidth(suf) <= budget:
+            if show_suf:
                 name.append(T.Seg(suf, T.OV0, bg))
         else:
             name.append(
@@ -699,19 +699,19 @@ def _render_right_details(
         if detail := (e.title if row.kind == "task" else e.msg):
             top.append(blank)
             cbg = T.blend_hex(scol, 0.11)
-            for wl in _wrap_text(detail, max(8, inner_w - 4)):
-                top.append(
-                    T.fit_segs(
-                        [
-                            T.Seg(" "),
-                            T.Seg("▎", scol, cbg),
-                            T.Seg(f" {wl}", T.TEXT, cbg, bold=e.state == "blocked"),
-                        ],
-                        width - 1,
-                        fill_bg=cbg,
-                    )
-                    + " "
+            top.extend(
+                T.fit_segs(
+                    [
+                        T.Seg(" "),
+                        T.Seg("▎", scol, cbg),
+                        T.Seg(f" {wl}", T.TEXT, cbg, bold=e.state == "blocked"),
+                    ],
+                    width - 1,
+                    fill_bg=cbg,
                 )
+                + " "
+                for wl in _wrap_text(detail, max(8, inner_w - 4))
+            )
 
         if e.progress is not None and e.state in ("working", "blocked"):
             top.append(blank)

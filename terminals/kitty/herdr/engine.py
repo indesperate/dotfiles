@@ -1166,9 +1166,14 @@ class HerdrEngine:
                     if tm_key is not None:
                         affected_tms[int(tm.os_window_id)] = (tm, tm_key)
                     self.boss.mark_window_for_close(w)
+        first_err: Exception | None = None
         for hc_id in unique_ids:
             self._hub_bridge.invalidate_detached_cache(addr_machine(hc_id))
-            self.client.terminal_kill(hc_id, remove=True)
+            try:
+                self.client.terminal_kill(hc_id, remove=True)
+            except RECOVERABLE_ERRORS as exc:
+                if first_err is None:
+                    first_err = exc
         for tm, key in affected_tms.values():
             has_remaining = any(
                 not self.is_float_window(w)
@@ -1178,6 +1183,8 @@ class HerdrEngine:
             )
             if has_remaining:
                 self.schedule_autosave(tm, key_hint=key, reset=True)
+        if first_err is not None:
+            raise first_err
 
     def rename_session(self, old_key: SessionKey, new_name: str) -> SessionKey:
         new_key = SessionKey(old_key.machine, validate_session_name(new_name))
