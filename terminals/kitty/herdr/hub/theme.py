@@ -96,6 +96,7 @@ class Seg(NamedTuple):
     bg: str = ""
     bold: bool = False
     italic: bool = False
+    ul_color: str = ""
 
 
 class ActionBtn(NamedTuple):
@@ -121,7 +122,7 @@ def blend_hex(fg: str, alpha: float, bg: str = BASE) -> str:
 
 
 @lru_cache(maxsize=512)
-def _sgr(fg: str, bg: str, bold: bool, italic: bool) -> str:
+def _sgr(fg: str, bg: str, bold: bool, italic: bool, ul_color: str = "") -> str:
     codes: list[str] = []
     if fg:
         r, g, b = _hex_rgb(fg)
@@ -133,15 +134,24 @@ def _sgr(fg: str, bg: str, bold: bool, italic: bool) -> str:
         codes.append("1")
     if italic:
         codes.append("3")
+    if ul_color:
+        r, g, b = _hex_rgb(ul_color)
+        codes.append(f"4;58;2;{r};{g};{b}")
     return f"\x1b[{';'.join(codes)}m" if codes else ""
 
 
 def style(
-    text: str, *, fg: str = "", bg: str = "", bold: bool = False, italic: bool = False
+    text: str,
+    *,
+    fg: str = "",
+    bg: str = "",
+    bold: bool = False,
+    italic: bool = False,
+    ul_color: str = "",
 ) -> str:
     if not text:
         return ""
-    seq = _sgr(fg, bg, bold, italic)
+    seq = _sgr(fg, bg, bold, italic, ul_color)
     return f"{seq}{text}\x1b[0m" if seq else text
 
 
@@ -188,7 +198,15 @@ def segs_width(segs: Sequence[Seg]) -> int:
 
 def render_segs(segs: Sequence[Seg]) -> str:
     return "".join(
-        style(s.text, fg=s.fg, bg=s.bg, bold=s.bold, italic=s.italic) for s in segs
+        style(
+            s.text,
+            fg=s.fg,
+            bg=s.bg,
+            bold=s.bold,
+            italic=s.italic,
+            ul_color=s.ul_color,
+        )
+        for s in segs
     )
 
 
@@ -205,7 +223,14 @@ def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
         w = wcswidth(seg.text)
         if used + w <= width:
             out.append(
-                style(seg.text, fg=seg.fg, bg=seg.bg, bold=seg.bold, italic=seg.italic)
+                style(
+                    seg.text,
+                    fg=seg.fg,
+                    bg=seg.bg,
+                    bold=seg.bold,
+                    italic=seg.italic,
+                    ul_color=seg.ul_color,
+                )
             )
             used += w
             continue
@@ -215,7 +240,14 @@ def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
         if cut > 0:
             piece = seg.text[:cut]
             out.append(
-                style(piece, fg=seg.fg, bg=seg.bg, bold=seg.bold, italic=seg.italic)
+                style(
+                    piece,
+                    fg=seg.fg,
+                    bg=seg.bg,
+                    bold=seg.bold,
+                    italic=seg.italic,
+                    ul_color=seg.ul_color,
+                )
             )
             used += wcswidth(piece)
         break
@@ -260,15 +292,27 @@ def program_icon(app_or_title: str) -> tuple[str, str]:
 
 
 def num_box_segs(
-    digit: int | None, *, active: bool, lifted: bool = False, empty_bg: str = ""
+    digit: int | None,
+    *,
+    active: bool,
+    lifted: bool = False,
+    empty_bg: str = "",
+    seam: str = "",
 ) -> list[Seg]:
     if digit is None:
         return [Seg("   ", bg=empty_bg)]
     if lifted:
-        return [Seg(f" {digit} ", PEACH, blend_hex(PEACH, 0.28), bold=True)]
+        return [
+            Seg(f" {digit} ", PEACH, blend_hex(PEACH, 0.28), bold=True, ul_color=seam)
+        ]
     fg = blend_hex(PEACH, 0.62 if active else 0.34)
     bg = blend_hex(PEACH, 0.11 if active else 0.05)
-    return [Seg(f" {digit} ", fg, bg, bold=True)]
+    return [Seg(f" {digit} ", fg, bg, bold=True, ul_color=seam)]
+
+
+def icon_gap(icon: str) -> str:
+    """Return an extra separating space after a 2-cell Nerd Font PUA icon."""
+    return " " if icon and ord(icon[0]) >= 0xE000 else ""
 
 
 def chip_segs(
@@ -284,13 +328,16 @@ def chip_segs(
     safe_label = ensure_pua_spacing(label)
     if value or value_icon:
         segs = [
-            Seg(f" {icon}{safe_label} ", color, cap_bg, bold=True),
+            Seg(f" {icon}{icon_gap(icon)}{safe_label} ", color, cap_bg, bold=True),
             Seg(" ", TEXT, body_bg),
         ]
         if value_icon:
             segs.append(Seg(value_icon, value_icon_color or TEXT, body_bg))
         if value:
-            segs.append(Seg(f"{ensure_pua_spacing(value)} ", TEXT, body_bg, bold=True))
+            vgap = icon_gap(value_icon) if value_icon else ""
+            segs.append(
+                Seg(f"{vgap}{ensure_pua_spacing(value)} ", TEXT, body_bg, bold=True)
+            )
         return segs
     return [Seg(f" {icon}", color, cap_bg), Seg(f" {safe_label} ", TEXT, body_bg)]
 
@@ -330,7 +377,7 @@ def button_segs(
     return [
         Seg(f" {btn.key} ", k_fg, k_bg, bold=True),
         Seg(f" {btn.icon}", ic_fg, b_bg),
-        Seg(f"{btn.label} ", TEXT, b_bg, bold=bold),
+        Seg(f"{icon_gap(btn.icon)}{btn.label} ", TEXT, b_bg, bold=bold),
     ]
 
 

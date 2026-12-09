@@ -296,7 +296,7 @@ def _top_border(
 
     right = [T.Seg(" ")]
     if urgent:
-        right.extend([T.Seg(T.ICON_WARN, T.YELLOW), T.Seg(str(urgent), T.OV1)])
+        right.extend([T.Seg(T.ICON_WARN, T.YELLOW), T.Seg(f" {urgent}", T.OV1)])
         if working:
             right.append(T.Seg("  "))
     if working:
@@ -364,7 +364,9 @@ def _row_bg_gutter(
     if is_sel:
         return bg, [T.Seg(" ▎ ", accent if left_active else T.SURFACE2, bg, bold=True)]
     if show_digit and row.digit is not None:
-        return bg, T.num_box_segs(row.digit, active=left_active, empty_bg=bg)
+        return bg, T.num_box_segs(
+            row.digit, active=left_active, empty_bg=bg, seam=bg or "#000000"
+        )
     return bg, [T.Seg("   ", "", bg)]
 
 
@@ -395,7 +397,9 @@ def _render_left_row(
                 if counts:
                     counts.append(T.Seg(" ", "", bg))
                 g, gc = T.state_glyph(st, frame)
-                counts.extend([T.Seg(g, gc, bg), T.Seg(str(cnt), T.OV1, bg)])
+                counts.extend(
+                    [T.Seg(g, gc, bg), T.Seg(f"{T.icon_gap(g)}{cnt}", T.OV1, bg)]
+                )
         if counts:
             counts.append(T.Seg(" ", "", bg))
         cw = T.segs_width(counts)
@@ -410,12 +414,13 @@ def _render_left_row(
         name: list[T.Seg] = []
         if machine:
             suf = f"@{machine}"
-            name.append(T.Seg(T.ICON_REMOTE, T.OV1 if is_open else T.OV0, bg))
+            rem_icon = f"{T.ICON_REMOTE} "
+            name.append(T.Seg(rem_icon, T.OV1 if is_open else T.OV0, bg))
             name.append(
                 T.Seg(
                     T.truncate(
                         short,
-                        max(1, budget - T.wcswidth(T.ICON_REMOTE) - T.wcswidth(suf)),
+                        max(1, budget - T.wcswidth(rem_icon) - T.wcswidth(suf)),
                     ),
                     T.TEXT if is_open else T.OV1,
                     bg,
@@ -459,8 +464,8 @@ def _render_left_row(
         T.Seg(" ", "", bg),
         *gutter,
         T.Seg(" ", "", bg),
-        T.Seg(g, gc, bg),
-        T.Seg(pi, pc, bg),
+        T.Seg(f"{g} ", gc, bg),
+        T.Seg(f"{pi} ", pc, bg),
     ]
     txt = T.truncate(label, max(1, width - T.segs_width(prefix) - 1))
     return T.fit_segs(
@@ -532,7 +537,7 @@ def _render_left_pane(
     if not prog_pairs:
         lines.append(
             T.fit_segs(
-                [T.Seg("  "), T.Seg(T.ICON_CHECK, T.GREEN), T.Seg("all clear", T.OV1)],
+                [T.Seg("  "), T.Seg(T.ICON_CHECK, T.GREEN), T.Seg(" all clear", T.OV1)],
                 width,
             )
         )
@@ -805,20 +810,20 @@ def _render_prompt_machine_bar(
                 T.Seg(" ● ", T.GREEN, cap_bg, bold=True),
                 T.Seg(" ", "", body_bg),
                 T.Seg(m_icon, m_col, body_bg),
-                T.Seg(f"{m_label} ", T.TEXT, body_bg, bold=True),
+                T.Seg(f" {m_label} ", T.TEXT, body_bg, bold=True),
             ]
         elif online:
             tbg = T.TILE_ACTIVE_BG if is_hov else T.TILE_BG
             pill = [
                 T.Seg(" ● ", T.GREEN, tbg),
                 T.Seg(m_icon, m_col, tbg),
-                T.Seg(f"{m_label} ", T.TEXT if is_hov else T.SUB0, tbg, bold=is_hov),
+                T.Seg(f" {m_label} ", T.TEXT if is_hov else T.SUB0, tbg, bold=is_hov),
             ]
         else:
             pill = [
                 T.Seg(" ○ ", T.OV0, T.TILE_BG),
                 T.Seg(m_icon, T.OV0, T.TILE_BG),
-                T.Seg(f"{m_label} ", T.OV0, T.TILE_BG),
+                T.Seg(f" {m_label} ", T.OV0, T.TILE_BG),
             ]
         pw = T.segs_width(pill)
         reserve = 5 if idx + 1 < len(hosts) else 1
@@ -887,7 +892,7 @@ def _render_bottom_bar(
                 T.Seg(" ", "", T.TILE_BG),
                 T.Seg(T.ICON_ERR, T.RED, T.TILE_BG),
                 T.Seg(
-                    f"{T.truncate(pr.error, err_max)} ",
+                    f" {T.truncate(pr.error, err_max)} ",
                     T.RED,
                     T.TILE_BG,
                     bold=True,

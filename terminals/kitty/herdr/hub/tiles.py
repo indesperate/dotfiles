@@ -143,11 +143,15 @@ def _layout_tree(
 
 
 def _render_tab_header(tab: TabInfo, tab_idx: int, width: int) -> str:
-    title = T.truncate(tab.title.strip() or f"tab {tab_idx + 1}", max(4, width - 10))
+    title = T.truncate(tab.title.strip() or f"tab {tab_idx + 1}", max(4, width - 11))
     lbl = [
         T.Seg(" "),
         T.Seg(T.ICON_TAB, T.MAUVE if tab.active else T.OV0),
-        T.Seg(title, T.TEXT if tab.active else T.OV1, bold=tab.active),
+        T.Seg(
+            f"{T.icon_gap(T.ICON_TAB)}{title}",
+            T.TEXT if tab.active else T.OV1,
+            bold=tab.active,
+        ),
         T.Seg(" "),
     ]
     rem = max(0, width - T.segs_width(lbl))
@@ -208,7 +212,12 @@ def _tile_slice(
             T.Seg(" ", "", bg),
         ]
 
-    left = [edge, *num, T.Seg(" ", "", bg), T.Seg(icon, icon_col, bg)]
+    left = [
+        edge,
+        *num,
+        T.Seg(" ", "", bg),
+        T.Seg(f"{icon}{T.icon_gap(icon)}", icon_col, bg),
+    ]
     reserve = (T.segs_width(badge) + 1) if badge else 1
     title = T.truncate(
         tile.entry.title or tile.entry.hc_id, max(0, tw - T.segs_width(left) - reserve)

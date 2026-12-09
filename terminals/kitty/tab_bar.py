@@ -143,7 +143,7 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, str, int] | None:
             extras = [str(count)] if count > 1 else []
             if state == "working" and best.progress is not None:
                 extras.append(f"{best.progress}%")
-            return state, (f"{icon}{' '.join(extras)}" if extras else icon), color
+            return state, (f"{icon} {' '.join(extras)}" if extras else icon), color
 
     wid = (
         getattr(tab, "last_focused_window_with_progress_id", 0)
@@ -158,9 +158,9 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, str, int] | None:
         if pname == "indeterminate":
             return "working", "\uf110 ", _CYAN
         if pname == "paused":
-            return "blocked", f"\uf04c {prog.percent}%", _YELLOW
+            return "blocked", f"\uf04c  {prog.percent}%", _YELLOW
         if pname == "set":
-            return "working", f"\uf110 {prog.percent}%", _CYAN
+            return "working", f"\uf110  {prog.percent}%", _CYAN
     return None
 
 
@@ -179,7 +179,9 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
     body_bg = _SESS_REMOTE_BG if is_remote else _SESS_LOCAL_BG
 
     cap_w = 3 + wcswidth(short) + 1  # " ● " + short + " "
-    host_w = 1 + wcswidth(host_icon) + wcswidth(host) + 1  # " " + icon + host + " "
+    host_w = (
+        1 + wcswidth(host_icon) + 1 + wcswidth(host) + 1
+    )  # " " + icon + " " + host + " "
     needed = 1 + cap_w + host_w + 2  # col 0 transparent + pill + 2-cell gap
 
     first_x = int(tb.tab_extents[0].x.start)
@@ -197,12 +199,12 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
     if avail < 6:
         return
 
-    show_host = avail >= 12
+    show_host = avail >= 13
     if show_host:
         if cap_w + host_w > avail:
-            host_budget = max(3, min(wcswidth(host), avail - 10))
+            host_budget = max(3, min(wcswidth(host), avail - 11))
             host = _truncate(host, host_budget)
-            host_w = 1 + wcswidth(host_icon) + wcswidth(host) + 1
+            host_w = 1 + wcswidth(host_icon) + 1 + wcswidth(host) + 1
             short = _truncate(short, max(2, avail - host_w - 4))
     else:
         short = _truncate(short, max(2, avail - 4))
@@ -213,7 +215,7 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
     _put(screen, f"{short} ", fg=_TEXT, bg=_SESS_CAP_BG, bold=True)
     if show_host:
         _put(screen, f" {host_icon}", fg=host_icon_col, bg=body_bg)
-        _put(screen, f"{host} ", fg=_SUB1, bg=body_bg)
+        _put(screen, f" {host} ", fg=_SUB1, bg=body_bg)
     screen.cursor.fg = screen.cursor.bg = 0
     screen.cursor.bold = False
     screen.cursor.x = saved_x
@@ -258,8 +260,7 @@ def _fit_segments(
 
     kept_status: tuple[str, int] | None = None
     if status is not None:
-        sep = 0 if status[0].endswith(" ") else (1 if title else 0)
-        need = wcswidth(status[0]) + sep
+        need = wcswidth(status[0]) + (1 if title else 0)
         if remaining >= need + min_title:
             kept_status = status
             remaining -= need
@@ -295,7 +296,7 @@ def _draw_two_tone_tab(
     need_sep = False
     if st is not None:
         _put(screen, st[0], fg=st[1], bg=body_bg, bold=title_bold)
-        need_sep = not st[0].endswith(" ")
+        need_sep = True
     if text:
         if need_sep:
             _put(screen, " ", fg=title_fg, bg=body_bg)
@@ -305,7 +306,7 @@ def _draw_two_tone_tab(
         if need_sep:
             _put(screen, " ", fg=title_fg, bg=body_bg)
         _put(screen, icon, fg=color, bg=body_bg)
-        need_sep = not icon.endswith(" ")
+        need_sep = True
     _put(screen, " ", fg=title_fg, bg=body_bg)
 
 
