@@ -429,6 +429,38 @@ class _StatusHandler(Handler):
                 return cand
         return random_session_name()
 
+    def _machine_state(self, machine: str | None) -> str | None:
+        if machine is None:
+            return "connected"
+        return next(
+            (st for name, st in self.snapshot.machines if name == machine),
+            None,
+        )
+
+    def _set_prompt_machine(self, machine: str | None) -> None:
+        if (pr := self.prompt) is None or pr.kind != "new":
+            return
+        state = self._machine_state(machine)
+        if machine is not None and state is not None and state != "connected":
+            pr.error = f"{machine} is offline"
+            self._draw()
+            return
+        pr.machine = machine
+        pr.error = ""
+        self._draw()
+
+    def _cycle_prompt_machine(self, delta: int = 1) -> None:
+        if (pr := self.prompt) is None or pr.kind != "new":
+            return
+        connected: list[str | None] = [
+            None,
+            *(name for name, st in self.snapshot.machines if st == "connected"),
+        ]
+        if len(connected) <= 1:
+            return
+        idx = connected.index(pr.machine) if pr.machine in connected else 0
+        self._set_prompt_machine(connected[(idx + delta) % len(connected)])
+
     def _submit_prompt(self) -> None:
         if (pr := self.prompt) is None:
             return
@@ -444,6 +476,14 @@ class _StatusHandler(Handler):
                 short = s_part.strip() or self._unique_random_name(machine)
             else:
                 short = raw
+            if (
+                machine is not None
+                and (m_state := self._machine_state(machine)) is not None
+                and m_state != "connected"
+            ):
+                pr.error = f"{machine} is offline"
+                self._draw()
+                return
             try:
                 short = validate_session_name(short)
             except ValueError:
@@ -541,6 +581,12 @@ class _StatusHandler(Handler):
                 if (row and row.kind == "session")
                 else None
             )
+            if (
+                machine is not None
+                and (m_state := self._machine_state(machine)) is not None
+                and m_state != "connected"
+            ):
+                machine = None
             self._open_prompt(PromptState("new", machine))
             return
         if row is None:
@@ -649,6 +695,13 @@ class _StatusHandler(Handler):
         if ev.matches("enter"):
             self._submit_prompt()
             return
+        if self.prompt is not None and self.prompt.kind == "new":
+            if ev.matches("shift+tab"):
+                self._cycle_prompt_machine(-1)
+                return
+            if ev.matches("tab"):
+                self._cycle_prompt_machine(1)
+                return
         changed = False
         if ev.matches("ctrl+u"):
             self._prompt_edit.clear()
@@ -774,6 +827,17 @@ class _StatusHandler(Handler):
             if not in_bracketed_paste and "\x1b" in text:
                 self._cancel_mode()
                 return
+            if (
+                not in_bracketed_paste
+                and "\t" in text
+                and self.prompt is not None
+                and self.prompt.kind == "new"
+            ):
+                for _ in range(text.count("\t")):
+                    self._cycle_prompt_machine(1)
+                text = text.replace("\t", "")
+                if not text:
+                    return
             submit = not in_bracketed_paste and ("\r" in text or "\n" in text)
             clean = "".join(c for c in text if ord(c) >= 0x20 and c != "\x7f")
             if clean and self.prompt is not None:
@@ -934,7 +998,14 @@ class _StatusHandler(Handler):
 
         if self.mode == Mode.PROMPT:
             if not right and (btn := self._hit_button(cx, cy)):
-                self._submit_prompt() if btn == "↵" else self._cancel_mode()
+                if btn == "↵":
+                    self._submit_prompt()
+                elif btn == "esc":
+                    self._cancel_mode()
+                elif btn == "host:cycle":
+                    self._cycle_prompt_machine(1)
+                elif btn.startswith("host:"):
+                    self._set_prompt_machine(btn[5:] or None)
             return
         if self.mode == Mode.CONFIRM_RM:
             if not right:

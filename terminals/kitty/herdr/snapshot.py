@@ -12,6 +12,7 @@ from .common import (
     TabInfo,
     addr_machine,
     hc_term_osc_records,
+    listing_machine_states,
     listing_terms_by_addr,
     short_cwd,
     split_session_display,
@@ -358,9 +359,17 @@ def build_status_snapshot(
     ranked_sessions.sort(key=lambda item: item[0])
     session_entries = [entry for _, entry in ranked_sessions]
 
+    machines = tuple(
+        sorted(
+            listing_machine_states(hc_listing).items(),
+            key=lambda item: (0 if item[1] == "connected" else 1, item[0]),
+        )
+    )
+
     return StatusSnapshot(
         entries=[*inbox_entries, *session_entries],
         session_panes=session_panes,
         session_tabs=dict(session_tabs) if session_tabs else {},
+        machines=machines,
         error=error,
     )

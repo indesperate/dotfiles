@@ -153,6 +153,7 @@ class StatusSnapshot:
     entries: list[StatusEntry]
     session_panes: dict[str, list[StatusEntry]]
     session_tabs: dict[str, list[TabInfo]] = field(default_factory=dict)
+    machines: tuple[tuple[str, str], ...] = ()
     error: str = ""
 
 
@@ -610,6 +611,7 @@ def encode_hub_snapshot_dcs(
             sname: [_tab_info_to_dict(t) for t in tabs]
             for sname, tabs in snapshot.session_tabs.items()
         },
+        "machines": [[name, state] for name, state in snapshot.machines],
         "error": snapshot.error,
         "shown": shown,
     }
@@ -642,6 +644,11 @@ def decode_hub_snapshot(
             str(sname): [_tab_info_from_dict(t) for t in tabs]
             for sname, tabs in (data.get("session_tabs") or {}).items()
         },
+        machines=tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in (data.get("machines") or ())
+            if len(pair) >= 2 and pair[0]
+        ),
         error=str(data.get("error") or ""),
     )
     raw_view = data.get("view")

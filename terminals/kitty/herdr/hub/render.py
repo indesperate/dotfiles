@@ -774,6 +774,65 @@ def _render_right_details(
     return lines[:height]
 
 
+def _render_prompt_machine_bar(
+    st: ViewState,
+    pr: PromptState,
+    inner_w: int,
+    host_y: int,
+    bg: str,
+    hit_map: HitMap,
+) -> str:
+    hosts: list[tuple[str | None, str, str]] = [
+        (None, "local", "connected"),
+        *((name, name, state) for name, state in st.snapshot.machines),
+    ]
+    segs: list[T.Seg] = [
+        T.Seg(" ", "", bg),
+        T.Seg(" tab ", T.PEACH, T.blend_hex(T.PEACH, 0.14), bold=True),
+    ]
+    for idx, (m_key, m_label, m_state) in enumerate(hosts):
+        online = m_state == "connected"
+        is_sel = m_key == pr.machine
+        is_local = m_key is None
+        m_col = T.CYAN if is_local else T.MAUVE
+        m_icon = T.ICON_LOCAL if is_local else T.ICON_REMOTE
+        btn_id = f"host:{m_key or ''}"
+        is_hov = st.hover_btn == btn_id
+        if is_sel:
+            cap_bg = T.blend_hex(m_col, 0.30)
+            body_bg = T.blend_hex(m_col, 0.16)
+            pill = [
+                T.Seg(" ● ", T.GREEN, cap_bg, bold=True),
+                T.Seg(" ", "", body_bg),
+                T.Seg(m_icon, m_col, body_bg),
+                T.Seg(f"{m_label} ", T.TEXT, body_bg, bold=True),
+            ]
+        elif online:
+            tbg = T.TILE_ACTIVE_BG if is_hov else T.TILE_BG
+            pill = [
+                T.Seg(" ● ", T.GREEN, tbg),
+                T.Seg(m_icon, m_col, tbg),
+                T.Seg(f"{m_label} ", T.TEXT if is_hov else T.SUB0, tbg, bold=is_hov),
+            ]
+        else:
+            pill = [
+                T.Seg(" ○ ", T.OV0, T.TILE_BG),
+                T.Seg(m_icon, T.OV0, T.TILE_BG),
+                T.Seg(f"{m_label} ", T.OV0, T.TILE_BG),
+            ]
+        pw = T.segs_width(pill)
+        reserve = 5 if idx + 1 < len(hosts) else 1
+        if T.segs_width(segs) + 1 + pw + reserve > inner_w:
+            if rem := len(hosts) - idx:
+                segs.extend([T.Seg(" ", "", bg), T.Seg(f"+{rem}", T.OV0, bg)])
+            break
+        segs.append(T.Seg(" ", "", bg))
+        hx = 1 + T.segs_width(segs)
+        hit_map.buttons.append((host_y, hx, hx + pw, btn_id))
+        segs.extend(pill)
+    return T.fit_segs(segs, inner_w, fill_bg=bg)
+
+
 def _render_bottom_bar(
     st: ViewState,
     cur: LeftRow | None,
@@ -782,12 +841,20 @@ def _render_bottom_bar(
     left_w: int,
     right_w: int,
     hit_map: HitMap,
-) -> tuple[str, str, tuple[int, int] | None]:
+    *,
+    show_machines: bool = False,
+) -> tuple[str, list[str], tuple[int, int] | None]:
     if st.mode == Mode.PROMPT and (pr := st.prompt) is not None:
         is_new = pr.kind == "new"
         accent = T.GREEN if is_new else T.MAUVE
         ring = T.RED if pr.error else accent
         bg = T.blend_hex(ring, 0.05)
+        bars: list[str] = []
+        input_y = bar_y
+        if show_machines and is_new and st.snapshot.machines:
+            bars.append(_render_prompt_machine_bar(st, pr, inner_w, bar_y, bg, hit_map))
+            input_y = bar_y + 1
+
         pill = T.chip_segs(
             T.ICON_PLUS if is_new else T.ICON_EDIT,
             "new" if is_new else "rename",
@@ -796,6 +863,8 @@ def _render_bottom_bar(
             value_icon=T.ICON_REMOTE if pr.machine else T.ICON_LOCAL,
             value_icon_color=T.MAUVE if pr.machine else T.CYAN,
         )
+        if is_new and st.snapshot.machines:
+            hit_map.buttons.append((input_y, 2, 2 + T.segs_width(pill), "host:cycle"))
         b_ok = T.ActionBtn(
             "↵", T.ICON_CHECK, "create" if is_new else "save", accent, True
         )
@@ -831,9 +900,9 @@ def _render_bottom_bar(
         if not full:
             ph = (
                 (
-                    "blank = random name"
-                    if pr.machine
-                    else "blank = random, or host:name"
+                    "blank = random name (Tab switches host)"
+                    if st.snapshot.machines
+                    else "blank = random name"
                 )
                 if is_new
                 else "session name"
@@ -862,25 +931,27 @@ def _render_bottom_bar(
         ok_x = 1 + T.segs_width(left) + field_w + 1
         hit_map.buttons.extend(
             [
-                (bar_y, ok_x, ok_x + ok_w, "↵"),
-                (bar_y, ok_x + ok_w + 1, ok_x + ok_w + 1 + no_w, "esc"),
+                (input_y, ok_x, ok_x + ok_w, "↵"),
+                (input_y, ok_x + ok_w + 1, ok_x + ok_w + 1 + no_w, "esc"),
             ]
         )
-        cxy = (min(inner_w, 2 + T.segs_width(left) + cur_off), bar_y)
-        bar = T.fit_segs(
-            [
-                *left,
-                *field,
-                T.Seg(" ", "", bg),
-                *ok_s,
-                T.Seg(" ", "", bg),
-                *no_s,
-                T.Seg(" ", "", bg),
-            ],
-            inner_w,
-            fill_bg=bg,
+        cxy = (min(inner_w, 2 + T.segs_width(left) + cur_off), input_y)
+        bars.append(
+            T.fit_segs(
+                [
+                    *left,
+                    *field,
+                    T.Seg(" ", "", bg),
+                    *ok_s,
+                    T.Seg(" ", "", bg),
+                    *no_s,
+                    T.Seg(" ", "", bg),
+                ],
+                inner_w,
+                fill_bg=bg,
+            )
         )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(ring, 0.55)), bar, cxy
+        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(ring, 0.55)), bars, cxy
 
     if st.mode == Mode.CONFIRM_RM and (cf := st.confirm) is not None:
         bg = T.blend_hex(T.RED, 0.06)
@@ -919,7 +990,7 @@ def _render_bottom_bar(
             inner_w,
             fill_bg=bg,
         )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(T.RED, 0.55)), bar, None
+        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(T.RED, 0.55)), [bar], None
 
     actions = actions_for(cur, detail_focus=st.detail_focus, snapshot=st.snapshot)
     if st.detail_focus and hit_map.tiles:
@@ -966,7 +1037,7 @@ def _render_bottom_bar(
         if right_w > 0
         else T.style(f"├{'─' * inner_w}┤", fg=T.BORDER)
     )
-    return sep, bar, None
+    return sep, [bar], None
 
 
 def render_loading_frame(
@@ -999,7 +1070,15 @@ def render_loading_frame(
 def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     hit_map = HitMap()
     inner = max(1, cols - 2)
-    body_h = max(1, term_rows - 4)
+    show_machines = (
+        st.mode == Mode.PROMPT
+        and st.prompt is not None
+        and st.prompt.kind == "new"
+        and bool(st.snapshot.machines)
+        and term_rows >= 6
+    )
+    tray_h = 2 if show_machines else 1
+    body_h = max(1, term_rows - 3 - tray_h)
     urgent, working = snapshot_counts(st.snapshot)
     top = _top_border(
         cols,
@@ -1026,8 +1105,15 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     else:
         body = left_lines
 
-    sep, bar, cxy = _render_bottom_bar(
-        st, cur, inner, 1 + body_h + 1, left_w, right_w, hit_map
+    sep, bars, cxy = _render_bottom_bar(
+        st,
+        cur,
+        inner,
+        1 + body_h + 1,
+        left_w,
+        right_w,
+        hit_map,
+        show_machines=show_machines,
     )
     bottom = _bottom_border(
         cols, note=st.snapshot.error or st.status_note, is_error=bool(st.snapshot.error)
@@ -1038,7 +1124,9 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
         return f"{vbar}{ln}\x1b[{cols}G{vbar}\x1b[K"
 
     return RenderedFrame(
-        [top, *(_box(ln) for ln in body), sep, _box(bar), bottom][:term_rows],
+        [top, *(_box(ln) for ln in body), sep, *(_box(b) for b in bars), bottom][
+            :term_rows
+        ],
         hit_map,
         t_scr,
         a_scr,
