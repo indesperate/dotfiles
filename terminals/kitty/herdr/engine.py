@@ -2426,9 +2426,14 @@ class HerdrEngine:
         self._reply_hub_action(hub_wid, req_id, err)
 
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
-        if str(data.get("key") or "") != USER_VAR_HC_ACTION or not self.is_hub_window(
-            window
-        ):
+        key = str(data.get("key") or "")
+        if key == USER_VAR_HC_SESSION and not self.is_hub_window(window):
+            if (tm := self._window_tm(window)) is not None and hasattr(
+                tm, "mark_tab_bar_dirty"
+            ):
+                tm.mark_tab_bar_dirty()
+            return
+        if key != USER_VAR_HC_ACTION or not self.is_hub_window(window):
             return
         with suppress(AttributeError):
             window.user_vars.pop(USER_VAR_HC_ACTION, None)
