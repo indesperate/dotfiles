@@ -18,6 +18,9 @@ SESSIONS_DOC = "kitty-sessions"
 HUB_COLUMNS = 72
 HUB_MIN_ROWS = 3
 HUB_MAX_ROWS = 36
+HUB_VIEW_ACTIVITY = "activity"
+HUB_VIEW_SESSIONS = "sessions"
+HUB_VIEWS = frozenset({HUB_VIEW_ACTIVITY, HUB_VIEW_SESSIONS})
 _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_HUB = "hc_hub"
@@ -505,8 +508,17 @@ def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
     )
 
 
-def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> bytes:
-    payload = {
+def normalize_hub_view(raw: str | None) -> str:
+    return HUB_VIEW_SESSIONS if raw == HUB_VIEW_SESSIONS else HUB_VIEW_ACTIVITY
+
+
+def encode_hub_message(
+    snapshot: StatusSnapshot,
+    *,
+    shown: bool = False,
+    view: str | None = None,
+) -> bytes:
+    payload: dict[str, Any] = {
         "entries": [_status_entry_to_dict(e) for e in snapshot.entries],
         "session_panes": {
             sname: [_status_entry_to_dict(p) for p in panes]
@@ -515,10 +527,12 @@ def encode_hub_message(snapshot: StatusSnapshot, *, shown: bool = False) -> byte
         "error": snapshot.error,
         "shown": shown,
     }
+    if view is not None:
+        payload["view"] = normalize_hub_view(view)
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
+def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool, str | None]:
     data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     if not isinstance(data, dict):
         raise TypeError("Hub message must be a JSON object.")
@@ -530,7 +544,9 @@ def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool]:
         },
         error=str(data.get("error") or ""),
     )
-    return snapshot, bool(data.get("shown", False))
+    raw_view = data.get("view")
+    view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
+    return snapshot, bool(data.get("shown", False)), view
 
 
 def _history_lines() -> int:

@@ -5,7 +5,14 @@ import os
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from .common import HOME, HUB_COLUMNS, USER_VAR_HC_HUB, clamp_hub_rows
+from .common import (
+    HOME,
+    HUB_COLUMNS,
+    HUB_VIEW_ACTIVITY,
+    USER_VAR_HC_HUB,
+    clamp_hub_rows,
+    normalize_hub_view,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -29,6 +36,7 @@ class HubWindowManager:
 
     def __init__(self, boss: Any) -> None:
         self.boss = boss
+        self._os_window_views: dict[int, str] = {}
         self._status_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "status.py"
         )
@@ -83,10 +91,17 @@ class HubWindowManager:
                 return True
         return False
 
-    def is_hub_focused_in_tm(self, tm: Any) -> bool:
+    def view_for_os_window(self, os_wid: int) -> str:
+        return self._os_window_views.get(os_wid, HUB_VIEW_ACTIVITY)
+
+    def is_hub_focused_in_tm(self, tm: Any, *, view: str | None = None) -> bool:
         if tm is None:
             return False
         os_wid = int(tm.os_window_id)
+        if view is not None and self.view_for_os_window(os_wid) != normalize_hub_view(
+            view
+        ):
+            return False
         with suppress(ImportError, RuntimeError):
             fdt = _fdt()
             if fdt.os_window_is_invisible(os_wid):
@@ -133,9 +148,17 @@ class HubWindowManager:
         return bool(tab.set_float_spec(win, new_spec))
 
     def show_in_tm(
-        self, tm: Any, rows: int, *, focus_os_window: bool = True
+        self,
+        tm: Any,
+        rows: int,
+        *,
+        view: str = HUB_VIEW_ACTIVITY,
+        focus_os_window: bool = True,
     ) -> tuple[Any, bool]:
         os_wid = int(tm.os_window_id)
+        target_view = normalize_hub_view(view)
+        prev_view = self._os_window_views.get(os_wid)
+        self._os_window_views[os_wid] = target_view
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
@@ -158,7 +181,9 @@ class HubWindowManager:
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
             if focus_os_window:
                 self.boss.focus_os_window(os_wid)
-            return hub_win, (not was_visible or not was_focused)
+            return hub_win, (
+                not was_visible or not was_focused or prev_view != target_view
+            )
 
         target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
         if target_tab is None:
@@ -176,7 +201,7 @@ class HubWindowManager:
         win = launch_mod.launch(
             self.boss,
             opts,
-            [kitty_exe, "+kitten", self._status_path],
+            [kitty_exe, "+kitten", self._status_path, "--view", target_view],
             target_tab=target_tab,
             force_target_tab=True,
         )

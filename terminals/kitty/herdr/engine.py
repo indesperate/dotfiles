@@ -17,6 +17,8 @@ from .common import (
     ACTIVITY_SECTIONS,
     HOME,
     HUB_MIN_ROWS,
+    HUB_VIEW_ACTIVITY,
+    HUB_VIEW_SESSIONS,
     LABEL_KITTY_SESSION,
     OSC_UNSEEN_STATES,
     RECOVERABLE_ERRORS,
@@ -41,6 +43,7 @@ from .common import (
     log_kitty_error,
     make_attach_exec_prefix,
     make_pane_cmd,
+    normalize_hub_view,
     parse_machine_add_spec,
     parse_session_spec,
     random_session_name,
@@ -565,6 +568,7 @@ class HerdrEngine:
         self._hub_push_in_flight = False
         self._hub_push_pending = False
         self._hub_push_shown = False
+        self._hub_push_view: str | None = None
         self._hub_push_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="herdr-hub"
         )
@@ -1513,10 +1517,17 @@ class HerdrEngine:
         return self.hub.is_any_hub_visible()
 
     @staticmethod
-    def _estimate_snapshot_rows(snap: StatusSnapshot | None) -> int:
+    def _estimate_snapshot_rows(
+        snap: StatusSnapshot | None, *, view: str = HUB_VIEW_ACTIVITY
+    ) -> int:
         if snap is None:
             return HUB_MIN_ROWS
         chrome = 4 if snap.error else 2
+        if normalize_hub_view(view) == HUB_VIEW_SESSIONS:
+            items = sum(
+                1 for e in snap.entries if e.section in ("machine", "session")
+            ) + sum(len(panes) for panes in snap.session_panes.values())
+            return clamp_hub_rows(chrome + max(1, items))
         act_entries = [e for e in snap.entries if e.section in ACTIVITY_SECTIONS]
         groups = 0
         last_group = ""
@@ -1527,13 +1538,17 @@ class HerdrEngine:
         items = len(act_entries) + groups
         return clamp_hub_rows(chrome + max(1, items))
 
-    def _estimated_hub_rows(self) -> int:
+    def _estimated_hub_rows(self, view: str = HUB_VIEW_ACTIVITY) -> int:
         with self._hub_clients_lock:
-            return self._estimate_snapshot_rows(self._hub_last_snapshot)
+            return self._estimate_snapshot_rows(self._hub_last_snapshot, view=view)
 
-    def _notify_hub_shown(self, *, needs_shown: bool) -> None:
-        sent_cached = self._broadcast_cached_shown() if needs_shown else False
-        self.push_hub_snapshot(shown=needs_shown and not sent_cached)
+    def _notify_hub_shown(self, *, needs_shown: bool, view: str) -> None:
+        sent_cached = self._broadcast_cached_shown(view=view) if needs_shown else False
+        push_shown = needs_shown and not sent_cached
+        self.push_hub_snapshot(
+            shown=push_shown,
+            view=view if push_shown else None,
+        )
         self._kick_gil_pump()
 
     def _focus_and_hide_hub(self, target_os_wid: int) -> None:
@@ -1554,8 +1569,13 @@ class HerdrEngine:
         return False
 
     def toggle_hub(
-        self, *, toggle: bool = False, source_window_id: int | None = None
+        self,
+        *,
+        toggle: bool = False,
+        view: str | None = None,
+        source_window_id: int | None = None,
     ) -> None:
+        target_view = normalize_hub_view(view)
         _src_win, src_tm = self.resolve_source(source_window_id)
         target_tm = (
             src_tm
@@ -1566,16 +1586,19 @@ class HerdrEngine:
         )
         if target_tm is None:
             return
-        if toggle and self.hub.is_hub_focused_in_tm(target_tm):
+        if toggle and self.hub.is_hub_focused_in_tm(target_tm, view=target_view):
             self.hub.hide_in_os_window(int(target_tm.os_window_id))
             return
         if self.tm_session_key(target_tm) is not None:
             self.note_last_session_os_window(int(target_tm.os_window_id))
         win, needs_shown = self.hub.show_in_tm(
-            target_tm, self._estimated_hub_rows(), focus_os_window=True
+            target_tm,
+            self._estimated_hub_rows(target_view),
+            view=target_view,
+            focus_os_window=True,
         )
         if win is not None:
-            self._notify_hub_shown(needs_shown=needs_shown)
+            self._notify_hub_shown(needs_shown=needs_shown, view=target_view)
 
     def _pick_recent_detached_session_info(
         self,
@@ -2318,13 +2341,13 @@ class HerdrEngine:
                 self._hub_last_snapshot = snapshot
             self._send_frame_locked(frame)
 
-    def _broadcast_cached_shown(self) -> bool:
+    def _broadcast_cached_shown(self, *, view: str | None = None) -> bool:
         self._accept_pending_hub_clients(send_cached=False)
         with self._hub_clients_lock:
             snap = self._hub_last_snapshot
             if snap is None:
                 return False
-            self._send_frame_locked(encode_hub_message(snap, shown=True))
+            self._send_frame_locked(encode_hub_message(snap, shown=True, view=view))
             return True
 
     def schedule_hub_push(self) -> None:
@@ -2338,28 +2361,40 @@ class HerdrEngine:
 
         self._hub_debounce_timer = self._schedule_timer(_HUB_DEBOUNCE_SECONDS, _fire)
 
-    def push_hub_snapshot(self, *, shown: bool = False, sync: bool = False) -> None:
+    def push_hub_snapshot(
+        self,
+        *,
+        shown: bool = False,
+        view: str | None = None,
+        sync: bool = False,
+    ) -> None:
         if self._shutting_down:
             return
         self._last_hub_push_at = time.monotonic()
         open_sessions, win_by_hc_id = self._collect_kitty_windows()
         if sync:
-            self._fetch_and_broadcast(open_sessions, win_by_hc_id, shown=shown)
+            self._fetch_and_broadcast(
+                open_sessions, win_by_hc_id, shown=shown, view=view
+            )
             return
 
         with self._hub_push_lock:
             if shown:
                 self._hub_push_shown = True
+            if view is not None:
+                self._hub_push_view = normalize_hub_view(view)
             if self._hub_push_in_flight:
                 self._hub_push_pending = True
                 self._kick_gil_pump()
                 return
             self._hub_push_in_flight = True
             use_shown = self._hub_push_shown
+            use_view = self._hub_push_view
             self._hub_push_shown = False
+            self._hub_push_view = None
 
         self._hub_push_executor.submit(
-            self._hub_push_worker, open_sessions, win_by_hc_id, use_shown
+            self._hub_push_worker, open_sessions, win_by_hc_id, use_shown, use_view
         )
         self._kick_gil_pump()
 
@@ -2369,6 +2404,7 @@ class HerdrEngine:
         win_by_hc_id: dict[str, dict[str, Any]],
         *,
         shown: bool,
+        view: str | None = None,
     ) -> None:
         hc_listing: dict[str, Any] | None = None
         err = ""
@@ -2379,16 +2415,21 @@ class HerdrEngine:
         snap = self._build_snapshot_from_listing(
             open_sessions, win_by_hc_id, hc_listing, error=err
         )
-        self._broadcast_frame(encode_hub_message(snap, shown=shown), snapshot=snap)
+        self._broadcast_frame(
+            encode_hub_message(snap, shown=shown, view=view), snapshot=snap
+        )
 
     def _hub_push_worker(
         self,
         open_sessions: set[str],
         win_by_hc_id: dict[str, dict[str, Any]],
         shown: bool,
+        view: str | None,
     ) -> None:
         try:
-            self._fetch_and_broadcast(open_sessions, win_by_hc_id, shown=shown)
+            self._fetch_and_broadcast(
+                open_sessions, win_by_hc_id, shown=shown, view=view
+            )
         finally:
             retrigger = False
             with self._hub_push_lock:

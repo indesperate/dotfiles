@@ -148,9 +148,17 @@ def handle_result(
 
     try:
         if cmd == "hub":
-            engine.toggle_hub(toggle=False, source_window_id=target_window_id)
+            engine.toggle_hub(
+                toggle=False,
+                view=cmd_args[1] if len(cmd_args) > 1 else None,
+                source_window_id=target_window_id,
+            )
         elif cmd == "hub-toggle":
-            engine.toggle_hub(toggle=True, source_window_id=target_window_id)
+            engine.toggle_hub(
+                toggle=True,
+                view=cmd_args[1] if len(cmd_args) > 1 else None,
+                source_window_id=target_window_id,
+            )
         elif cmd == "run":
             engine.run_task(target_window_id, cmd_args[1:])
         else:

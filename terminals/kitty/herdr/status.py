@@ -34,6 +34,8 @@ _register_herdr_package()
 from herdr.common import (
     ACTIVITY_SECTIONS,
     HUB_MIN_ROWS,
+    HUB_VIEW_ACTIVITY,
+    HUB_VIEW_SESSIONS,
     OSC_UNSEEN_STATES,
     RECOVERABLE_ERRORS,
     SessionKey,
@@ -44,6 +46,7 @@ from herdr.common import (
     encode_hub_action,
     hub_socket_address,
     kitty_remote_action,
+    normalize_hub_view,
     parse_machine_add_spec,
     parse_session_spec,
     random_session_name,
@@ -53,7 +56,7 @@ from herdr.common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 _HUB_STREAM_LIMIT = 4 * 1024 * 1024
 _RECONNECT_INITIAL_SECONDS = 0.02
@@ -99,7 +102,6 @@ _ICON_LOCAL, _ICON_REMOTE = "\U000f0322", "\U000f048b"
 _ICON_ACTIVITY = "\uf0e7"
 _ICON_TERM = "\ue795"
 _ICON_AGENT = "\U000f06a9"
-_PILL_LEFT, _PILL_RIGHT = "\ue0b6", "\ue0b4"
 _ACTIVE_PANE_OSC_STATES = frozenset({"blocked", "error", "working", "done"})
 _CMD_WRAPPERS = frozenset(
     {"env", "sudo", "doas", "time", "nice", "nohup", "exec", "command"}
@@ -770,12 +772,28 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
     return _render_segments(segs, cols, selected=selected)
 
 
-_HELP_ROWS: tuple[tuple[str, str], ...] = (
+_ACTIVITY_HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("NAVIGATION", ""),
     ("j / k  ↑ / ↓", "Move cursor"),
-    ("Tab / h / l", "Switch between Activity and Sessions tabs"),
     ("g / G", "Jump to top / bottom"),
-    ("/", "Live filter sessions, panes & agents"),
+    ("/", "Live filter agents & tasks"),
+    ("ACTIONS", ""),
+    ("Enter / o", "Focus pane or attach terminal"),
+    ("!", "Run tracked task in current machine / session / CWD"),
+    ("m", "Mark done / error agent alert seen in-place"),
+    ("c", "Interrupt live task or agent (Esc / ^C)"),
+    ("x / d", "Kill terminal or remove task"),
+    ("R", "Refresh snapshot"),
+    ("q / Esc / ^D", "Clear filter / hide Activity"),
+    ("Q", "Quit Kitty"),
+    ("? / F1", "Toggle this help"),
+)
+
+_SESSIONS_HELP_ROWS: tuple[tuple[str, str], ...] = (
+    ("NAVIGATION", ""),
+    ("j / k  ↑ / ↓", "Move cursor"),
+    ("g / G", "Jump to top / bottom"),
+    ("/", "Live filter machines, sessions & panes"),
     ("CREATE (CONTEXT-AWARE)", ""),
     ("a", "Quick add (session / tab / auto split)"),
     ("n", "New menu (split · tab · session · machine · task)"),
@@ -788,75 +806,46 @@ _HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("c", "Interrupt live terminal, task, or agent (Esc / ^C)"),
     ("x / d", "Kill terminal / task or remove session / machine"),
     ("R", "Refresh snapshot"),
-    ("q / Esc / ^D", "Clear filter / hide Hub"),
+    ("q / Esc / ^D", "Clear filter / hide Sessions"),
     ("Q", "Quit Kitty"),
     ("? / F1", "Toggle this help"),
 )
 
 
-def _render_top_border(*, inner_cols: int, label: str = "herdr") -> str:
+def _render_top_border(
+    *, inner_cols: int, label: str = "herdr", color: str = "cyan"
+) -> str:
     title = _truncate(f" {label} ", max(1, inner_cols - 2))
     avail = max(0, inner_cols - _wcswidth(title))
     left_fill = avail // 2
     right_fill = avail - left_fill
     return (
         _styled(f"╭{'─' * left_fill}", dim=True)
-        + _styled(title, fg="cyan", bold=True)
+        + _styled(title, fg=color, bold=True)
         + _styled(f"{'─' * right_fill}╮", dim=True)
     )
 
 
-def _render_tabs_top_border(
+def _render_view_top_border(
     *,
     inner_cols: int,
-    active_tab: str,
+    view: str,
     activity_count: int,
     has_urgent: bool,
 ) -> str:
-    def _pill(text: str, color: str) -> tuple[str, str]:
-        plain = f"{_PILL_LEFT} {text} {_PILL_RIGHT}"
-        styled = (
-            _styled(_PILL_LEFT, fg=color)
-            + _styled(f" {text} ", fg="black", bg=color, bold=True)
-            + _styled(_PILL_RIGHT, fg=color)
+    if view == HUB_VIEW_SESSIONS:
+        return _render_top_border(
+            inner_cols=inner_cols, label=f"{_ICON_TERM} sessions", color="cyan"
         )
-        return plain, styled
-
-    parts: list[tuple[str, str]] = [("  ", "  ")]
-    if active_tab == "activity":
-        act_text = (
-            f"{_ICON_ACTIVITY} activity · {activity_count}"
-            if activity_count
-            else f"{_ICON_ACTIVITY} activity"
-        )
-        parts.append(_pill(act_text, "yellow" if has_urgent else "cyan"))
-    elif has_urgent:
-        parts.append(_pill(f"{_ICON_ACTIVITY} {activity_count}", "yellow"))
-    else:
-        act_base = f"{_ICON_ACTIVITY} activity"
-        parts.append((act_base, _styled(act_base, fg="gray")))
-        if activity_count:
-            cnt_s = f" {activity_count}"
-            parts.append((cnt_s, _styled(cnt_s, fg="cyan")))
-
-    parts.append(("  ", "  "))
-    sess_text = f"{_ICON_TERM} sessions"
-    if active_tab == "sessions":
-        parts.append(_pill(sess_text, "cyan"))
-    else:
-        parts.append((sess_text, _styled(sess_text, fg="gray")))
-    parts.append(("  ", "  "))
-
-    plain_w = sum(_wcswidth(p) for p, _ in parts)
-    if plain_w > inner_cols:
-        return _render_top_border(inner_cols=inner_cols, label=f"herdr · {active_tab}")
-    avail = max(0, inner_cols - plain_w)
-    left_fill = avail // 2
-    right_fill = avail - left_fill
-    return (
-        _styled(f"╭{'─' * left_fill}", dim=True)
-        + "".join(s for _, s in parts)
-        + _styled(f"{'─' * right_fill}╮", dim=True)
+    label = (
+        f"{_ICON_ACTIVITY} activity · {activity_count}"
+        if activity_count
+        else f"{_ICON_ACTIVITY} activity"
+    )
+    return _render_top_border(
+        inner_cols=inner_cols,
+        label=label,
+        color="yellow" if has_urgent else "cyan",
     )
 
 
@@ -879,6 +868,7 @@ class _StatusHandler(_BaseHandler):
         socket_addr: str | None = None,
         dispatcher: Callable[[dict[str, Any]], str | None] | None = None,
         window_id: int | None = None,
+        view: str = HUB_VIEW_ACTIVITY,
     ) -> None:
         self._socket_addr = socket_addr
         self._dispatcher = dispatcher or _dispatch_hub_action
@@ -888,9 +878,7 @@ class _StatusHandler(_BaseHandler):
             raw_wid = os.environ.get("KITTY_WINDOW_ID", "")
             self._window_id = int(raw_wid) if raw_wid.isdigit() else None
         self.snapshot = StatusSnapshot(entries=[], session_panes={})
-        self.active_tab = "activity"  # "activity" | "sessions"
-        self._tab_selected_key: dict[str, str] = {}
-        self._tab_scroll: dict[str, int] = {}
+        self.view = normalize_hub_view(view)
         self.visible_rows: list[_VisibleRow] = []
         self.selected_idx = 0
         self.scroll_offset = 0
@@ -916,9 +904,6 @@ class _StatusHandler(_BaseHandler):
             ("", ("esc",), self._on_escape_normal),
             ("q", ("ctrl+c", "q"), lambda: self._run_action({"action": "back"})),
             ("Q", ("shift+q",), lambda: self._run_action({"action": "quit_daemon"})),
-            ("", ("tab", "shift+tab"), self._switch_tab),
-            ("1h", ("1", "left", "h"), lambda: self._switch_tab("activity")),
-            ("2l", ("2", "right", "l"), lambda: self._switch_tab("sessions")),
             ("o", ("enter", "kp_enter", "o"), self._open_selected),
             ("a", ("a",), self._quick_add_selected),
             ("n", ("n",), self._start_new_menu),
@@ -1006,10 +991,10 @@ class _StatusHandler(_BaseHandler):
                     if not raw_line:
                         break
                     try:
-                        snap, shown = decode_hub_message(raw_line)
+                        snap, shown, view = decode_hub_message(raw_line)
                     except (TypeError, ValueError, KeyError):
                         continue
-                    self._apply_snapshot(snap, shown=shown)
+                    self._apply_snapshot(snap, shown=shown, view=view)
             except asyncio.CancelledError:
                 return
             except OSError:
@@ -1030,24 +1015,6 @@ class _StatusHandler(_BaseHandler):
                 if e.group == "NEEDS ATTENTION" and not e.seen:
                     has_urgent = True
         return total, has_urgent
-
-    def _switch_tab(self, target: str | None = None, *, draw: bool = True) -> None:
-        nxt = (
-            target
-            if target in ("activity", "sessions")
-            else ("sessions" if self.active_tab == "activity" else "activity")
-        )
-        if nxt == self.active_tab:
-            return
-        if (cur := self._current_entry()) is not None:
-            self._tab_selected_key[self.active_tab] = cur.key
-        self._tab_scroll[self.active_tab] = self.scroll_offset
-        self.active_tab = nxt
-        self.status_note = ""
-        self.scroll_offset = self._tab_scroll.get(nxt, 0)
-        self._rebuild_visible(preserve_key=self._tab_selected_key.get(nxt))
-        if draw:
-            self._draw()
 
     def _current_row(self) -> _VisibleRow | None:
         rows = self.visible_rows
@@ -1074,21 +1041,8 @@ class _StatusHandler(_BaseHandler):
         self.visible_rows = _build_visible_rows(
             self.snapshot,
             self.filter_text,
-            tab=self.active_tab,
+            tab=self.view,
         )
-        if snap_filter and self.filter_text.strip():
-            best_here = max((r.match_score for r in self.visible_rows), default=0)
-            if best_here < 2:
-                other = "sessions" if self.active_tab == "activity" else "activity"
-                alt_rows = _build_visible_rows(
-                    self.snapshot,
-                    self.filter_text,
-                    tab=other,
-                )
-                if max((r.match_score for r in alt_rows), default=0) > best_here:
-                    self.active_tab = other
-                    self.visible_rows = alt_rows
-                    target_key = None
         rows = self.visible_rows
         found = target_key is not None and self._select_key(target_key)
         if self.filter_text.strip() and rows:
@@ -1146,7 +1100,13 @@ class _StatusHandler(_BaseHandler):
 
         self._resize_task = loop.create_task(_send())
 
-    def _apply_snapshot(self, snap: StatusSnapshot, *, shown: bool = False) -> None:
+    def _apply_snapshot(
+        self,
+        snap: StatusSnapshot,
+        *,
+        shown: bool = False,
+        view: str | None = None,
+    ) -> None:
         if self._closing:
             return
         self._has_snapshot = True
@@ -1154,14 +1114,16 @@ class _StatusHandler(_BaseHandler):
             self._refresh_task.cancel()
             self._refresh_task = None
         self.snapshot = snap
-        if shown:
+        view_changed = False
+        if view is not None:
+            target_view = normalize_hub_view(view)
+            view_changed = target_view != self.view
+            self.view = target_view
+        if shown or view_changed:
             self._hiding = False
             self._reset_transient_state(clear_filter=True)
             self._requested_rows = None
             self.status_note = ""
-            self.active_tab = "activity"
-            self._tab_selected_key.clear()
-            self._tab_scroll.clear()
             self.selected_idx = 0
             self.scroll_offset = 0
         self._rebuild_visible()
@@ -1274,10 +1236,14 @@ class _StatusHandler(_BaseHandler):
         return [("s", "session"), ("m", "machine"), ("!", "task")]
 
     def _start_new_menu(self) -> None:
+        if self.view != HUB_VIEW_SESSIONS:
+            return
         self.mode = "new_menu"
         self._note("")
 
     def _quick_add_selected(self) -> None:
+        if self.view != HUB_VIEW_SESSIONS:
+            return
         entry = self._current_entry()
         self._execute_create_kind(self._create_menu_items(entry)[0][0], entry)
 
@@ -1387,6 +1353,8 @@ class _StatusHandler(_BaseHandler):
         )
 
     def _start_rename(self) -> None:
+        if self.view != HUB_VIEW_SESSIONS:
+            return
         entry = self._current_entry()
         if entry is None:
             return
@@ -1434,7 +1402,6 @@ class _StatusHandler(_BaseHandler):
                 return
             spec = pr.text.strip()
             self._reset_transient_state(clear_filter=False)
-            self._switch_tab("sessions", draw=False)
             self._run_action(
                 {"action": "machine_add", "spec": spec},
                 ok_note="machine added",
@@ -1502,6 +1469,8 @@ class _StatusHandler(_BaseHandler):
         )
 
     def _detach_selected(self) -> None:
+        if self.view != HUB_VIEW_SESSIONS:
+            return
         entry = self._current_entry()
         if entry is None or not entry.session:
             self._note("select an open session to detach")
@@ -1661,13 +1630,6 @@ class _StatusHandler(_BaseHandler):
         if not _in_bracketed_paste and text == "\x1b":
             self.on_interrupt()
             return
-        if (
-            not _in_bracketed_paste
-            and text == "\t"
-            and self.mode in ("normal", "filter")
-        ):
-            self._switch_tab()
-            return
         printable = "".join(c for c in text if c.isprintable())
         if not printable:
             return
@@ -1744,8 +1706,6 @@ class _StatusHandler(_BaseHandler):
             elif _matches_any(key_event, "enter", "kp_enter"):
                 self.mode = "normal"
                 self._open_selected()
-            elif _matches_any(key_event, "tab", "shift+tab"):
-                self._switch_tab()
             elif _matches_any(key_event, "down", "ctrl+n"):
                 self._move(1)
             elif _matches_any(key_event, "up", "ctrl+p"):
@@ -1823,11 +1783,7 @@ class _StatusHandler(_BaseHandler):
             return _styled(_truncate(text, inner_cols), fg="cyan", bold=True)
         if self.mode == "filter":
             no_match = bool(self.filter_text.strip()) and not self.visible_rows
-            hint = (
-                "no matches · Esc clear"
-                if no_match
-                else "Enter open · Tab switch · Esc clear"
-            )
+            hint = "no matches · Esc clear" if no_match else "Enter open · Esc clear"
             text = f" / {self.filter_text}█  ({hint})"
             return _styled(
                 _truncate(text, inner_cols),
@@ -1920,7 +1876,17 @@ class _StatusHandler(_BaseHandler):
         list_rows = max(1, raw_rows - chrome)
 
         if self.mode == "help":
-            self._sync_hub_height(4 + len(_HELP_ROWS))
+            help_rows = (
+                _SESSIONS_HELP_ROWS
+                if self.view == HUB_VIEW_SESSIONS
+                else _ACTIVITY_HELP_ROWS
+            )
+            help_label = (
+                f"{_ICON_TERM} sessions · help"
+                if self.view == HUB_VIEW_SESSIONS
+                else f"{_ICON_ACTIVITY} activity · help"
+            )
+            self._sync_hub_height(4 + len(help_rows))
             body = [
                 _styled(_truncate(f" {key_col}", inner_cols), fg="blue", bold=True)
                 if not desc
@@ -1933,12 +1899,10 @@ class _StatusHandler(_BaseHandler):
                     inner_cols,
                     selected=False,
                 )
-                for key_col, desc in _HELP_ROWS[:list_rows]
+                for key_col, desc in help_rows[:list_rows]
             ]
             self._write_frame(
-                top_border=_render_top_border(
-                    inner_cols=inner_cols, label="herdr · help"
-                ),
+                top_border=_render_top_border(inner_cols=inner_cols, label=help_label),
                 body=body,
                 cols=raw_cols,
                 rows=raw_rows,
@@ -1948,8 +1912,15 @@ class _StatusHandler(_BaseHandler):
             return
 
         if not self._has_snapshot:
+            loading_label = (
+                f"{_ICON_TERM} sessions"
+                if self.view == HUB_VIEW_SESSIONS
+                else f"{_ICON_ACTIVITY} activity"
+            )
             self._write_frame(
-                top_border=_render_top_border(inner_cols=inner_cols, label="herdr"),
+                top_border=_render_top_border(
+                    inner_cols=inner_cols, label=loading_label
+                ),
                 body=[_styled(_truncate(" Loading…", inner_cols), dim=True)],
                 cols=raw_cols,
                 rows=raw_rows,
@@ -1959,9 +1930,9 @@ class _StatusHandler(_BaseHandler):
             return
 
         act_count, has_urgent = self._activity_counts()
-        top_border = _render_tabs_top_border(
+        top_border = _render_view_top_border(
             inner_cols=inner_cols,
-            active_tab=self.active_tab,
+            view=self.view,
             activity_count=act_count,
             has_urgent=has_urgent,
         )
@@ -1995,8 +1966,8 @@ class _StatusHandler(_BaseHandler):
             empty_msg = (
                 "  No matches"
                 if self.filter_text
-                else "  No active agents or tasks — press Tab for sessions"
-                if self.active_tab == "activity"
+                else "  No active agents or tasks"
+                if self.view == HUB_VIEW_ACTIVITY
                 else "  No sessions — press a or n to create one"
             )
             body = [_styled(_truncate(empty_msg, inner_cols), fg="gray")]
@@ -2027,7 +1998,16 @@ class _StatusHandler(_BaseHandler):
         )
 
 
-def main(_args: list[str]) -> None:
+def _parse_initial_view(args: Sequence[str]) -> str:
+    for idx, arg in enumerate(args):
+        if arg == "--view" and idx + 1 < len(args):
+            return normalize_hub_view(args[idx + 1])
+        if arg.startswith("--view="):
+            return normalize_hub_view(arg.split("=", 1)[1])
+    return HUB_VIEW_ACTIVITY
+
+
+def main(args: list[str]) -> None:
     if _tui_loop is None:
         raise RuntimeError("kittens.tui.loop is required to run status.py")
-    _tui_loop.Loop().loop(_StatusHandler())
+    _tui_loop.Loop().loop(_StatusHandler(view=_parse_initial_view(args)))
