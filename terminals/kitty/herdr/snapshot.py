@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+import os
+from collections import Counter
+from typing import TYPE_CHECKING, Any
+
+from .common import (
+    SHELL_BIN_NAMES,
+    SessionKey,
+    StatusEntry,
+    StatusSnapshot,
+    TabInfo,
+    addr_machine,
+    hc_term_osc_records,
+    listing_terms_by_addr,
+    short_cwd,
+    split_session_display,
+    term_cwd,
+    term_is_task,
+    term_session_name,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+_OSC_URGENCY = {"blocked": 4, "error": 3, "done": 2, "working": 1, "idle": 0}
+_OSC_STATE_ORDER = ("blocked", "error", "done", "working", "idle")
+_OSC_KNOWN_STATES = frozenset(_OSC_STATE_ORDER)
+_TASK_ORDER = {"running": 0, "failed": 1, "finished": 2}
+
+
+def term_is_lost(term: dict[str, Any]) -> bool:
+    return term.get("state") == "live" and (
+        term.get("pid") is None or term.get("reason") is not None
+    )
+
+
+def _session_cwd(panes: Sequence[StatusEntry]) -> str:
+    counts: dict[str, int] = {}
+    best: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+    for idx, pane in enumerate(panes):
+        short = short_cwd(pane.cwd)
+        if not short:
+            continue
+        counts[short] = counts.get(short, 0) + 1
+        rank = (
+            0 if pane.is_open else 1,
+            0 if pane.kind != "task" else 1,
+            len(pane.cwd.rstrip("/")),
+            idx,
+        )
+        if short not in best or rank < best[short][0]:
+            best[short] = (rank, pane.cwd)
+    if not counts:
+        return ""
+    winner = min(counts, key=lambda s: (-counts[s], best[s][0]))
+    return best[winner][1]
+
+
+def _format_cmd(term: dict[str, Any]) -> str:
+    fg = term.get("foreground") or {}
+    if fg_argv := fg.get("argv"):
+        parts = [str(x) for x in fg_argv]
+        return " ".join([os.path.basename(parts[0]), *parts[1:]])
+    if fg_name := fg.get("name"):
+        return str(fg_name)
+    if argv := term.get("argv"):
+        parts = [str(x) for x in argv]
+        if (
+            len(parts) >= 3
+            and os.path.basename(parts[0]) in SHELL_BIN_NAMES
+            and parts[1] in ("-c", "-lc")
+        ):
+            return parts[2]
+        return " ".join([os.path.basename(parts[0]), *parts[1:]])
+    return str(term.get("title") or "")
+
+
+def _osc_bucket(urg: int) -> int:
+    if urg >= _OSC_URGENCY["error"]:
+        return 0
+    if urg == _OSC_URGENCY["working"]:
+        return 1
+    return 2
+
+
+def _task_bucket(task_state: str) -> tuple[int, int]:
+    if task_state == "running":
+        return 1, 1
+    if task_state == "failed":
+        return 2, 2
+    return 2, 1
+
+
+def _session_sort_key(session: str) -> tuple[int, str, str]:
+    if not session:
+        return (2, "", "")
+    machine, name = split_session_display(session)
+    return (1, machine, name) if machine else (0, "", name)
+
+
+def _build_osc_group(
+    records: list[dict[str, Any]],
+    *,
+    key_prefix: str,
+    session: str,
+    tab_title: str,
+    cwd: str,
+    window_id: int | None,
+    hc_id: str,
+) -> tuple[int, int, list[StatusEntry]]:
+    urg = max(
+        (_OSC_URGENCY.get(str(r.get("state") or "idle"), 0) for r in records),
+        default=0,
+    )
+    bucket_ord = _osc_bucket(urg)
+    entries = [
+        StatusEntry(
+            key=f"osc:{key_prefix}:{rid}",
+            section="osc",
+            state=str(rec.get("state") or "idle"),
+            kind=str(rec["kind"]) if rec.get("kind") else None,
+            progress=int(p) if (p := rec.get("progress")) is not None else None,
+            app=str(rec.get("app") or ""),
+            record_id=rid,
+            title=str(rec.get("title") or ""),
+            msg=str(rec.get("msg") or ""),
+            session=session,
+            tab_title=tab_title,
+            cwd=cwd,
+            window_id=window_id,
+            hc_id=hc_id,
+        )
+        for rec in records
+        for rid in (str(rec.get("id") or ""),)
+    ]
+    entries.sort(
+        key=lambda e: (
+            bool(e.record_id),
+            e.record_id,
+            -_OSC_URGENCY.get(e.state, 0),
+        )
+    )
+    return bucket_ord, urg, entries
+
+
+def _resolve_term_session(
+    addr: str,
+    terms_by_addr: dict[str, dict[str, Any]],
+    win_by_hc_id: dict[str, dict[str, Any]],
+) -> str:
+    open_info = win_by_hc_id.get(addr)
+    if open_info and open_info.get("session"):
+        return str(open_info["session"])
+    if sess_name := term_session_name(addr, terms_by_addr):
+        return SessionKey(addr_machine(addr), sess_name).display
+    return ""
+
+
+def build_status_snapshot(
+    open_sessions: set[str],
+    win_by_hc_id: dict[str, dict[str, Any]],
+    hc_listing: dict[str, Any] | None,
+    *,
+    session_tabs: dict[str, list[TabInfo]] | None = None,
+    error: str = "",
+) -> StatusSnapshot:
+    terms_by_addr = listing_terms_by_addr(hc_listing)
+
+    session_osc: dict[str, Counter[str]] = {}
+    inbox_groups: list[
+        tuple[int, int, tuple[int, str, str], int, str, list[StatusEntry]]
+    ] = []
+    session_panes: dict[str, list[StatusEntry]] = {}
+    sess_counts: dict[str, dict[str, int]] = {}
+
+    for addr, term in terms_by_addr.items():
+        t_state = str(term.get("state") or "")
+        is_task = term_is_task(term)
+        cwd = term_cwd(term)
+        exit_code = int(ec) if (ec := term.get("exit_code")) is not None else None
+        task_state = (
+            (
+                "running"
+                if t_state == "live"
+                else ("failed" if exit_code not in (None, 0) else "finished")
+            )
+            if is_task
+            else ""
+        )
+        open_info = win_by_hc_id.get(addr)
+        session = _resolve_term_session(addr, terms_by_addr, win_by_hc_id)
+
+        if session:
+            sc = sess_counts.setdefault(
+                session, {"live": 0, "running": 0, "failed": 0, "finished": 0}
+            )
+            if is_task:
+                sc[task_state] += 1
+            elif t_state == "live":
+                sc["live"] += 1
+
+        tab_title = str(open_info["tab_title"]) if open_info else ""
+        open_wid = int(open_info["window_id"]) if open_info else None
+        hc_recs = hc_term_osc_records(term) if t_state == "live" else []
+        if hc_recs:
+            if session:
+                session_osc.setdefault(session, Counter()).update(
+                    st
+                    for r in hc_recs
+                    if (st := str(r.get("state") or "idle")) in _OSC_KNOWN_STATES
+                )
+            b_ord, urg, grp = _build_osc_group(
+                hc_recs,
+                key_prefix=str(open_wid) if open_wid is not None else addr,
+                session=session,
+                tab_title=tab_title,
+                cwd=cwd,
+                window_id=open_wid,
+                hc_id=addr,
+            )
+            inbox_groups.append(
+                (
+                    b_ord,
+                    -urg,
+                    _session_sort_key(session),
+                    0 if open_wid is not None else 1,
+                    f"{open_wid:08d}" if open_wid is not None else addr,
+                    grp,
+                )
+            )
+
+        cmd = _format_cmd(term)
+        if is_task:
+            title = cmd or tab_title or addr
+            b_ord, sub_ord = _task_bucket(task_state)
+            inbox_groups.append(
+                (
+                    b_ord,
+                    -sub_ord,
+                    _session_sort_key(session),
+                    0 if open_wid is not None else 1,
+                    f"task:{addr}",
+                    [
+                        StatusEntry(
+                            key=f"task:{addr}",
+                            section="task",
+                            state=task_state,
+                            title=title,
+                            session=session,
+                            tab_title=tab_title,
+                            cwd=cwd,
+                            window_id=open_wid,
+                            hc_id=addr,
+                            exit_code=exit_code,
+                        )
+                    ],
+                )
+            )
+            if session:
+                session_panes.setdefault(session, []).append(
+                    StatusEntry(
+                        key=f"pane:{addr}",
+                        section="pane",
+                        state=task_state,
+                        kind="task",
+                        title=title,
+                        session=session,
+                        tab_title=tab_title,
+                        cwd=cwd,
+                        window_id=open_wid,
+                        hc_id=addr,
+                        exit_code=exit_code,
+                    )
+                )
+        elif t_state == "live" and session:
+            root_rec = next((r for r in hc_recs if not r.get("id")), None)
+            pane_osc_state = str(root_rec.get("state") or "") if root_rec else ""
+            session_panes.setdefault(session, []).append(
+                StatusEntry(
+                    key=f"pane:{addr}",
+                    section="pane",
+                    state=pane_osc_state or "live",
+                    kind="terminal",
+                    app=str(root_rec.get("app") or "") if root_rec else "",
+                    title=cmd
+                    or (str(open_info["window_title"]) if open_info else "")
+                    or addr,
+                    session=session,
+                    tab_title=tab_title,
+                    cwd=cwd,
+                    window_id=open_wid,
+                    hc_id=addr,
+                )
+            )
+
+    for panes in session_panes.values():
+        panes.sort(
+            key=lambda e: (
+                0 if e.kind != "task" else 1,
+                not e.is_open,
+                _TASK_ORDER.get(e.state, 9),
+                e.tab_title,
+                e.hc_id,
+            )
+        )
+
+    inbox_entries = [
+        e
+        for _, _, _, _, _, grp in sorted(inbox_groups, key=lambda g: g[:5])
+        for e in grp
+    ]
+
+    ranked_sessions: list[tuple[tuple[int, int, int, int, str], StatusEntry]] = []
+    for sname in open_sessions | set(sess_counts):
+        sc = sess_counts.get(
+            sname, {"live": 0, "running": 0, "failed": 0, "finished": 0}
+        )
+        osc_counts = session_osc.get(sname) or Counter()
+        is_open = sname in open_sessions
+        total_live = sc["live"] + sc["running"]
+        has_tasks = (sc["failed"] + sc["running"] + sc["finished"]) > 0
+        merged_counts = {
+            "blocked": osc_counts["blocked"],
+            "error": osc_counts["error"] + sc["failed"],
+            "done": osc_counts["done"] + sc["finished"],
+            "working": osc_counts["working"] + sc["running"],
+            "idle": osc_counts["idle"],
+        }
+        status_counts = tuple(
+            (st, cnt) for st in _OSC_STATE_ORDER if (cnt := merged_counts[st])
+        )
+        has_urgent = merged_counts["blocked"] > 0 or merged_counts["error"] > 0
+        machine_key, _ = split_session_display(sname)
+        scwd = _session_cwd(session_panes.get(sname) or ())
+        ranked_sessions.append(
+            (
+                (
+                    0 if has_urgent else 1,
+                    0 if is_open else 1,
+                    0 if machine_key is None else 1,
+                    -total_live,
+                    sname,
+                ),
+                StatusEntry(
+                    key=f"session:{sname}",
+                    section="session",
+                    state="open" if is_open else "detached",
+                    title="empty" if (not has_tasks and total_live == 0) else "",
+                    session=sname,
+                    cwd=scwd,
+                    status_counts=status_counts,
+                    live_count=total_live,
+                ),
+            )
+        )
+
+    ranked_sessions.sort(key=lambda item: item[0])
+    session_entries = [entry for _, entry in ranked_sessions]
+
+    return StatusSnapshot(
+        entries=[*inbox_entries, *session_entries],
+        session_panes=session_panes,
+        session_tabs=dict(session_tabs) if session_tabs else {},
+        error=error,
+    )

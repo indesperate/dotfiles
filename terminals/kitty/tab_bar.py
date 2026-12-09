@@ -12,29 +12,49 @@ from kitty.fast_data_types import (
 )
 from kitty.tab_bar import DrawData, ExtraData, TabBarData, as_rgb
 
-# Catppuccin Mocha palette (matches conf.d/mocha.conf and tmux.conf)
-_MAUVE = 0xCBA6F7
-_LAVENDER = 0xB4BEFE
+# Catppuccin Mocha Glass Minimal palette (matches herdr/hub/theme.py)
+_BASE = 0x11111B
+_TILE_BG = 0x181825
 _TEXT = 0xCDD6F4
-_SUBTEXT1 = 0xA6ADC8
-_OVERLAY2 = 0x9399B2
-_SURFACE1 = 0x45475A
-_CRUST = 0x11111B
-_SAPPHIRE = 0x74C7EC
+_SUB1 = 0xBAC2DE
+_SUB0 = 0xA6ADC8
+_OV1 = 0x7F849C
+_MAUVE = 0xCBA6F7
+_PEACH = 0xFAB387
+_CYAN = 0x94E2D5
 _GREEN = 0xA6E3A1
 _YELLOW = 0xF9E2AF
 _RED = 0xF38BA8
 
-_LEFT_CAP = "\ue0b6"
-_RIGHT_CAP = "\ue0b4"
-_ICON_TERM = "\ue795"
-_ICON_BELL = "\U000f009e"
-_ICON_ZOOM = "\U000f004c"
+
+def _blend(fg: int, alpha: float, bg: int = _BASE) -> int:
+    inv = 1.0 - alpha
+    r = round(((fg >> 16) & 0xFF) * alpha + ((bg >> 16) & 0xFF) * inv)
+    g = round(((fg >> 8) & 0xFF) * alpha + ((bg >> 8) & 0xFF) * inv)
+    b = round((fg & 0xFF) * alpha + (bg & 0xFF) * inv)
+    return (r << 16) | (g << 8) | b
+
+
+_INACTIVE_CAP_BG = _blend(_PEACH, 0.08)
+_INACTIVE_CAP_FG = _blend(_PEACH, 0.50)
+_SESS_CAP_BG = _blend(_GREEN, 0.22)
+_SESS_LOCAL_BG = _blend(_GREEN, 0.12)
+_SESS_REMOTE_BG = _blend(_MAUVE, 0.12)
+_ACTIVE_TONES: dict[int, tuple[int, int]] = {
+    c: (_blend(c, 0.34), _blend(c, 0.14)) for c in (_MAUVE, _YELLOW, _RED)
+}
+
+# Every PUA Nerd Font icon (ord >= 0xE000) carries a trailing ASCII space so
+# Kitty allocates 2 cells and never clips the right half of the glyph.
+_ICON_LOCAL = "\U000f0322 "
+_ICON_REMOTE = "\U000f048b "
+_ICON_BELL = "\U000f009e "
+_ICON_ZOOM = "\U000f004c "
 _STATUS_STYLE: dict[str, tuple[str, int]] = {
-    "blocked": ("\uf071", _YELLOW),
-    "error": ("\ue654", _RED),
-    "done": ("\uf00c", _GREEN),
-    "working": ("\uf110", _SAPPHIRE),
+    "blocked": ("\uf071 ", _YELLOW),
+    "error": ("\uea87 ", _RED),
+    "done": ("\uf00c ", _GREEN),
+    "working": ("\uf110 ", _CYAN),
 }
 _ALIGN_HOOK_ATTR = "_catppuccin_session_align"
 
@@ -42,6 +62,8 @@ _ALIGN_HOOK_ATTR = "_catppuccin_session_align"
 def _put(
     screen: Screen, text: str, *, fg: int = 0, bg: int = 0, bold: bool = False
 ) -> None:
+    if not text:
+        return
     screen.cursor.fg = as_rgb(fg) if fg else 0
     screen.cursor.bg = as_rgb(bg) if bg else 0
     screen.cursor.bold = bold
@@ -49,14 +71,37 @@ def _put(
     screen.draw(text)
 
 
+def _ensure_pua_spacing(text: str) -> str:
+    if not text:
+        return ""
+    n = len(text)
+    return "".join(
+        f"{ch} " if ord(ch) >= 0xE000 and (i + 1 >= n or text[i + 1] != " ") else ch
+        for i, ch in enumerate(text)
+    )
+
+
+def _safe_rstrip(text: str) -> str:
+    end = len(text)
+    while end > 0 and text[end - 1] == " ":
+        if end >= 2 and ord(text[end - 2]) >= 0xE000:
+            break
+        end -= 1
+    return text[:end]
+
+
 def _truncate(text: str, max_cols: int) -> str:
     if max_cols <= 0 or not text:
         return ""
-    if wcswidth(text) <= max_cols:
-        return text
+    safe = _ensure_pua_spacing(text)
+    if wcswidth(safe) <= max_cols:
+        return safe
     if max_cols == 1:
         return "…"
-    return text[: truncate_point_for_length(text, max_cols - 1)].rstrip() + "…"
+    cut = truncate_point_for_length(safe, max_cols - 1)
+    while cut > 0 and ord(safe[cut - 1]) >= 0xE000:
+        cut -= 1
+    return _safe_rstrip(safe[:cut]) + "…"
 
 
 def _herdr_session(os_window_id: int) -> str:
@@ -65,14 +110,15 @@ def _herdr_session(os_window_id: int) -> str:
     if tm is None:
         return ""
     for win in chain((tm.active_window,), (w for tab in tm.tabs for w in tab)):
-        if win is None or win.user_vars.get("hc_hub"):
+        if win is None or win.user_vars.get("hc_hub") or win.user_vars.get("hc_peek"):
             continue
         if sess := str(win.user_vars.get("hc_session") or "").strip():
             return sess
     return ""
 
 
-def _status_badge(tab_data: TabBarData) -> tuple[str, int] | None:
+def _status_badge(tab_data: TabBarData) -> tuple[str, str, int] | None:
+    """Return ``(state, badge_text, color)`` for the tab's highest-priority status."""
     boss = get_boss()
     tab = (
         boss.tab_for_id(tab_data.tab_id)
@@ -94,10 +140,10 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, int] | None:
         if style := _STATUS_STYLE.get(state):
             icon, color = style
             count = sum(1 for rec, _ in items if rec.state == best.state)
-            parts = [icon, *([str(count)] if count > 1 else [])]
+            extras = [str(count)] if count > 1 else []
             if state == "working" and best.progress is not None:
-                parts.append(f"{best.progress}%")
-            return " ".join(parts), color
+                extras.append(f"{best.progress}%")
+            return state, (f"{icon}{' '.join(extras)}" if extras else icon), color
 
     wid = (
         getattr(tab, "last_focused_window_with_progress_id", 0)
@@ -108,13 +154,13 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, int] | None:
     if prog is not None:
         pname = str(getattr(prog.state, "name", prog.state))
         if pname == "error":
-            return "\ue654", _RED
+            return "error", "\uea87 ", _RED
         if pname == "indeterminate":
-            return "\uf110", _SAPPHIRE
+            return "working", "\uf110 ", _CYAN
         if pname == "paused":
-            return f"\uf04c {prog.percent}%", _YELLOW
+            return "blocked", f"\uf04c {prog.percent}%", _YELLOW
         if pname == "set":
-            return f"\uf110 {prog.percent}%", _SAPPHIRE
+            return "working", f"\uf110 {prog.percent}%", _CYAN
     return None
 
 
@@ -122,10 +168,19 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
     if not tb.tab_extents or not (session := _herdr_session(os_window_id)):
         return
     screen = tb.screen
-    prefix = f"{_ICON_TERM} "
-    prefix_cols = 1 + wcswidth(prefix)  # keep col 0 transparent for window edge strip
-    full_label = f"[{session}]"
-    needed = prefix_cols + wcswidth(full_label) + 2
+    if ":" in session:
+        machine, _, short = session.partition(":")
+    else:
+        machine, short = "", session
+    is_remote = bool(machine)
+    host = machine or "local"
+    host_icon = _ICON_REMOTE if is_remote else _ICON_LOCAL
+    host_icon_col = _MAUVE if is_remote else _CYAN
+    body_bg = _SESS_REMOTE_BG if is_remote else _SESS_LOCAL_BG
+
+    cap_w = 3 + wcswidth(short) + 1  # " ● " + short + " "
+    host_w = 1 + wcswidth(host_icon) + wcswidth(host) + 1  # " " + icon + host + " "
+    needed = 1 + cap_w + host_w + 2  # col 0 transparent + pill + 2-cell gap
 
     first_x = int(tb.tab_extents[0].x.start)
     right_free = max(0, int(screen.columns) - 1 - int(tb.tab_extents[-1].x.end))
@@ -138,18 +193,27 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
         tb.tab_extents = tuple(te.shifted(x=extra) for te in tb.tab_extents)
         first_x += extra
 
-    avail = first_x - 2 - prefix_cols
-    if avail < 4:
+    avail = first_x - 3  # keep col 0 transparent and 2-cell breathing room before tabs
+    if avail < 6:
         return
-    label = (
-        full_label
-        if wcswidth(full_label) <= avail
-        else f"[{_truncate(session, avail - 2)}]"
-    )
+
+    show_host = avail >= 12
+    if show_host:
+        if cap_w + host_w > avail:
+            host_budget = max(3, min(wcswidth(host), avail - 10))
+            host = _truncate(host, host_budget)
+            host_w = 1 + wcswidth(host_icon) + wcswidth(host) + 1
+            short = _truncate(short, max(2, avail - host_w - 4))
+    else:
+        short = _truncate(short, max(2, avail - 4))
+
     saved_x = screen.cursor.x
     screen.cursor.x = 1
-    _put(screen, prefix, fg=_MAUVE)
-    _put(screen, label, fg=_LAVENDER, bold=True)
+    _put(screen, " ● ", fg=_GREEN, bg=_SESS_CAP_BG, bold=True)
+    _put(screen, f"{short} ", fg=_TEXT, bg=_SESS_CAP_BG, bold=True)
+    if show_host:
+        _put(screen, f" {host_icon}", fg=host_icon_col, bg=body_bg)
+        _put(screen, f"{host} ", fg=_SUB1, bg=body_bg)
     screen.cursor.fg = screen.cursor.bg = 0
     screen.cursor.bold = False
     screen.cursor.x = saved_x
@@ -182,27 +246,67 @@ def _fit_segments(
     status: tuple[str, int] | None,
     suffixes: list[tuple[str, int]],
     budget: int,
-    *,
-    is_active: bool,
 ) -> tuple[tuple[str, int] | None, str, list[tuple[str, int]]]:
     min_title = 1 if title else 0
     remaining = budget
     kept_suffixes: list[tuple[str, int]] = []
     for icon, color in suffixes:
-        pad = 1 if (is_active and not kept_suffixes) else 0
-        need = 1 + wcswidth(icon) + pad
+        need = wcswidth(icon) + (1 if (title or status or kept_suffixes) else 0)
         if remaining >= need + min_title:
             kept_suffixes.append((icon, color))
             remaining -= need
 
     kept_status: tuple[str, int] | None = None
     if status is not None:
-        need = wcswidth(status[0]) + (1 if title else 0)
+        sep = 0 if status[0].endswith(" ") else (1 if title else 0)
+        need = wcswidth(status[0]) + sep
         if remaining >= need + min_title:
             kept_status = status
             remaining -= need
 
     return kept_status, _truncate(title, remaining), kept_suffixes
+
+
+def _draw_two_tone_tab(
+    screen: Screen,
+    idx: str,
+    title: str,
+    status: tuple[str, int] | None,
+    suffixes: list[tuple[str, int]],
+    budget: int,
+    *,
+    cap_fg: int,
+    cap_bg: int,
+    body_bg: int,
+    title_fg: int,
+    title_bold: bool,
+) -> None:
+    cap_w = len(idx) + 2  # " {idx} "
+    if budget < cap_w + 3:  # cannot fit cap + " " + 1-col body + " "
+        if budget >= cap_w:
+            _put(screen, f" {idx} ", fg=cap_fg, bg=cap_bg, bold=True)
+        else:
+            _put(screen, _truncate(idx, budget), fg=cap_fg, bg=cap_bg, bold=True)
+        return
+
+    st, text, sufs = _fit_segments(title, status, suffixes, budget - cap_w - 2)
+    _put(screen, f" {idx} ", fg=cap_fg, bg=cap_bg, bold=True)
+    _put(screen, " ", fg=title_fg, bg=body_bg)
+    need_sep = False
+    if st is not None:
+        _put(screen, st[0], fg=st[1], bg=body_bg, bold=title_bold)
+        need_sep = not st[0].endswith(" ")
+    if text:
+        if need_sep:
+            _put(screen, " ", fg=title_fg, bg=body_bg)
+        _put(screen, text, fg=title_fg, bg=body_bg, bold=title_bold)
+        need_sep = True
+    for icon, color in sufs:
+        if need_sep:
+            _put(screen, " ", fg=title_fg, bg=body_bg)
+        _put(screen, icon, fg=color, bg=body_bg)
+        need_sep = not icon.endswith(" ")
+    _put(screen, " ", fg=title_fg, bg=body_bg)
 
 
 def draw_tab(
@@ -215,6 +319,7 @@ def draw_tab(
     is_last: bool,
     extra_data: ExtraData,
 ) -> int:
+    del before
     if (
         is_last
         and not extra_data.for_layout
@@ -233,7 +338,7 @@ def draw_tab(
         _put(
             screen,
             _truncate(tab.title.strip() or "+", budget),
-            fg=_MAUVE if tab.is_active else _OVERLAY2,
+            fg=_MAUVE if tab.is_active else _OV1,
             bold=bool(tab.is_active),
         )
     else:
@@ -241,56 +346,49 @@ def draw_tab(
         title = " ".join(tab.title.split())
         if draw_data.max_tab_title_length > 0:
             title = _truncate(title, draw_data.max_tab_title_length)
-        status = _status_badge(tab)
+        badge = _status_badge(tab)
+        status_state = badge[0] if badge is not None else ""
+        status = (badge[1], badge[2]) if badge is not None else None
         suffixes: list[tuple[str, int]] = []
         if tab.layout_name == "stack":
-            suffixes.append((_ICON_ZOOM, _MAUVE if tab.is_active else _OVERLAY2))
+            suffixes.append((_ICON_ZOOM, _MAUVE if tab.is_active else _OV1))
         if tab.needs_attention and not tab.is_active:
             suffixes.append((_ICON_BELL, _YELLOW))
 
         if tab.is_active:
-            chrome = len(idx) + 4  #  + idx + ' ' + ' ' + 
-            if budget < chrome + 1:
-                if budget >= len(idx) + 2:
-                    _put(screen, _LEFT_CAP, fg=_MAUVE)
-                    _put(screen, idx, fg=_CRUST, bg=_MAUVE, bold=True)
-                    _put(screen, _RIGHT_CAP, fg=_MAUVE)
-                else:
-                    _put(
-                        screen, _truncate(idx, budget), fg=_CRUST, bg=_MAUVE, bold=True
-                    )
-            else:
-                st, text, sufs = _fit_segments(
-                    title, status, suffixes, budget - chrome, is_active=True
-                )
-                _put(screen, _LEFT_CAP, fg=_MAUVE)
-                _put(screen, f"{idx} ", fg=_CRUST, bg=_MAUVE, bold=True)
-                _put(screen, " ", fg=_TEXT, bg=_SURFACE1)
-                if st is not None:
-                    _put(screen, f"{st[0]} " if text else st[0], fg=st[1], bg=_SURFACE1)
-                if text:
-                    _put(screen, text, fg=_TEXT, bg=_SURFACE1, bold=True)
-                for icon, color in sufs:
-                    _put(screen, f" {icon}", fg=color, bg=_SURFACE1)
-                if sufs:
-                    _put(screen, " ", fg=_TEXT, bg=_SURFACE1)
-                _put(screen, _RIGHT_CAP, fg=_SURFACE1)
+            accent = (
+                _YELLOW
+                if status_state == "blocked"
+                else (_RED if status_state == "error" else _MAUVE)
+            )
+            cap_bg, body_bg = _ACTIVE_TONES[accent]
+            _draw_two_tone_tab(
+                screen,
+                idx,
+                title,
+                status,
+                suffixes,
+                budget,
+                cap_fg=accent,
+                cap_bg=cap_bg,
+                body_bg=body_bg,
+                title_fg=_TEXT,
+                title_bold=True,
+            )
         else:
-            if budget < len(idx) + 2:
-                _put(screen, _truncate(idx, budget), fg=_OVERLAY2, bold=True)
-            else:
-                st, text, sufs = _fit_segments(
-                    title, status, suffixes, budget - len(idx) - 1, is_active=False
-                )
-                _put(screen, idx, fg=_OVERLAY2, bold=True)
-                if st is not None or text or sufs:
-                    _put(screen, " ")
-                if st is not None:
-                    _put(screen, f"{st[0]} " if text else st[0], fg=st[1])
-                if text:
-                    _put(screen, text, fg=_SUBTEXT1)
-                for icon, color in sufs:
-                    _put(screen, f" {icon}", fg=color)
+            _draw_two_tone_tab(
+                screen,
+                idx,
+                title,
+                status,
+                suffixes,
+                budget,
+                cap_fg=_INACTIVE_CAP_FG,
+                cap_bg=_INACTIVE_CAP_BG,
+                body_bg=_TILE_BG,
+                title_fg=_SUB0,
+                title_bold=False,
+            )
 
     end = int(screen.cursor.x)
     screen.cursor.fg = screen.cursor.bg = 0

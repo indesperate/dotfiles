@@ -126,7 +126,7 @@ class TabInfo(NamedTuple):
 
 class StatusEntry(NamedTuple):
     key: str
-    section: str  # "osc" | "task" | "machine" | "session" | "pane"
+    section: str  # "osc" | "task" | "session" | "pane"
     state: str
     kind: str | None = None
     progress: int | None = None

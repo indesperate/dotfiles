@@ -326,21 +326,6 @@ class HerdrClient:
             if err.kind not in ("not_found", "live"):
                 raise
 
-    def terminal_interrupt(
-        self, terminal: str, *, timeout: float = 0.5
-    ) -> dict[str, Any]:
-        return (
-            self.call(
-                "terminal.interrupt",
-                {"terminal": terminal, "timeout": timeout},
-                timeout=max(self.REMOTE_CWD_TIMEOUT, timeout + 2.0),
-            )
-            or {}
-        )
-
-    def machine_connect(self, machine: str) -> dict[str, Any]:
-        return self.call("machine.connect", {"machine": machine}) or {}
-
     def doc_get(self, name: str, *, on: str | None = None) -> dict[str, Any]:
         return self.call("doc.get", {"name": name, "on": on})
 
