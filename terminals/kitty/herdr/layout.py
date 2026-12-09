@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import importlib
-import os
 from typing import TYPE_CHECKING, Any
 
 from .common import (
     LABEL_KITTY_SESSION,
-    USER_VAR_HC_ID,
-    USER_VAR_HC_SESSION,
     SessionKey,
     SessionSnapshot,
     WindowSnap,
     addr_machine,
+    kitty_fdt,
     make_pane_cmd,
+    pane_launch_args,
     term_cwd,
     term_is_restorable,
     term_is_task,
@@ -44,18 +43,13 @@ def _build_kitty_session(
     def _add_pane(hc_id: str, old_wid: int = 0) -> None:
         nonlocal emitted_panes
         info = terms_by_addr[hc_id]
-        cwd = term_cwd(info)
-
-        args = [
-            "--type=window",
-            f"--var={USER_VAR_HC_SESSION}={k.display}",
-            f"--var={USER_VAR_HC_ID}={hc_id}",
-        ]
-        # `hc attach` runs locally; only pass Kitty --cwd for local sessions.
-        if not k.machine and cwd and os.path.isdir(cwd):
-            args.append(f"--cwd={cwd}")
-        args.extend(make_pane_cmd(hc_bin, hc_id, is_task=term_is_task(info)))
-        session.add_window(args)
+        session.add_window(
+            [
+                "--type=window",
+                *pane_launch_args(k, hc_id, term_cwd(info)),
+                *make_pane_cmd(hc_bin, hc_id, is_task=term_is_task(info)),
+            ]
+        )
         if old_wid:
             session.tabs[-1].windows[-1].serialized_id = old_wid
         emitted_panes += 1
@@ -136,7 +130,7 @@ def build_or_create_session(
     pane_titles: dict[str, tuple[str, str]] | None = None,
 ) -> Any:
     hc_bin = find_hc_binary()
-    kitty_opts = importlib.import_module("kitty.fast_data_types").get_options()
+    kitty_opts = kitty_fdt().get_options()
     all_terms = store.client.terminals_by_addr(include_finished=True)
     snapshot = store.get_snapshot(key)
 

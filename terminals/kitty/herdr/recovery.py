@@ -16,11 +16,11 @@ from .common import (
     log_kitty_error,
     snapshot_layout_payload,
     term_is_live_with_pid,
+    term_is_lost,
     term_is_task,
     term_label_session,
 )
 from .rpc import HerdrClient, HerdrRPCError
-from .snapshot import term_is_lost
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable

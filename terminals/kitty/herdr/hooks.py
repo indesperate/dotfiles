@@ -13,6 +13,7 @@ from .common import (
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
     SessionKey,
+    kitty_fdt,
     log_kitty_error,
     make_attach_exec_prefix,
     parse_session_spec,
@@ -59,7 +60,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     if ctx.argv and os.path.basename(ctx.argv[0]) in _SKIP_LAUNCH_BINS:
         return None
 
-    boss = importlib.import_module("kitty.fast_data_types").get_boss()
+    boss = kitty_fdt().get_boss()
     if boss is None:
         return None
     engine = get_engine(boss)

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import re
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -59,9 +58,6 @@ ICON_PLUS, ICON_EDIT, ICON_TRASH, ICON_REFRESH = (
 )
 ICON_SPLIT_R, ICON_SPLIT_D, ICON_CLOSE = "\ueb56 ", "\ueb57 ", "\uf00d "
 
-_ANSI_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
-)
 _CMD_WRAPPERS = frozenset(
     {"env", "sudo", "doas", "time", "nice", "nohup", "exec", "command"}
 )
@@ -95,7 +91,6 @@ class Seg(NamedTuple):
     fg: str = ""
     bg: str = ""
     bold: bool = False
-    italic: bool = False
     ul_color: str = ""
 
 
@@ -122,7 +117,7 @@ def blend_hex(fg: str, alpha: float, bg: str = BASE) -> str:
 
 
 @lru_cache(maxsize=512)
-def _sgr(fg: str, bg: str, bold: bool, italic: bool, ul_color: str = "") -> str:
+def _sgr(fg: str, bg: str, bold: bool, ul_color: str = "") -> str:
     codes: list[str] = []
     if fg:
         r, g, b = _hex_rgb(fg)
@@ -132,8 +127,6 @@ def _sgr(fg: str, bg: str, bold: bool, italic: bool, ul_color: str = "") -> str:
         codes.append(f"48;2;{r};{g};{b}")
     if bold:
         codes.append("1")
-    if italic:
-        codes.append("3")
     if ul_color:
         r, g, b = _hex_rgb(ul_color)
         codes.append(f"4;58;2;{r};{g};{b}")
@@ -141,22 +134,12 @@ def _sgr(fg: str, bg: str, bold: bool, italic: bool, ul_color: str = "") -> str:
 
 
 def style(
-    text: str,
-    *,
-    fg: str = "",
-    bg: str = "",
-    bold: bool = False,
-    italic: bool = False,
-    ul_color: str = "",
+    text: str, *, fg: str = "", bg: str = "", bold: bool = False, ul_color: str = ""
 ) -> str:
     if not text:
         return ""
-    seq = _sgr(fg, bg, bold, italic, ul_color)
+    seq = _sgr(fg, bg, bold, ul_color)
     return f"{seq}{text}\x1b[0m" if seq else text
-
-
-def strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
 
 
 def ensure_pua_spacing(text: str) -> str:
@@ -196,18 +179,12 @@ def segs_width(segs: Sequence[Seg]) -> int:
     return sum(wcswidth(s.text) for s in segs)
 
 
+def _style_seg(seg: Seg, text: str) -> str:
+    return style(text, fg=seg.fg, bg=seg.bg, bold=seg.bold, ul_color=seg.ul_color)
+
+
 def render_segs(segs: Sequence[Seg]) -> str:
-    return "".join(
-        style(
-            s.text,
-            fg=s.fg,
-            bg=s.bg,
-            bold=s.bold,
-            italic=s.italic,
-            ul_color=s.ul_color,
-        )
-        for s in segs
-    )
+    return "".join(_style_seg(s, s.text) for s in segs)
 
 
 def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
@@ -222,16 +199,7 @@ def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
             continue
         w = wcswidth(seg.text)
         if used + w <= width:
-            out.append(
-                style(
-                    seg.text,
-                    fg=seg.fg,
-                    bg=seg.bg,
-                    bold=seg.bold,
-                    italic=seg.italic,
-                    ul_color=seg.ul_color,
-                )
-            )
+            out.append(_style_seg(seg, seg.text))
             used += w
             continue
         cut = truncate_index(seg.text, width - used)
@@ -239,16 +207,7 @@ def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
             cut -= 1
         if cut > 0:
             piece = seg.text[:cut]
-            out.append(
-                style(
-                    piece,
-                    fg=seg.fg,
-                    bg=seg.bg,
-                    bold=seg.bold,
-                    italic=seg.italic,
-                    ul_color=seg.ul_color,
-                )
-            )
+            out.append(_style_seg(seg, piece))
             used += wcswidth(piece)
         break
     if used < width:

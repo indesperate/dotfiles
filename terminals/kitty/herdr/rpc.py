@@ -257,17 +257,11 @@ class HerdrClient:
         return self.call("terminal.list", {"all": include_finished})
 
     def terminals_by_addr(
-        self,
-        listing: dict[str, Any] | None = None,
-        *,
-        include_finished: bool = False,
+        self, *, include_finished: bool = False
     ) -> dict[str, dict[str, Any]]:
-        data = (
+        return listing_terms_by_addr(
             self.terminal_list(include_finished=include_finished)
-            if listing is None
-            else listing
         )
-        return listing_terms_by_addr(data)
 
     def terminal_get(
         self, terminal: str, *, timeout: float | None = None
@@ -368,7 +362,6 @@ class HcEventSubscriber:
         self._hub_dirty = False
 
         self._stop_event = threading.Event()
-        self._ready_event = threading.Event()
         self._stop_r = -1
         self._stop_w = -1
         self._proc: subprocess.Popen[bytes] | None = None
@@ -382,16 +375,12 @@ class HcEventSubscriber:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
-        self._ready_event.clear()
         self._stop_r, self._stop_w = os.pipe()
         os.set_blocking(self._stop_r, False)
         self._thread = threading.Thread(
             target=self._run_loop, name="herdr-events", daemon=True
         )
         self._thread.start()
-
-    def wait_ready(self, timeout: float = 5.0) -> bool:
-        return self._ready_event.wait(timeout=timeout)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -537,7 +526,6 @@ class HcEventSubscriber:
                 should_wake = self._seed_snapshot_locked(terms, is_resync=is_reconnect)
                 if dirty_hub:
                     self._hub_dirty = True
-            self._ready_event.set()
             return should_wake or dirty_hub
 
         method = msg.get("method")

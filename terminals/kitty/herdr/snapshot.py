@@ -30,12 +30,6 @@ _OSC_KNOWN_STATES = frozenset(_OSC_STATE_ORDER)
 _TASK_ORDER = {"running": 0, "failed": 1, "finished": 2}
 
 
-def term_is_lost(term: dict[str, Any]) -> bool:
-    return term.get("state") == "live" and (
-        term.get("pid") is None or term.get("reason") is not None
-    )
-
-
 def _session_cwd(panes: Sequence[StatusEntry]) -> str:
     counts: dict[str, int] = {}
     best: dict[str, tuple[tuple[int, int, int, int], str]] = {}
@@ -173,7 +167,7 @@ def build_status_snapshot(
         tuple[int, int, tuple[int, str, str], int, str, list[StatusEntry]]
     ] = []
     session_panes: dict[str, list[StatusEntry]] = {}
-    sess_counts: dict[str, dict[str, int]] = {}
+    sess_counts: dict[str, Counter[str]] = {}
 
     for addr, term in terms_by_addr.items():
         t_state = str(term.get("state") or "")
@@ -193,9 +187,7 @@ def build_status_snapshot(
         session = _resolve_term_session(addr, terms_by_addr, win_by_hc_id)
 
         if session:
-            sc = sess_counts.setdefault(
-                session, {"live": 0, "running": 0, "failed": 0, "finished": 0}
-            )
+            sc = sess_counts.setdefault(session, Counter())
             if is_task:
                 sc[task_state] += 1
             elif t_state == "live":
@@ -314,13 +306,10 @@ def build_status_snapshot(
 
     ranked_sessions: list[tuple[tuple[int, int, int, int, str], StatusEntry]] = []
     for sname in open_sessions | set(sess_counts):
-        sc = sess_counts.get(
-            sname, {"live": 0, "running": 0, "failed": 0, "finished": 0}
-        )
+        sc = sess_counts.get(sname, Counter())
         osc_counts = session_osc.get(sname) or Counter()
         is_open = sname in open_sessions
         total_live = sc["live"] + sc["running"]
-        has_tasks = (sc["failed"] + sc["running"] + sc["finished"]) > 0
         merged_counts = {
             "blocked": osc_counts["blocked"],
             "error": osc_counts["error"] + sc["failed"],
@@ -347,11 +336,9 @@ def build_status_snapshot(
                     key=f"session:{sname}",
                     section="session",
                     state="open" if is_open else "detached",
-                    title="empty" if (not has_tasks and total_live == 0) else "",
                     session=sname,
                     cwd=scwd,
                     status_counts=status_counts,
-                    live_count=total_live,
                 ),
             )
         )

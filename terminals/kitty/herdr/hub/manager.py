@@ -15,7 +15,9 @@ from ..common import (
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
     addr_machine,
-    make_peek_cmd,
+    iter_tm_windows,
+    kitty_fdt,
+    make_pane_cmd,
     normalize_hub_view,
 )
 from ..rpc import find_hc_binary
@@ -49,10 +51,6 @@ def _peek_float_spec(state: str = "") -> str:
     )
 
 
-def _fdt() -> Any:
-    return importlib.import_module("kitty.fast_data_types")
-
-
 class HubWindowManager:
     """Manages native Kitty float-os-window Hub and live Peek popups."""
 
@@ -66,17 +64,12 @@ class HubWindowManager:
             os.path.dirname(os.path.abspath(__file__)), "status.py"
         )
 
-    @staticmethod
-    def _iter_tm_windows(tm: Any) -> Iterator[Any]:
-        for tab in tm.tabs:
-            yield from tab
-
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
             return
         for grp in getattr(tm, "os_window_floats", ()) or ():
             yield from grp
-        yield from self._iter_tm_windows(tm)
+        yield from iter_tm_windows(tm)
 
     def is_hub_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_HUB))
@@ -90,12 +83,6 @@ class HubWindowManager:
     def find_float_in_tm(self, tm: Any) -> Any:
         return next(
             (w for w in self._iter_tm_floats(tm) if self.is_hub_window(w)),
-            None,
-        )
-
-    def find_peek_in_tm(self, tm: Any) -> Any:
-        return next(
-            (w for w in self._iter_tm_floats(tm) if self.is_peek_window(w)),
             None,
         )
 
@@ -144,7 +131,7 @@ class HubWindowManager:
         ):
             return False
         with suppress(ImportError, RuntimeError):
-            fdt = _fdt()
+            fdt = kitty_fdt()
             if fdt.os_window_is_invisible(os_wid):
                 return False
             if int(fdt.current_focused_os_window_id()) != os_wid:
@@ -156,13 +143,7 @@ class HubWindowManager:
             and tm.active_window is hub_win
         )
 
-    def show_in_tm(
-        self,
-        tm: Any,
-        *,
-        view: str = HUB_VIEW_INBOX,
-        focus_os_window: bool = True,
-    ) -> tuple[Any, bool]:
+    def show_in_tm(self, tm: Any, *, view: str = HUB_VIEW_INBOX) -> tuple[Any, bool]:
         os_wid = int(tm.os_window_id)
         target_view = normalize_hub_view(view)
         prev_view = self._os_window_views.get(os_wid)
@@ -187,8 +168,7 @@ class HubWindowManager:
                 else:
                     tab.set_float_hidden(hub_win, False)
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
-            if focus_os_window:
-                self.boss.focus_os_window(os_wid)
+            self.boss.focus_os_window(os_wid)
             return hub_win, (
                 not was_visible or not was_focused or prev_view != target_view
             )
@@ -214,7 +194,7 @@ class HubWindowManager:
             target_tab=target_tab,
             force_target_tab=True,
         )
-        if win is not None and focus_os_window:
+        if win is not None:
             self.boss.focus_os_window(os_wid)
         return win, True
 
@@ -251,7 +231,9 @@ class HubWindowManager:
 
         launch_mod = importlib.import_module("kitty.launch")
         opts, _ = launch_mod.parse_launch_args(launch_args)
-        cmd = make_peek_cmd(find_hc_binary(), hc_id, is_task=is_task)
+        cmd = make_pane_cmd(
+            find_hc_binary(), hc_id, is_task=is_task, remove_on_close=False
+        )
         win = launch_mod.launch(
             self.boss,
             opts,

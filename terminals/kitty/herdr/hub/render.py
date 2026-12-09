@@ -158,7 +158,12 @@ def tabs_and_panes_for_row(
         if not raw_tabs and panes_by_hc:
             ids = tuple(panes_by_hc)
             raw_tabs = [
-                TabInfo(panes[0].tab_title or "main", "splits", True, ids, ids[0])
+                TabInfo(
+                    panes[0].tab_title or "main",
+                    active=True,
+                    panes=ids,
+                    active_hc_id=ids[0],
+                )
             ]
         return list(enumerate(raw_tabs)), panes_by_hc
 
@@ -188,11 +193,10 @@ def tabs_and_panes_for_row(
                 0,
                 TabInfo(
                     row.entry.tab_title or "main",
-                    "splits",
-                    True,
-                    (hc_id,),
-                    hc_id,
-                    hc_id,
+                    active=True,
+                    panes=(hc_id,),
+                    active_hc_id=hc_id,
+                    splits=hc_id,
                 ),
             )
         ]
@@ -502,6 +506,21 @@ def _render_left_pane(
     in_tree, left_active = st.focused_pane == HUB_VIEW_TREE, not st.detail_focus
     lines: list[str] = []
 
+    def _add_row(row_idx: int, r: LeftRow) -> None:
+        hit_map.left_rows[1 + len(lines)] = row_idx
+        is_sel = r.key == st.selected_key
+        lines.append(
+            _render_left_row(
+                r,
+                width,
+                is_sel=is_sel,
+                is_hov=r.key == st.hover_left and not is_sel,
+                left_active=left_active,
+                in_tree=in_tree,
+                frame=st.frame,
+            )
+        )
+
     if not sess_pairs:
         lines.append(
             T.fit_segs(
@@ -510,18 +529,7 @@ def _render_left_pane(
         )
     else:
         for row_idx, r in sess_pairs[t_scr : t_scr + s_cap]:
-            hit_map.left_rows[1 + len(lines)] = row_idx
-            lines.append(
-                _render_left_row(
-                    r,
-                    width,
-                    is_sel=r.key == st.selected_key,
-                    is_hov=r.key == st.hover_left and r.key != st.selected_key,
-                    left_active=left_active,
-                    in_tree=in_tree,
-                    frame=st.frame,
-                )
-            )
+            _add_row(row_idx, r)
     lines.extend([" " * width] * max(0, s_cap - len(lines)))
 
     div = [
@@ -545,18 +553,7 @@ def _render_left_pane(
         for row_idx, r in prog_pairs[a_scr : a_scr + p_cap]:
             if len(lines) >= height:
                 break
-            hit_map.left_rows[1 + len(lines)] = row_idx
-            lines.append(
-                _render_left_row(
-                    r,
-                    width,
-                    is_sel=r.key == st.selected_key,
-                    is_hov=r.key == st.hover_left and r.key != st.selected_key,
-                    left_active=left_active,
-                    in_tree=in_tree,
-                    frame=st.frame,
-                )
-            )
+            _add_row(row_idx, r)
     lines.extend([" " * width] * max(0, height - len(lines)))
     return lines[:height], t_scr, a_scr
 
@@ -1045,6 +1042,11 @@ def _render_bottom_bar(
     return sep, [bar], None
 
 
+def _boxed_line(ln: str, cols: int) -> str:
+    vbar = T.style("│", fg=T.BORDER)
+    return f"{vbar}{ln}\x1b[{cols}G{vbar}\x1b[K"
+
+
 def render_loading_frame(
     cols: int, rows: int, *, focused_pane: str, frame: int
 ) -> RenderedFrame:
@@ -1058,7 +1060,6 @@ def render_loading_frame(
         frame=frame,
         hit_map=hit_map,
     )
-    vbar = T.style("│", fg=T.BORDER)
     sp = f"{T.SPINNER_FRAMES[frame % len(T.SPINNER_FRAMES)]} "
     body = [
         T.fit_segs([T.Seg(" "), T.Seg(sp, T.CYAN)], inner),
@@ -1066,7 +1067,7 @@ def render_loading_frame(
     ]
     lines = [
         top,
-        *(f"{vbar}{ln}\x1b[{cols}G{vbar}\x1b[K" for ln in body),
+        *(_boxed_line(ln, cols) for ln in body),
         _bottom_border(cols, note="", is_error=False),
     ]
     return RenderedFrame(lines[:rows], hit_map, 0, 0)
@@ -1123,15 +1124,14 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     bottom = _bottom_border(
         cols, note=st.snapshot.error or st.status_note, is_error=bool(st.snapshot.error)
     )
-    vbar = T.style("│", fg=T.BORDER)
-
-    def _box(ln: str) -> str:
-        return f"{vbar}{ln}\x1b[{cols}G{vbar}\x1b[K"
-
     return RenderedFrame(
-        [top, *(_box(ln) for ln in body), sep, *(_box(b) for b in bars), bottom][
-            :term_rows
-        ],
+        [
+            top,
+            *(_boxed_line(ln, cols) for ln in body),
+            sep,
+            *(_boxed_line(b, cols) for b in bars),
+            bottom,
+        ][:term_rows],
         hit_map,
         t_scr,
         a_scr,

@@ -17,6 +17,7 @@ from ..common import (
     HUB_MIN_ROWS,
     HUB_VIEW_INBOX,
     HUB_VIEW_TREE,
+    SessionKey,
     StatusEntry,
     StatusSnapshot,
     decode_hub_snapshot,
@@ -69,6 +70,12 @@ else:
 
 _ANIM_INTERVAL = 0.1
 _SHIFT_ASCII = {"\\": "|", ";": ":", "-": "_"}
+_VIM_DIRECTIONS = {"h": "left", "j": "down", "k": "up", "l": "right"}
+_ARROW_TO_VIM = {"left": "h", "down": "j", "up": "k", "right": "l"}
+
+
+def _printable(text: str) -> str:
+    return "".join(c for c in text if ord(c) >= 0x20 and c != "\x7f")
 
 
 def _is_key_release(ev: Any) -> bool:
@@ -80,7 +87,7 @@ def _event_char(ev: Any) -> str:
     if ev.ctrl or ev.alt or ev.super:
         return ""
     text = str(getattr(ev, "text", "") or "")
-    if len(text) == 1 and ord(text) >= 0x20 and text != "\x7f":
+    if len(text) == 1 and _printable(text):
         return text
     key = str(getattr(ev, "key", "") or "")
     if not text and len(key) == 1 and ord(key) >= 0x20:
@@ -249,7 +256,7 @@ class _StatusHandler(Handler):
         self.write(encode_hub_osc(payload))
 
     def _emit_kitty_cmd(self, name: str, payload: dict[str, Any]) -> None:
-        self.write(encode_kitty_cmd(name, payload, no_response=True))
+        self.write(encode_kitty_cmd(name, payload))
 
     def _hide_float_locally(self) -> None:
         self._hiding = True
@@ -299,9 +306,7 @@ class _StatusHandler(Handler):
     def on_eot(self) -> None:
         if self.mode == Mode.PROMPT and self.prompt is not None:
             self._prompt_edit.delete()
-            self.prompt.text = str(self._prompt_edit.current_input)
-            self.prompt.error = ""
-            self._draw()
+            self._prompt_edited()
         else:
             self.run_action({"action": "back"})
 
@@ -416,6 +421,14 @@ class _StatusHandler(Handler):
         self._clear_hover()
         self._draw()
 
+    def _prompt_edited(self, *, draw: bool = True) -> None:
+        if self.prompt is None:
+            return
+        self.prompt.text = str(self._prompt_edit.current_input)
+        self.prompt.error = ""
+        if draw:
+            self._draw()
+
     def _session_exists(self, full: str) -> bool:
         return any(
             e.section == "session" and e.session == full for e in self.snapshot.entries
@@ -424,8 +437,7 @@ class _StatusHandler(Handler):
     def _unique_random_name(self, machine: str | None) -> str:
         for _ in range(32):
             cand = random_session_name()
-            full = f"{machine}:{cand}" if machine else cand
-            if not self._session_exists(full):
+            if not self._session_exists(SessionKey(machine, cand).display):
                 return cand
         return random_session_name()
 
@@ -490,7 +502,7 @@ class _StatusHandler(Handler):
                 pr.error = "Invalid session name"
                 self._draw()
                 return
-            full = f"{machine}:{short}" if machine else short
+            full = SessionKey(machine, short).display
             if self._session_exists(full):
                 pr.error = f"{full} already exists"
                 self._draw()
@@ -505,7 +517,7 @@ class _StatusHandler(Handler):
             pr.error = "Invalid session name"
             self._draw()
             return
-        full = f"{pr.machine}:{short}" if pr.machine else short
+        full = SessionKey(pr.machine, short).display
         if full == pr.session_key:
             self._cancel_mode()
             return
@@ -713,16 +725,14 @@ class _StatusHandler(Handler):
         elif (raw := str(getattr(ev, "text", "") or "")) and not (
             ev.ctrl or ev.alt or ev.super
         ):
-            if clean := "".join(c for c in raw if ord(c) >= 0x20 and c != "\x7f"):
+            if clean := _printable(raw):
                 self._prompt_edit.add_text(clean)
                 changed = True
         elif ch := _event_char(ev):
             self._prompt_edit.add_text(ch)
             changed = True
-        if changed and self.prompt is not None:
-            self.prompt.text = str(self._prompt_edit.current_input)
-            self.prompt.error = ""
-            self._draw()
+        if changed:
+            self._prompt_edited()
 
     def _move_left(self, delta: int) -> None:
         if not self.rows:
@@ -733,6 +743,20 @@ class _StatusHandler(Handler):
         nxt = max(0, min(len(self.rows) - 1, idx + delta))
         if nxt != idx:
             self._select_row(self.rows[nxt])
+
+    def _move_tile(self, direction: str) -> bool:
+        nxt = spatial_move(
+            self._hit_map.tiles, self.detail_sel_idx, direction, self.nav_x
+        )
+        if nxt == -1:
+            return False
+        self._select_tile(nxt, update_nav_x=direction in ("left", "right"))
+        return True
+
+    def _toggle_section(self) -> None:
+        self._focus_section(
+            HUB_VIEW_INBOX if self._focused_pane == HUB_VIEW_TREE else HUB_VIEW_TREE
+        )
 
     def _handle_char(self, ch: str) -> None:
         if not ch:
@@ -748,29 +772,10 @@ class _StatusHandler(Handler):
 
         if self.detail_focus:
             tiles = self._hit_map.tiles
-            if ch == "l":
-                if (
-                    nxt := spatial_move(tiles, self.detail_sel_idx, "right", self.nav_x)
-                ) != -1:
-                    self._select_tile(nxt, update_nav_x=True)
-            elif ch == "h":
-                if (
-                    nxt := spatial_move(tiles, self.detail_sel_idx, "left", self.nav_x)
-                ) != -1:
-                    self._select_tile(nxt, update_nav_x=True)
-                else:
+            if (direction := _VIM_DIRECTIONS.get(ch)) is not None:
+                if not self._move_tile(direction) and ch == "h":
                     self.detail_focus, self._hover_btn = False, ""
                     self._draw()
-            elif ch == "j":
-                if (
-                    nxt := spatial_move(tiles, self.detail_sel_idx, "down", self.nav_x)
-                ) != -1:
-                    self._select_tile(nxt, update_nav_x=False)
-            elif ch == "k":
-                if (
-                    nxt := spatial_move(tiles, self.detail_sel_idx, "up", self.nav_x)
-                ) != -1:
-                    self._select_tile(nxt, update_nav_x=False)
             elif ch in "123456789":
                 if (ti := int(ch) - 1) < len(tiles):
                     if self.detail_sel_idx == ti:
@@ -839,13 +844,10 @@ class _StatusHandler(Handler):
                 if not text:
                     return
             submit = not in_bracketed_paste and ("\r" in text or "\n" in text)
-            clean = "".join(c for c in text if ord(c) >= 0x20 and c != "\x7f")
+            clean = _printable(text)
             if clean and self.prompt is not None:
                 self._prompt_edit.add_text(clean)
-                self.prompt.text = str(self._prompt_edit.current_input)
-                self.prompt.error = ""
-                if not submit:
-                    self._draw()
+                self._prompt_edited(draw=not submit)
             if submit:
                 self._submit_prompt()
             return
@@ -854,11 +856,9 @@ class _StatusHandler(Handler):
             if self._closing or self._hiding:
                 break
             if self.mode == Mode.PROMPT:
-                if ord(ch) >= 0x20 and ch != "\x7f" and self.prompt is not None:
+                if _printable(ch) and self.prompt is not None:
                     self._prompt_edit.add_text(ch)
-                    self.prompt.text = str(self._prompt_edit.current_input)
-                    self.prompt.error = ""
-                    self._draw()
+                    self._prompt_edited()
                 elif ch in ("\r", "\n"):
                     self._submit_prompt()
                 elif ch == "\x1b":
@@ -869,11 +869,7 @@ class _StatusHandler(Handler):
                 else:
                     self.run_action({"action": "back"})
             elif ch == "\t" and self.mode == Mode.NORMAL:
-                self._focus_section(
-                    HUB_VIEW_INBOX
-                    if self._focused_pane == HUB_VIEW_TREE
-                    else HUB_VIEW_TREE
-                )
+                self._toggle_section()
             elif ch in ("\r", "\n") and self.mode == Mode.NORMAL:
                 self._trigger_action("↵")
             else:
@@ -894,27 +890,17 @@ class _StatusHandler(Handler):
             self.run_action({"action": "back"})
             return
         if ev.matches("tab") or ev.matches("shift+tab"):
-            self._focus_section(
-                HUB_VIEW_INBOX if self._focused_pane == HUB_VIEW_TREE else HUB_VIEW_TREE
-            )
+            self._toggle_section()
             return
         if not self._has_snapshot:
             return
         if ev.matches("enter"):
             self._trigger_action("↵")
             return
-        if ev.matches("right"):
-            self._handle_char("l")
-            return
-        if ev.matches("left"):
-            self._handle_char("h")
-            return
-        if ev.matches("down"):
-            self._handle_char("j")
-            return
-        if ev.matches("up"):
-            self._handle_char("k")
-            return
+        for arrow, vim_ch in _ARROW_TO_VIM.items():
+            if ev.matches(arrow):
+                self._handle_char(vim_ch)
+                return
         if ch:
             self._handle_char(ch)
 
@@ -948,14 +934,7 @@ class _StatusHandler(Handler):
         ):
             up = mouse_event.buttons == MouseButton.WHEEL_UP
             if self.detail_focus:
-                nxt = spatial_move(
-                    self._hit_map.tiles,
-                    self.detail_sel_idx,
-                    "up" if up else "down",
-                    self.nav_x,
-                )
-                if nxt != -1:
-                    self._select_tile(nxt, update_nav_x=False)
+                self._move_tile("up" if up else "down")
             else:
                 self._move_left(-1 if up else 1)
             return

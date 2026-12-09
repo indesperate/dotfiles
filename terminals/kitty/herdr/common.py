@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
@@ -22,7 +22,6 @@ PEEK_HEIGHT_PCT = 78
 HUB_MIN_ROWS = 4
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_TREE = "tree"
-HUB_VIEWS = frozenset({HUB_VIEW_INBOX, HUB_VIEW_TREE})
 
 _DEFAULT_HISTORY_LINES = 2000
 
@@ -116,7 +115,6 @@ class SessionSnapshot(TypedDict):
 
 class TabInfo(NamedTuple):
     title: str
-    layout: str
     active: bool = False
     panes: tuple[str, ...] = ()
     active_hc_id: str = ""
@@ -141,7 +139,6 @@ class StatusEntry(NamedTuple):
     hc_id: str = ""
     exit_code: int | None = None
     status_counts: tuple[tuple[str, int], ...] = ()
-    live_count: int = 0
 
     @property
     def is_open(self) -> bool:
@@ -307,6 +304,15 @@ def log_kitty_error(msg: str) -> None:
         importlib.import_module("kitty.utils").log_error(msg)
 
 
+def kitty_fdt() -> Any:
+    return importlib.import_module("kitty.fast_data_types")
+
+
+def iter_tm_windows(tm: Any) -> Iterator[Any]:
+    for tab in tm.tabs:
+        yield from tab
+
+
 def encode_kitty_cmd(
     name: str,
     payload: dict[str, Any] | None = None,
@@ -402,6 +408,12 @@ def term_is_live_with_pid(term: dict[str, Any]) -> bool:
     return term.get("state") == "live" and term.get("pid") is not None
 
 
+def term_is_lost(term: dict[str, Any]) -> bool:
+    return term.get("state") == "live" and (
+        term.get("pid") is None or term.get("reason") is not None
+    )
+
+
 def listing_terms_by_addr(listing: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return {
         str(t["address"]): t
@@ -461,21 +473,9 @@ def _opt_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
 
-def _tab_info_to_dict(tab: TabInfo) -> dict[str, Any]:
-    return {
-        "title": tab.title,
-        "layout": tab.layout,
-        "active": tab.active,
-        "panes": list(tab.panes),
-        "active_hc_id": tab.active_hc_id,
-        "splits": tab.splits,
-    }
-
-
 def _tab_info_from_dict(raw: dict[str, Any]) -> TabInfo:
     return TabInfo(
         title=str(raw.get("title") or ""),
-        layout=str(raw.get("layout") or "splits"),
         active=bool(raw.get("active", False)),
         panes=tuple(str(p) for p in (raw.get("panes") or ()) if p),
         active_hc_id=str(raw.get("active_hc_id") or ""),
@@ -520,7 +520,6 @@ def tab_info_from_snap(
     if active_hc not in panes:
         active_hc = panes[0]
 
-    layout = str(tab_snap.get("layout") or "splits")
     splits: Any = None
     lstate = tab_snap.get("layout_state")
     if isinstance(lstate, dict):
@@ -549,18 +548,11 @@ def tab_info_from_snap(
 
     return TabInfo(
         title=str(tab_snap.get("title") or ""),
-        layout=layout,
         active=active,
         panes=panes,
         active_hc_id=active_hc,
         splits=splits,
     )
-
-
-def _status_entry_to_dict(entry: StatusEntry) -> dict[str, Any]:
-    data = entry._asdict()
-    data["status_counts"] = [[st, cnt] for st, cnt in entry.status_counts]
-    return data
 
 
 def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
@@ -586,7 +578,6 @@ def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
             for pair in (raw.get("status_counts") or ())
             if len(pair) >= 2
         ),
-        live_count=int(raw.get("live_count") or 0),
     )
 
 
@@ -600,15 +591,16 @@ def encode_hub_snapshot_dcs(
     shown: bool = False,
     view: str | None = None,
 ) -> bytes:
+    # NamedTuple._asdict() is JSON-ready: nested tuples serialize as lists.
     payload: dict[str, Any] = {
         "herdr": "snapshot",
-        "entries": [_status_entry_to_dict(e) for e in snapshot.entries],
+        "entries": [e._asdict() for e in snapshot.entries],
         "session_panes": {
-            sname: [_status_entry_to_dict(p) for p in panes]
+            sname: [p._asdict() for p in panes]
             for sname, panes in snapshot.session_panes.items()
         },
         "session_tabs": {
-            sname: [_tab_info_to_dict(t) for t in tabs]
+            sname: [t._asdict() for t in tabs]
             for sname, tabs in snapshot.session_tabs.items()
         },
         "machines": [[name, state] for name, state in snapshot.machines],
@@ -658,7 +650,7 @@ def decode_hub_snapshot(
 
 def _history_lines() -> int:
     with suppress(ImportError, RuntimeError):
-        opts = importlib.import_module("kitty.fast_data_types").get_options()
+        opts = kitty_fdt().get_options()
         lines = int(opts.scrollback_lines)
         if lines >= 0:
             return lines
@@ -678,29 +670,33 @@ def make_attach_exec_prefix(hc_bin: str, address: str) -> list[str]:
     ]
 
 
-def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
+def make_pane_cmd(
+    hc_bin: str, address: str, *, is_task: bool, remove_on_close: bool = True
+) -> list[str]:
+    # Peek floats pass remove_on_close=False so dismissing them keeps the task record.
     hist = str(_history_lines())
-    if is_task:
-        script = (
-            '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
-            'printf "\\n[%s — press Enter to close]" "$3"; '
-            "IFS= read -r _; "
-            '"$1" rm "$3" 2>/dev/null || true'
-        )
-        return ["/bin/sh", "-c", script, "herdr-hc-task", hc_bin, hist, address]
-    return [hc_bin, "attach", "--history", hist, address]
+    if not is_task:
+        return [hc_bin, "attach", "--history", hist, address]
+    script = (
+        '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
+        'printf "\\n[%s — press Enter to close]" "$3"; '
+        "IFS= read -r _"
+    )
+    if remove_on_close:
+        script += '; "$1" rm "$3" 2>/dev/null || true'
+    argv0 = "herdr-hc-task" if remove_on_close else "herdr-hc-peek"
+    return ["/bin/sh", "-c", script, argv0, hc_bin, hist, address]
 
 
-def make_peek_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
-    hist = str(_history_lines())
-    if is_task:
-        script = (
-            '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
-            'printf "\\n[%s — press Enter to close]" "$3"; '
-            "IFS= read -r _"
-        )
-        return ["/bin/sh", "-c", script, "herdr-hc-peek", hc_bin, hist, address]
-    return [hc_bin, "attach", "--history", hist, address]
+def pane_launch_args(key: SessionKey, hc_id: str, cwd: str | None) -> list[str]:
+    args = [
+        f"--var={USER_VAR_HC_SESSION}={key.display}",
+        f"--var={USER_VAR_HC_ID}={hc_id}",
+    ]
+    # `hc attach` runs locally; only pass Kitty --cwd for local sessions.
+    if not key.machine and cwd and os.path.isdir(cwd):
+        args.append(f"--cwd={cwd}")
+    return args
 
 
 def _argv_program_title(argv: Sequence[Any] | None) -> str:

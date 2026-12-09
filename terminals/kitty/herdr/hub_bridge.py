@@ -58,11 +58,6 @@ class HubBridge:
         )
 
     @property
-    def last_snapshot(self) -> StatusSnapshot | None:
-        with self._hub_state_lock:
-            return self._hub_last_snapshot
-
-    @property
     def last_push_at(self) -> float:
         return self._last_hub_push_at
 
@@ -108,26 +103,27 @@ class HubBridge:
                 self._ready_hub_wids.discard(wid)
         return ok
 
+    def _send_shown(
+        self, hub_wid: int, cached: StatusSnapshot | None, view: str
+    ) -> None:
+        # Replay the cached snapshot instantly; fall back to a fresh shown push.
+        if cached is not None and self._write_to_hub_window(
+            hub_wid, encode_hub_snapshot_dcs(cached, shown=True, view=view)
+        ):
+            self.push_hub_snapshot()
+        else:
+            self.push_hub_snapshot(shown=True, view=view, target_wid=hub_wid)
+
     def notify_hub_shown(self, hub_win: Any, *, needs_shown: bool, view: str) -> None:
         hub_wid = int(hub_win.id)
         with self._hub_state_lock:
             is_ready = hub_wid in self._ready_hub_wids
             cached = self._hub_last_snapshot
-        if not is_ready:
+        if not is_ready or not needs_shown:
             # Hub process is still booting; on_hub_ready sends shown=True once raw mode is active.
             self.push_hub_snapshot()
             return
-        sent_cached = False
-        if needs_shown and cached is not None:
-            sent_cached = self._write_to_hub_window(
-                hub_wid, encode_hub_snapshot_dcs(cached, shown=True, view=view)
-            )
-        push_shown = needs_shown and not sent_cached
-        self.push_hub_snapshot(
-            shown=push_shown,
-            view=view if push_shown else None,
-            target_wid=hub_wid if push_shown else None,
-        )
+        self._send_shown(hub_wid, cached, view)
 
     def notify_hub_hidden(self, hub_win: Any) -> None:
         if self._engine._shutting_down or hub_win is None:
@@ -180,11 +176,7 @@ class HubBridge:
             return
         if eng.tm_session_key(target_tm) is not None:
             eng.note_last_session_os_window(os_wid)
-        win, needs_shown = eng.hub.show_in_tm(
-            target_tm,
-            view=target_view,
-            focus_os_window=True,
-        )
+        win, needs_shown = eng.hub.show_in_tm(target_tm, view=target_view)
         if win is not None:
             self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
 
@@ -258,13 +250,13 @@ class HubBridge:
         if action == "rerun_task" and payload.get("line"):
             if old_hc := str(payload.get("hc_id") or ""):
                 with suppress(*RECOVERABLE_ERRORS):
-                    eng.remove_terminal(old_hc)
+                    eng.remove_terminals([old_hc])
             raw_sess = str(payload.get("session") or "")
             eng.run_task_in_session(
                 str(payload["line"]),
                 key=parse_session_spec(raw_sess) if raw_sess else None,
+                machine=addr_machine(old_hc),
                 cwd=str(payload.get("cwd") or "") or None,
-                location="tab",
                 hide_hub=False,
             )
             self.push_hub_snapshot()
@@ -280,9 +272,7 @@ class HubBridge:
             return
 
         if action == "rm_terminal" and payload.get("hc_id"):
-            hc_id = str(payload["hc_id"])
-            self.invalidate_detached_cache(addr_machine(hc_id))
-            eng.remove_terminal(hc_id)
+            eng.remove_terminals([str(payload["hc_id"])])
         elif action == "rm_terminals" and payload.get("hc_ids"):
             raw_ids = payload["hc_ids"]
             if not isinstance(raw_ids, list):
@@ -442,17 +432,7 @@ class HubBridge:
         with self._hub_state_lock:
             self._ready_hub_wids.add(hub_wid)
             cached = self._hub_last_snapshot
-        sent_cached = False
-        if cached is not None:
-            sent_cached = self._write_to_hub_window(
-                hub_wid, encode_hub_snapshot_dcs(cached, shown=True, view=view)
-            )
-        push_shown = not sent_cached
-        self.push_hub_snapshot(
-            shown=push_shown,
-            view=view if push_shown else None,
-            target_wid=hub_wid if push_shown else None,
-        )
+        self._send_shown(hub_wid, cached, view)
 
     def _reply_hub_action(
         self, hub_wid: int, req_id: int | None, error: str | None
