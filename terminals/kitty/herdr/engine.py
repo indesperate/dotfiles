@@ -997,14 +997,17 @@ class HerdrEngine:
                 ):
                     self.push_hub_snapshot(shown=False)
             return
-        if not focused:
+        if not focused or not bool(getattr(window, "is_focused", True)):
+            return
+        tm = self._window_tm(window)
+        if tm is not None and tm.active_window is not window:
             return
         # Clicking or focusing a pane behind a floating Hub or Peek dismisses it cleanly.
         os_wid = int(window.os_window_id)
         self.hub.hide_in_os_window(os_wid)
         self.hub.close_peek_in_os_window(os_wid)
         key, _ = self._ensure_window_bound(window)
-        if key is not None or self.tm_session_key(self._window_tm(window)) is not None:
+        if key is not None or self.tm_session_key(tm) is not None:
             self.note_last_session_os_window(os_wid)
 
     def on_resize(self, window: Any, _data: dict[str, Any]) -> None:

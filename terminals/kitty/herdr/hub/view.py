@@ -516,7 +516,7 @@ class HubView:
         host.rebuild_and_draw()
 
     @staticmethod
-    def _open_peek(entry: StatusEntry, host: Any) -> None:
+    def open_peek(entry: StatusEntry, host: Any) -> None:
         if not entry.hc_id:
             host.note("no terminal to peek")
             return
@@ -529,7 +529,7 @@ class HubView:
             {
                 "action": "peek_float",
                 "hc_id": entry.hc_id,
-                "is_task": entry.section == "task",
+                "is_task": entry.section == "task" or entry.kind == "task",
                 "state": entry.state,
                 "cwd": entry.cwd,
                 "title": title,
@@ -561,12 +561,6 @@ class HubView:
         busy = f"attaching {e.hc_id}…" if action["action"] == "attach" else ""
         host.run_action(action, busy_note=busy)
 
-    def on_second_select(self, row: VisibleRow, host: Any) -> None:
-        if row.pane == HUB_VIEW_INBOX:
-            self._open_peek(row.entry, host)
-        else:
-            self.on_activate(row, host)
-
     def on_key(
         self, key: str, row: VisibleRow | None, _snapshot: StatusSnapshot, host: Any
     ) -> bool:
@@ -576,8 +570,8 @@ class HubView:
 
     def _on_agent_key(self, key: str, row: VisibleRow, host: Any) -> bool:
         entry = row.entry
-        if key in ("space", "p"):
-            self._open_peek(entry, host)
+        if key == "p":
+            self.open_peek(entry, host)
             return True
 
         if (

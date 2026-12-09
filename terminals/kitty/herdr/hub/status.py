@@ -51,10 +51,12 @@ from .ui import (
     TEXT,
     YELLOW,
     BodyLine,
+    DetailHit,
     Mode,
     Prompt,
     Seg,
     VisibleRow,
+    action_for_entry,
     confirm_delete_text,
     delete_action_for_entry,
     edit_line_key,
@@ -121,7 +123,7 @@ def _is_plain(ev: Any) -> bool:
 
 
 class _StatusHandler(Handler):
-    mouse_tracking = MouseTracking.buttons_only
+    mouse_tracking = MouseTracking.full
 
     def __init__(self, *, view: str = HUB_VIEW_INBOX) -> None:
         self._view = HubView()
@@ -131,9 +133,13 @@ class _StatusHandler(Handler):
         self.visible_rows: list[VisibleRow] = []
         self._rendered_lines: list[BodyLine] = []
         self._action_hits: list[tuple[int, int, str]] = []
+        self._detail_hits: list[DetailHit] = []
         self._action_y = -1
         self._last_left_w = 0
         self._last_has_details = False
+        self._hover_btn = ""
+        self._hover_detail_key = ""
+        self._last_hover_cell: tuple[int, int] | None = None
         self.selected_idx = 0
         self._tree_scroll = 0
         self._agent_scroll = 0
@@ -197,6 +203,28 @@ class _StatusHandler(Handler):
                 self._draw()
                 return
 
+    def _clear_hover(self, *, reset_cell: bool = True) -> None:
+        self._hover_btn = ""
+        self._hover_detail_key = ""
+        if reset_cell:
+            self._last_hover_cell = None
+
+    def _hit_detail(self, dx: int, dy: int) -> DetailHit | None:
+        for h in self._detail_hits:
+            if h.x0 < dx < h.x1 and h.y0 < dy < h.y1:
+                return h
+        for h in self._detail_hits:
+            if h.x0 <= dx <= h.x1 and h.y0 <= dy <= h.y1:
+                return h
+        return None
+
+    def _activate_detail_entry(self, entry: StatusEntry) -> None:
+        if (action := action_for_entry(entry)) is None:
+            self.note("no action for item")
+            return
+        busy = f"attaching {entry.hc_id}…" if action["action"] == "attach" else ""
+        self.run_action(action, busy_note=busy)
+
     def open_prompt(self, prompt: Prompt) -> None:
         self.mode = Mode.PROMPT
         self._prompt = prompt
@@ -205,6 +233,7 @@ class _StatusHandler(Handler):
             self._prompt_edit.add_text(prompt.text)
         self.pending_rm = None
         self.status_note = ""
+        self._clear_hover()
         self._draw()
 
     def close_prompt(self) -> None:
@@ -215,6 +244,7 @@ class _StatusHandler(Handler):
         self.mode = Mode.CONFIRM_RM
         self.pending_rm = entry
         self.status_note = ""
+        self._clear_hover()
         self._draw()
 
     def cancel_mode(self, *, clear_filter: bool = False) -> None:
@@ -233,6 +263,7 @@ class _StatusHandler(Handler):
 
     def _hide_float_locally(self) -> None:
         self._hiding = True
+        self._clear_hover()
         self._stop_anim()
         self._emit_kitty_cmd(
             "set-float-spec", {"match": "self", "settings": ["hidden=yes"]}
@@ -246,7 +277,7 @@ class _StatusHandler(Handler):
         busy_note: str = "",
     ) -> None:
         act = str(payload.get("action") or "")
-        if act in ("back", "focus", "open", "attach", "new_pane", "peek_float"):
+        if act in ("back", "focus", "open", "attach", "new_pane"):
             self._hide_float_locally()
             if act == "focus" and payload.get("window_id") is not None:
                 self._emit_kitty_cmd(
@@ -366,6 +397,7 @@ class _StatusHandler(Handler):
                 self.note(err)
         elif kind == "hidden":
             self._hiding = True
+            self._clear_hover()
             self._stop_anim()
 
     # --- State & selection ---
@@ -374,6 +406,7 @@ class _StatusHandler(Handler):
         self.mode = Mode.NORMAL
         self._prompt = None
         self.pending_rm = None
+        self._clear_hover()
         if clear_filter:
             self._filter_edit.clear()
 
@@ -399,6 +432,7 @@ class _StatusHandler(Handler):
                 target_idx = indices[0]
         self.selected_idx = target_idx
         self._pane_last_key[norm] = self.visible_rows[target_idx].entry.key
+        self._clear_hover(reset_cell=False)
         self._draw()
 
     def _apply_snapshot(
@@ -478,10 +512,11 @@ class _StatusHandler(Handler):
         for idx, row in enumerate(self.visible_rows):
             if row.pane == self._focused_pane and row.digit == digit:
                 if idx == self.selected_idx:
-                    self._view.on_second_select(row, self)
+                    self._view.on_activate(row, self)
                 else:
                     self.selected_idx = idx
                     self.status_note = ""
+                    self._clear_hover(reset_cell=False)
                     self._sync_focused_pane()
                     self._draw()
                 return
@@ -503,20 +538,94 @@ class _StatusHandler(Handler):
                 return
         super().on_mouse_event(mouse_event)
 
+    def on_mouse_move(self, mouse_event: Any) -> None:
+        if (
+            self._closing
+            or self._hiding
+            or not self._has_snapshot
+            or self.mode != Mode.NORMAL
+        ):
+            return
+        cx, cy = int(mouse_event.cell_x), int(mouse_event.cell_y)
+        cell = (cx, cy)
+        if cell == self._last_hover_cell:
+            return
+        self._last_hover_cell = cell
+
+        line_idx = cy - 1
+        if 1 <= cx <= self._last_left_w and 0 <= line_idx < len(self._rendered_lines):
+            body_line = self._rendered_lines[line_idx]
+            row_changed = False
+            if (
+                body_line.row_idx is not None
+                and 0 <= body_line.row_idx < len(self.visible_rows)
+                and body_line.row_idx != self.selected_idx
+            ):
+                self.selected_idx = body_line.row_idx
+                if not self._action_in_flight:
+                    self.status_note = ""
+                self._sync_focused_pane()
+                row_changed = True
+            hover_changed = bool(self._hover_btn or self._hover_detail_key)
+            self._hover_btn = ""
+            self._hover_detail_key = ""
+            if row_changed or hover_changed:
+                self._draw()
+            return
+
+        new_btn = ""
+        new_detail = ""
+        if self._last_has_details and cx >= 2 + self._last_left_w:
+            details_x = cx - (2 + self._last_left_w)
+            if cy == self._action_y:
+                for start_x, end_x, key in self._action_hits:
+                    if start_x <= details_x <= end_x:
+                        new_btn = key
+                        break
+            elif (hit := self._hit_detail(details_x, cy - 1)) is not None:
+                new_detail = hit.entry.key
+
+        if new_btn != self._hover_btn or new_detail != self._hover_detail_key:
+            self._hover_btn = new_btn
+            self._hover_detail_key = new_detail
+            self._draw()
+
     def on_click(self, mouse_event: Any) -> None:
         if (
             self._closing
             or self._hiding
             or not self._has_snapshot
-            or mouse_event.buttons != MouseButton.LEFT
             or self.mode == Mode.PROMPT
         ):
+            return
+        cx, cy = int(mouse_event.cell_x), int(mouse_event.cell_y)
+        if mouse_event.buttons == MouseButton.RIGHT:
+            if self.mode != Mode.NORMAL:
+                return
+            if self._last_has_details and cx >= 2 + self._last_left_w:
+                hit = self._hit_detail(cx - (2 + self._last_left_w), cy - 1)
+                if hit is not None and hit.entry.hc_id:
+                    self._view.open_peek(hit.entry, self)
+                return
+            line_idx = cy - 1
+            if 1 <= cx <= self._last_left_w and 0 <= line_idx < len(
+                self._rendered_lines
+            ):
+                body_line = self._rendered_lines[line_idx]
+                if body_line.row_idx is not None and 0 <= body_line.row_idx < len(
+                    self.visible_rows
+                ):
+                    row = self.visible_rows[body_line.row_idx]
+                    if row.entry.hc_id:
+                        self._view.open_peek(row.entry, self)
+            return
+
+        if mouse_event.buttons != MouseButton.LEFT:
             return
         if self.mode == Mode.CONFIRM_RM:
             self.cancel_mode()
             return
 
-        cx, cy = int(mouse_event.cell_x), int(mouse_event.cell_y)
         if cy == 0:
             if 5 <= cx <= 6:
                 self._focus_pane(HUB_VIEW_TREE)
@@ -524,18 +633,22 @@ class _StatusHandler(Handler):
                 self._focus_pane(HUB_VIEW_INBOX)
             return
 
-        if self._last_has_details and cy == self._action_y:
+        if self._last_has_details and cx >= 2 + self._last_left_w:
             details_x = cx - (2 + self._last_left_w)
-            for start_x, end_x, key in self._action_hits:
-                if start_x <= details_x <= end_x:
-                    if key == "↵":
-                        if (row := self._current_row()) is not None:
-                            self._view.on_activate(row, self)
-                    elif key == "␣":
-                        self._dispatch_normal_key("space")
-                    else:
-                        self._dispatch_normal_key(key)
-                    return
+            if cy == self._action_y:
+                for start_x, end_x, key in self._action_hits:
+                    if start_x <= details_x <= end_x:
+                        if key == "↵":
+                            if (cur := self._current_row()) is not None:
+                                self._view.on_activate(cur, self)
+                        else:
+                            self._dispatch_normal_key(key)
+                        return
+                return
+            if (hit := self._hit_detail(details_x, cy - 1)) is not None:
+                self._activate_detail_entry(hit.entry)
+                return
+            return
 
         line_idx = cy - 1
         if (
@@ -561,10 +674,11 @@ class _StatusHandler(Handler):
         ):
             return
         if row_idx == self.selected_idx:
-            self._view.on_second_select(row, self)
+            self._view.on_activate(row, self)
         else:
             self.selected_idx = row_idx
             self.status_note = ""
+            self._clear_hover(reset_cell=False)
             self._sync_focused_pane()
             self._draw()
 
@@ -584,6 +698,7 @@ class _StatusHandler(Handler):
                 0, min(len(self.visible_rows) - 1, self.selected_idx + delta)
             )
         self.status_note = ""
+        self._clear_hover(reset_cell=False)
         self._sync_focused_pane()
         self._draw()
 
@@ -683,7 +798,7 @@ class _StatusHandler(Handler):
         elif _matches_any(ev, "esc", "ctrl+c", "n") or ev.text:
             self._handle_confirm_char("n")
 
-    def _on_key_filter(self, ev: Any) -> None:
+    def _on_key_filter(self, ev: Any, *, in_bracketed_paste: bool = False) -> None:
         if ev.type not in (1, 2):
             return
         if _matches_any(ev, "esc", "ctrl+c"):
@@ -701,8 +816,10 @@ class _StatusHandler(Handler):
         elif edit_line_key(self._filter_edit, ev):
             self._rebuild_visible(snap_filter=True)
             self._draw()
+        elif ev.text and not (ev.ctrl or ev.super):
+            self.on_text(ev.text, in_bracketed_paste=in_bracketed_paste)
 
-    def _on_key_prompt(self, ev: Any) -> None:
+    def _on_key_prompt(self, ev: Any, *, in_bracketed_paste: bool = False) -> None:
         if ev.type not in (1, 2) or self._prompt is None:
             return
         if _matches_any(ev, "esc", "ctrl+c"):
@@ -714,12 +831,13 @@ class _StatusHandler(Handler):
             self._prompt.text = str(self._prompt_edit.current_input)
             self._prompt.error = ""
             self._draw()
+        elif ev.text and not (ev.ctrl or ev.super):
+            self.on_text(ev.text, in_bracketed_paste=in_bracketed_paste)
 
     def on_key(self, key_event: Any) -> None:
         self.on_key_event(key_event)
 
     def on_key_event(self, key_event: Any, in_bracketed_paste: bool = False) -> None:
-        del in_bracketed_paste
         if self._closing or self._hiding:
             return
         ev = key_event
@@ -727,10 +845,10 @@ class _StatusHandler(Handler):
             self._on_key_confirm_rm(ev)
             return
         if self.mode == Mode.FILTER:
-            self._on_key_filter(ev)
+            self._on_key_filter(ev, in_bracketed_paste=in_bracketed_paste)
             return
         if self.mode == Mode.PROMPT:
-            self._on_key_prompt(ev)
+            self._on_key_prompt(ev, in_bracketed_paste=in_bracketed_paste)
             return
         if ev.type not in (1, 2):
             return
@@ -813,7 +931,7 @@ class _StatusHandler(Handler):
             other_ic = ICON_TREE if in_agents else ICON_INBOX
             left = [Seg(" ")]
             if in_agents:
-                left.extend([Seg("␣", SUB1, bold=True), Seg(f" {ICON_TERM}  ", OV0)])
+                left.extend([Seg("p", SUB1, bold=True), Seg(f" {ICON_TERM}  ", OV0)])
             else:
                 left.extend([Seg("a", SUB1, bold=True), Seg(f" {ICON_PLUS}  ", OV0)])
             if max_d:
@@ -916,6 +1034,7 @@ class _StatusHandler(Handler):
         if not self._has_snapshot:
             self._rendered_lines = []
             self._action_hits = []
+            self._detail_hits = []
             self._action_y = -1
             self._last_has_details = False
             blank = fit_segs([], inner)
@@ -956,10 +1075,17 @@ class _StatusHandler(Handler):
         cur_entry = cur_row.entry if cur_row is not None else None
         blank_left = fit_segs([], left_w)
         if show_details and details_w > 0:
-            detail_lines, action_hits = render_details(
-                cur_entry, self.snapshot, details_w, max_body, frame=frame
+            detail_lines, action_hits, detail_hits = render_details(
+                cur_entry,
+                self.snapshot,
+                details_w,
+                max_body,
+                frame=frame,
+                hovered_btn=self._hover_btn,
+                hovered_detail=self._hover_detail_key,
             )
             self._action_hits = action_hits
+            self._detail_hits = detail_hits
             self._action_y = 1 + max_body - 1 if action_hits else -1
             sep = style("│", fg=DIVIDER)
             combined = [
@@ -968,6 +1094,7 @@ class _StatusHandler(Handler):
             ]
         else:
             self._action_hits = []
+            self._detail_hits = []
             self._action_y = -1
             combined = [
                 page[i].text if i < len(page) else blank_left for i in range(max_body)

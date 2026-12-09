@@ -59,9 +59,6 @@ MAUVE = "#cba6f7"
 BORDER = SURFACE2
 DIVIDER = SURFACE1
 SEL_BG = SURFACE0
-KEYCAP_BG = SURFACE1
-PRIMARY_BTN_BG = "#223045"
-PRIMARY_KEY_BG = "#2e415e"
 
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
@@ -174,6 +171,14 @@ class ActionBtn(NamedTuple):
     label: str
     color: str
     primary: bool = False
+
+
+class DetailHit(NamedTuple):
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    entry: StatusEntry
 
 
 @dataclass
@@ -452,8 +457,8 @@ def entry_filter_score(
 def action_for_entry(entry: StatusEntry) -> dict[str, Any] | None:
     if entry.window_id is not None:
         return {"action": "focus", "window_id": entry.window_id}
-    if entry.section in ("task", "osc") and entry.hc_id:
-        is_task = entry.section == "task"
+    if entry.section in ("task", "osc", "pane") and entry.hc_id:
+        is_task = entry.section == "task" or entry.kind == "task"
         return {
             "action": "attach",
             "hc_id": entry.hc_id,
