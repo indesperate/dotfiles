@@ -532,10 +532,18 @@ def encode_hub_message(
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool, str | None]:
+def encode_hub_hidden() -> bytes:
+    return b'{"hidden":true}\n'
+
+
+def decode_hub_frame(
+    line: str | bytes,
+) -> tuple[StatusSnapshot | None, bool, str | None, bool]:
     data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     if not isinstance(data, dict):
         raise TypeError("Hub message must be a JSON object.")
+    if data.get("hidden") and "entries" not in data:
+        return None, False, None, True
     snapshot = StatusSnapshot(
         entries=[_status_entry_from_dict(item) for item in (data.get("entries") or ())],
         session_panes={
@@ -546,7 +554,14 @@ def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool, str | N
     )
     raw_view = data.get("view")
     view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
-    return snapshot, bool(data.get("shown", False)), view
+    return snapshot, bool(data.get("shown", False)), view, False
+
+
+def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool, str | None]:
+    snapshot, shown, view, _hidden = decode_hub_frame(line)
+    if snapshot is None:
+        raise ValueError("Expected snapshot hub message, got hidden control frame.")
+    return snapshot, shown, view
 
 
 def _history_lines() -> int:

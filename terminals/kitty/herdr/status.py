@@ -42,7 +42,7 @@ from herdr.common import (
     StatusEntry,
     StatusSnapshot,
     clamp_hub_rows,
-    decode_hub_message,
+    decode_hub_frame,
     encode_hub_action,
     hub_socket_address,
     kitty_remote_action,
@@ -62,6 +62,8 @@ _HUB_STREAM_LIMIT = 4 * 1024 * 1024
 _RECONNECT_INITIAL_SECONDS = 0.02
 _RECONNECT_MAX_SECONDS = 1.0
 _INITIAL_REFRESH_WAIT_SECONDS = 0.12
+_ANIM_INTERVAL_SECONDS = 0.1
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
 _HUB_HIDING_ACTIONS = frozenset(
     {"back", "quit_daemon", "open", "focus", "attach", "new_pane", "run_task"}
@@ -78,13 +80,13 @@ _OSC_STYLE: dict[str, tuple[str, str, bool]] = {
     "blocked": ("\uf071", "yellow", True),
     "error": ("\uea87", "red", True),
     "done": ("\uf00c", "green", True),
-    "working": ("\uf110", "cyan", False),
+    "working": (_SPINNER_FRAMES[0], "cyan", False),
     "seen": ("\uea70", "gray", False),
     "idle": ("·", "gray", False),
 }
 _TASK_STYLE: dict[str, tuple[str, str, bool]] = {
     "failed": ("\uea87", "red", True),
-    "running": ("\uf110", "cyan", False),
+    "running": (_SPINNER_FRAMES[0], "cyan", False),
     "finished": ("\uf00c", "green", False),
 }
 _MACHINE_COLOR: dict[str, tuple[str, bool]] = {
@@ -103,6 +105,30 @@ _ICON_ACTIVITY = "\uf0e7"
 _ICON_TERM = "\ue795"
 _ICON_AGENT = "\U000f06a9"
 _ACTIVE_PANE_OSC_STATES = frozenset({"blocked", "error", "working", "done"})
+
+
+def _spinner(frame: int) -> str:
+    return _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
+
+
+def _pulse_bright(frame: int) -> bool:
+    return (frame % 10) < 7
+
+
+def _osc_style(state: str, *, frame: int = 0) -> tuple[str, str, bool]:
+    if state == "working":
+        return (_spinner(frame), "cyan", False)
+    if state == "blocked":
+        return ("\uf071", "yellow", _pulse_bright(frame))
+    return _OSC_STYLE.get(state, ("·", "gray", False))
+
+
+def _task_style(state: str, *, frame: int = 0) -> tuple[str, str, bool]:
+    if state == "running":
+        return (_spinner(frame), "cyan", False)
+    return _TASK_STYLE.get(state, ("\uf00c", "green", False))
+
+
 _CMD_WRAPPERS = frozenset(
     {"env", "sudo", "doas", "time", "nice", "nohup", "exec", "command"}
 )
@@ -584,7 +610,9 @@ def _render_segments(
     return "".join(out)
 
 
-def _progress_segments(progress: int, color: str) -> list[tuple[str, str, bool]]:
+def _progress_segments(
+    progress: int, color: str, *, frame: int = 0, animate: bool = False
+) -> list[tuple[str, str, bool]]:
     pct = max(0, min(100, progress))
     slots = 5
     scaled = (pct / 100.0) * slots
@@ -594,14 +622,24 @@ def _progress_segments(progress: int, color: str) -> list[tuple[str, str, bool]]
     off = "─" * max(0, slots - full - int(has_half))
     out: list[tuple[str, str, bool]] = [("  ", "", False)]
     if on:
-        out.append((on, color, False))
+        if animate and 0 < pct < 100:
+            hi = (frame // 2) % len(on)
+            if hi > 0:
+                out.append((on[:hi], color, False))
+            out.append((on[hi], color, True))
+            if hi + 1 < len(on):
+                out.append((on[hi + 1 :], color, False))
+        else:
+            out.append((on, color, False))
     if off:
         out.append((off, "gray", False))
     out.append((f" {pct}%", color, False))
     return out
 
 
-def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
+def _render_entry_row(
+    row: _VisibleRow, cols: int, *, selected: bool, frame: int = 0
+) -> str:
     entry = row.entry
 
     if entry.section == "machine":
@@ -611,11 +649,17 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
             (" ", "", False),
             (f"{icon} {entry.title}", color, bold),
         ]
-        msg = entry.msg or (
-            "no sessions" if entry.state == "connected" and not row.has_children else ""
-        )
-        if msg:
-            segs.append(("  " + msg, "gray", False))
+        if entry.state == "connecting":
+            msg = entry.msg or "connecting"
+            segs.append((f"  {_spinner(frame)} {msg}", "cyan", False))
+        else:
+            msg = entry.msg or (
+                "no sessions"
+                if entry.state == "connected" and not row.has_children
+                else ""
+            )
+            if msg:
+                segs.append(("  " + msg, "gray", False))
         return _render_segments(segs, cols, selected=selected)
 
     if entry.section == "session":
@@ -625,7 +669,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         if entry.status_counts:
             segs.append(("  ", "", False))
             for i, (st, cnt) in enumerate(entry.status_counts):
-                s_sym, s_fg, s_bold = _OSC_STYLE.get(st, ("·", "gray", False))
+                s_sym, s_fg, s_bold = _osc_style(st, frame=frame)
                 segs.append((f"{' ' if i else ''}{s_sym}×{cnt}", s_fg, s_bold))
         if entry.title:
             segs.append(("  " + entry.title, "gray", False))
@@ -636,7 +680,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
     if entry.section == "pane":
         prefix_segs: list[tuple[str, str, bool]] = [("     ", "", False)]
         if entry.kind == "task":
-            sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
+            sym, color, bold = _task_style(entry.state, frame=frame)
             prog_icon, prog_color = _program_icon(
                 title=entry.title, fallback=("$", "gray")
             )
@@ -647,7 +691,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         else:
             prog_icon, prog_color = _program_icon(entry.app, entry.title)
             if entry.state in _ACTIVE_PANE_OSC_STATES:
-                sym, s_color, s_bold = _OSC_STYLE[entry.state]
+                sym, s_color, s_bold = _osc_style(entry.state, frame=frame)
                 prefix_segs.append((f"{sym} ", s_color, s_bold))
             prefix_segs.append(
                 (f"{prog_icon} ", prog_color if entry.is_open else "gray", False)
@@ -684,9 +728,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
 
     if entry.section == "osc":
         sym, color, bold = (
-            _OSC_STYLE["seen"]
-            if entry.seen
-            else _OSC_STYLE.get(entry.state, ("·", "gray", False))
+            _OSC_STYLE["seen"] if entry.seen else _osc_style(entry.state, frame=frame)
         )
         indent = (
             "  " * (entry.record_id.count("/") + 1) + "└ " if entry.record_id else ""
@@ -712,7 +754,14 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
             if entry.state == "blocked" and entry.kind:
                 badge_segs.append((f"  ({entry.kind})", "yellow", True))
             elif entry.state in ("working", "blocked") and entry.progress is not None:
-                badge_segs.extend(_progress_segments(entry.progress, color))
+                badge_segs.extend(
+                    _progress_segments(
+                        entry.progress,
+                        color,
+                        frame=frame,
+                        animate=(entry.state == "working"),
+                    )
+                )
         tail_segs = []
         if not entry.record_id:
             if pill := _session_pill(entry.session, is_open=entry.is_open):
@@ -749,7 +798,7 @@ def _render_entry_row(row: _VisibleRow, cols: int, *, selected: bool) -> str:
         segs.extend(tail_segs)
         return _render_segments(segs, cols, selected=selected)
 
-    sym, color, bold = _TASK_STYLE.get(entry.state, ("\uf00c", "green", False))
+    sym, color, bold = _task_style(entry.state, frame=frame)
     prog_icon, prog_color = _program_icon(title=entry.title, fallback=("$", "gray"))
     prefix_segs = [
         ("  ", "", False),
@@ -832,20 +881,31 @@ def _render_view_top_border(
     view: str,
     activity_count: int,
     has_urgent: bool,
+    frame: int = 0,
 ) -> str:
     if view == HUB_VIEW_SESSIONS:
         return _render_top_border(
             inner_cols=inner_cols, label=f"{_ICON_TERM} sessions", color="cyan"
         )
-    label = (
-        f"{_ICON_ACTIVITY} activity · {activity_count}"
-        if activity_count
-        else f"{_ICON_ACTIVITY} activity"
-    )
-    return _render_top_border(
-        inner_cols=inner_cols,
-        label=label,
-        color="yellow" if has_urgent else "cyan",
+    text_part = f"activity · {activity_count}" if activity_count else "activity"
+    if not has_urgent:
+        return _render_top_border(
+            inner_cols=inner_cols, label=f"{_ICON_ACTIVITY} {text_part}", color="cyan"
+        )
+    plain = f" {_ICON_ACTIVITY} {text_part} "
+    if _wcswidth(plain) > max(1, inner_cols - 2):
+        return _render_top_border(
+            inner_cols=inner_cols, label=f"{_ICON_ACTIVITY} {text_part}", color="yellow"
+        )
+    avail = max(0, inner_cols - _wcswidth(plain))
+    left_fill = avail // 2
+    right_fill = avail - left_fill
+    bright = _pulse_bright(frame)
+    return (
+        _styled(f"╭{'─' * left_fill}", dim=True)
+        + _styled(f" {_ICON_ACTIVITY}", fg="yellow", bold=bright, dim=not bright)
+        + _styled(f" {text_part} ", fg="yellow", bold=True)
+        + _styled(f"{'─' * right_fill}╮", dim=True)
     )
 
 
@@ -893,9 +953,11 @@ class _StatusHandler(_BaseHandler):
         self._hiding = False
         self._action_in_flight = False
         self._requested_rows: int | None = None
+        self._anim_frame = 0
         self._reader_task: asyncio.Task[None] | None = None
         self._refresh_task: asyncio.Task[None] | None = None
         self._resize_task: asyncio.Task[None] | None = None
+        self._anim_task: asyncio.Task[None] | None = None
 
         normal_bindings: tuple[tuple[str, tuple[str, ...], Callable[[], None]], ...] = (
             ("?", ("f1", "?"), self._toggle_help),
@@ -941,13 +1003,79 @@ class _StatusHandler(_BaseHandler):
 
     def finalize(self) -> None:
         self._closing = True
-        for attr in ("_refresh_task", "_reader_task", "_resize_task"):
+        for attr in ("_refresh_task", "_reader_task", "_resize_task", "_anim_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
                 setattr(self, attr, None)
         self.cmd.set_cursor_visible(True)
         self.cmd.set_line_wrapping(True)
+
+    @staticmethod
+    def _row_animates(row: _VisibleRow) -> bool:
+        e = row.entry
+        if e.section == "machine":
+            return e.state == "connecting"
+        if e.section == "session":
+            return any(st in ("working", "blocked") for st, _ in e.status_counts)
+        if e.section == "pane":
+            return (e.kind == "task" and e.state == "running") or e.state in (
+                "working",
+                "blocked",
+            )
+        if e.section == "osc":
+            return (not e.seen) and e.state in ("working", "blocked")
+        return e.state == "running"
+
+    def _needs_animation(self) -> bool:
+        if self._closing or self._hiding or self.mode == "help":
+            return False
+        if not self._has_snapshot:
+            return True
+        if self._action_in_flight and self.status_note:
+            return True
+        if self.view == HUB_VIEW_ACTIVITY and self._activity_counts()[1]:
+            return True
+        return any(self._row_animates(r) for r in self.visible_rows)
+
+    def _stop_anim_timer(self) -> None:
+        if self._anim_task is not None:
+            self._anim_task.cancel()
+            self._anim_task = None
+
+    def _sync_anim_timer(self) -> None:
+        if not self._needs_animation():
+            self._stop_anim_timer()
+            return
+        if self._anim_task is not None and not self._anim_task.done():
+            return
+        try:
+            loop = self.asyncio_loop
+        except (AttributeError, RuntimeError):
+            return
+
+        async def _tick() -> None:
+            try:
+                while self._needs_animation():
+                    await asyncio.sleep(_ANIM_INTERVAL_SECONDS)
+                    if not self._needs_animation():
+                        break
+                    self._anim_frame = (self._anim_frame + 1) % 1000
+                    self._draw()
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._anim_task is asyncio.current_task():
+                    self._anim_task = None
+
+        self._anim_task = loop.create_task(_tick())
+
+    def _on_hidden(self) -> None:
+        self._hiding = True
+        self._stop_anim_timer()
+        if self._resize_task is not None:
+            self._resize_task.cancel()
+            self._resize_task = None
 
     def _schedule_initial_refresh(self) -> None:
         if self._has_snapshot or self._closing:
@@ -991,10 +1119,13 @@ class _StatusHandler(_BaseHandler):
                     if not raw_line:
                         break
                     try:
-                        snap, shown, view = decode_hub_message(raw_line)
+                        snap, shown, view, hidden = decode_hub_frame(raw_line)
                     except (TypeError, ValueError, KeyError):
                         continue
-                    self._apply_snapshot(snap, shown=shown, view=view)
+                    if hidden:
+                        self._on_hidden()
+                    elif snap is not None:
+                        self._apply_snapshot(snap, shown=shown, view=view)
             except asyncio.CancelledError:
                 return
             except OSError:
@@ -1121,6 +1252,7 @@ class _StatusHandler(_BaseHandler):
             self.view = target_view
         if shown or view_changed:
             self._hiding = False
+            self._anim_frame = 0
             self._reset_transient_state(clear_filter=True)
             self._requested_rows = None
             self.status_note = ""
@@ -1155,10 +1287,7 @@ class _StatusHandler(_BaseHandler):
                 return
             self._action_in_flight = True
         if action in _HUB_HIDING_ACTIONS:
-            self._hiding = True
-            if self._resize_task is not None:
-                self._resize_task.cancel()
-                self._resize_task = None
+            self._on_hidden()
         if action == "back":
             self._reset_transient_state(clear_filter=True)
         if busy_note:
@@ -1829,7 +1958,16 @@ class _StatusHandler(_BaseHandler):
                 _truncate(f" [/{self.filter_text}] · Esc clear", inner_cols), dim=True
             )
         if self.status_note:
-            return _styled(_truncate(f" {self.status_note}", inner_cols), dim=True)
+            note = (
+                f" {_spinner(self._anim_frame)} {self.status_note}"
+                if self._action_in_flight
+                else f" {self.status_note}"
+            )
+            return _styled(
+                _truncate(note, inner_cols),
+                fg="cyan" if self._action_in_flight else None,
+                dim=not self._action_in_flight,
+            )
         if self.snapshot.error:
             return _styled(
                 _truncate(f" err: {self.snapshot.error}", inner_cols), fg="red"
@@ -1866,6 +2004,7 @@ class _StatusHandler(_BaseHandler):
             self.cmd.clear_screen()
             self.cmd.set_cursor_position(0, 0)
             self.write("\r\n".join(framed[:rows]))
+        self._sync_anim_timer()
 
     def _draw(self) -> None:
         raw_cols = max(4, int(self.screen_size.cols))
@@ -1874,6 +2013,7 @@ class _StatusHandler(_BaseHandler):
         show_footer = self._has_footer()
         chrome = 4 if show_footer else 2
         list_rows = max(1, raw_rows - chrome)
+        frame = self._anim_frame
 
         if self.mode == "help":
             help_rows = (
@@ -1921,7 +2061,12 @@ class _StatusHandler(_BaseHandler):
                 top_border=_render_top_border(
                     inner_cols=inner_cols, label=loading_label
                 ),
-                body=[_styled(_truncate(" Loading…", inner_cols), dim=True)],
+                body=[
+                    _styled(
+                        _truncate(f" {_spinner(frame)} Loading…", inner_cols),
+                        fg="cyan",
+                    )
+                ],
                 cols=raw_cols,
                 rows=raw_rows,
                 list_rows=list_rows,
@@ -1935,6 +2080,7 @@ class _StatusHandler(_BaseHandler):
             view=self.view,
             activity_count=act_count,
             has_urgent=has_urgent,
+            frame=frame,
         )
 
         visible = self.visible_rows
@@ -1983,6 +2129,7 @@ class _StatusHandler(_BaseHandler):
                     visible[item],
                     inner_cols,
                     selected=(item == self.selected_idx),
+                    frame=frame,
                 )
                 for item in display_items[
                     self.scroll_offset : self.scroll_offset + list_rows

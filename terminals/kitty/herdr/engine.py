@@ -34,6 +34,7 @@ from .common import (
     WindowSnap,
     addr_machine,
     clamp_hub_rows,
+    encode_hub_hidden,
     encode_hub_message,
     hc_term_osc_records,
     hub_socket_address,
@@ -531,7 +532,7 @@ class HerdrEngine:
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
         self._window_cwds: dict[int, str] = {}
         self._last_session_os_wid: int | None = None
-        self.hub = hub or HubWindowManager(boss)
+        self.hub = hub or HubWindowManager(boss, on_hidden=self._notify_hub_hidden)
 
         self._seen_turn_ms: dict[str, tuple[int, int]] = {}
         self._window_had_unseen: dict[int, bool] = {}
@@ -2349,6 +2350,18 @@ class HerdrEngine:
                 return False
             self._send_frame_locked(encode_hub_message(snap, shown=True, view=view))
             return True
+
+    def _notify_hub_hidden(self) -> None:
+        if self._shutting_down:
+            return
+        frame = encode_hub_hidden()
+        with self._hub_clients_lock:
+            dead: list[socket.socket] = []
+            for conn in self._hub_clients:
+                if not self._send_to_client(conn, frame):
+                    dead.append(conn)
+            for conn in dead:
+                self._hub_clients.remove(conn)
 
     def schedule_hub_push(self) -> None:
         if self._shutting_down or self._hub_debounce_timer is not None:

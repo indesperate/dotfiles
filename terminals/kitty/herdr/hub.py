@@ -15,7 +15,7 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 def _fdt() -> Any:
@@ -34,8 +34,11 @@ def _float_spec_str(rows: int) -> str:
 class HubWindowManager:
     """Manages native Kitty float-os-window Hub popups."""
 
-    def __init__(self, boss: Any) -> None:
+    def __init__(
+        self, boss: Any, *, on_hidden: Callable[[], None] | None = None
+    ) -> None:
         self.boss = boss
+        self._on_hidden = on_hidden
         self._os_window_views: dict[int, str] = {}
         self._status_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "status.py"
@@ -159,7 +162,7 @@ class HubWindowManager:
         target_view = normalize_hub_view(view)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
-        self.hide_all_floats(except_os_wid=os_wid)
+        self.hide_all_floats(except_os_wid=os_wid, notify=False)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
             was_visible = self.is_float_visible(hub_win)
@@ -209,7 +212,7 @@ class HubWindowManager:
             self.boss.focus_os_window(os_wid)
         return win, True
 
-    def hide_in_os_window(self, os_wid: int) -> bool:
+    def hide_in_os_window(self, os_wid: int, *, notify: bool = True) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is None:
@@ -217,16 +220,33 @@ class HubWindowManager:
         tab, grp = self._float_group(hub_win)
         if tab is None or grp is None or grp.floating is None or grp.floating.hidden:
             return False
-        return bool(tab.set_float_hidden(hub_win, True))
+        hid = bool(tab.set_float_hidden(hub_win, True))
+        if (
+            hid
+            and notify
+            and self._on_hidden is not None
+            and not self.is_any_hub_visible()
+        ):
+            self._on_hidden()
+        return hid
 
-    def hide_all_floats(self, *, except_os_wid: int | None = None) -> bool:
+    def hide_all_floats(
+        self, *, except_os_wid: int | None = None, notify: bool = True
+    ) -> bool:
         hid = False
         for tm in list(self.boss.all_tab_managers):
             os_wid = int(tm.os_window_id)
             if except_os_wid is not None and os_wid == except_os_wid:
                 continue
-            if self.hide_in_os_window(os_wid):
+            if self.hide_in_os_window(os_wid, notify=False):
                 hid = True
+        if (
+            hid
+            and notify
+            and self._on_hidden is not None
+            and not self.is_any_hub_visible()
+        ):
+            self._on_hidden()
         return hid
 
     def focus_session_and_hide_hub(self, target_os_wid: int) -> None:
