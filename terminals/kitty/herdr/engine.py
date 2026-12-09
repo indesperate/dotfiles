@@ -1561,9 +1561,7 @@ class HerdrEngine:
             return HUB_MIN_ROWS
         chrome = 4 if snap.error else 2
         if normalize_hub_view(view) == HUB_VIEW_SESSIONS:
-            items = sum(
-                1 for e in snap.entries if e.section in ("machine", "session")
-            ) + sum(len(panes) for panes in snap.session_panes.values())
+            items = sum(1 for e in snap.entries if e.section in ("machine", "session"))
             return clamp_hub_rows(chrome + max(1, items))
         act_entries = [e for e in snap.entries if e.section in ACTIVITY_SECTIONS]
         groups = 0
