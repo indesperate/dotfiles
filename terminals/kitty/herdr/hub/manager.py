@@ -5,10 +5,10 @@ import os
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from .common import (
+from ..common import (
     HOME,
     HUB_COLUMNS,
-    HUB_VIEW_ACTIVITY,
+    HUB_VIEW_INBOX,
     USER_VAR_HC_HUB,
     clamp_hub_rows,
     normalize_hub_view,
@@ -23,9 +23,8 @@ def _fdt() -> Any:
 
 
 def _float_spec_str(rows: int) -> str:
-    clamped = clamp_hub_rows(rows)
     return (
-        f"size={HUB_COLUMNS}x{clamped} anchor=center opacity=0.95 "
+        f"size={HUB_COLUMNS}x{clamp_hub_rows(rows)} anchor=center opacity=0.95 "
         "border-style=none border-radius=8pt "
         "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
     )
@@ -95,7 +94,10 @@ class HubWindowManager:
         return False
 
     def view_for_os_window(self, os_wid: int) -> str:
-        return self._os_window_views.get(os_wid, HUB_VIEW_ACTIVITY)
+        return self._os_window_views.get(os_wid, HUB_VIEW_INBOX)
+
+    def set_view_for_os_window(self, os_wid: int, view: str) -> None:
+        self._os_window_views[os_wid] = normalize_hub_view(view)
 
     def is_hub_focused_in_tm(self, tm: Any, *, view: str | None = None) -> bool:
         if tm is None:
@@ -118,44 +120,12 @@ class HubWindowManager:
             and tm.active_window is hub_win
         )
 
-    def _resolve_hub_window(self, window_id: int | None) -> Any:
-        if window_id is not None:
-            win = self.boss.window_id_map.get(window_id)
-            return win if self.is_hub_window(win) else None
-        active = self.boss.active_window
-        if self.is_hub_window(active):
-            return active
-        for tm in self.boss.all_tab_managers:
-            if (hub_win := self.find_float_in_tm(tm)) is not None and (
-                self.is_float_visible(hub_win)
-            ):
-                return hub_win
-        return None
-
-    def resize_hub_window(self, rows: int, *, window_id: int | None = None) -> bool:
-        win = self._resolve_hub_window(window_id)
-        if win is None:
-            return False
-        clamped = clamp_hub_rows(rows)
-        tab, grp = self._float_group(win)
-        if tab is None or grp is None or grp.floating is None or grp.floating.hidden:
-            return False
-        new_spec = grp.floating._replace(
-            width=HUB_COLUMNS,
-            width_is_percent=False,
-            height=clamped,
-            height_is_percent=False,
-        )
-        if new_spec == grp.floating:
-            return True
-        return bool(tab.set_float_spec(win, new_spec))
-
     def show_in_tm(
         self,
         tm: Any,
         rows: int,
         *,
-        view: str = HUB_VIEW_ACTIVITY,
+        view: str = HUB_VIEW_INBOX,
         focus_os_window: bool = True,
     ) -> tuple[Any, bool]:
         os_wid = int(tm.os_window_id)
@@ -169,11 +139,10 @@ class HubWindowManager:
             was_focused = self.is_hub_focused_in_tm(tm)
             tab, grp = self._float_group(hub_win)
             if tab is not None and grp is not None and grp.floating is not None:
-                clamped = clamp_hub_rows(rows)
                 new_spec = grp.floating._replace(
                     width=HUB_COLUMNS,
                     width_is_percent=False,
-                    height=clamped,
+                    height=clamp_hub_rows(rows),
                     height_is_percent=False,
                     hidden=False,
                 )

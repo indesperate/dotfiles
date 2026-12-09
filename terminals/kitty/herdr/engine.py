@@ -12,11 +12,11 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
-    ACTIVITY_SECTIONS,
     HOME,
     HUB_MIN_ROWS,
-    HUB_VIEW_ACTIVITY,
-    HUB_VIEW_SESSIONS,
+    HUB_VIEW_INBOX,
+    HUB_VIEW_TREE,
+    INBOX_SECTIONS,
     LABEL_KITTY_SESSION,
     OSC_UNSEEN_STATES,
     RECOVERABLE_ERRORS,
@@ -29,12 +29,14 @@ from .common import (
     SessionSnapshot,
     StatusEntry,
     StatusSnapshot,
+    TabInfo,
     TabSnap,
     WindowSnap,
     addr_machine,
     clamp_hub_rows,
     decode_hub_osc_value,
     encode_hub_hidden_dcs,
+    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     encode_kitty_cmd,
@@ -45,12 +47,12 @@ from .common import (
     make_attach_exec_prefix,
     make_pane_cmd,
     normalize_hub_view,
-    parse_machine_add_spec,
     parse_session_spec,
     random_session_name,
     short_cwd,
     snapshot_layout_payload,
     split_session_display,
+    tab_info_from_snap,
     term_cwd,
     term_is_live_with_pid,
     term_is_restorable,
@@ -77,6 +79,7 @@ _AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _HUB_DEBOUNCE_SECONDS = 0.05
 _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _DROPPED_SESSION_TTL_SECONDS = 60.0
+_DETACHED_SNAPS_TTL_SECONDS = 10.0
 _GIL_PUMP_KICK_SECONDS = 0.005
 _GIL_PUMP_FAST_INTERVAL_SECONDS = 0.02
 _GIL_PUMP_IDLE_INTERVAL_SECONDS = 0.25
@@ -148,20 +151,20 @@ def _osc_record_state(rec: dict[str, Any], *, default: str = "idle") -> str:
     return "seen" if rec.get("seen") else str(rec.get("state") or default)
 
 
-def _osc_bucket(urg: int) -> tuple[int, str]:
+def _osc_bucket(urg: int) -> int:
     if urg >= _OSC_URGENCY["error"]:
-        return 0, "NEEDS ATTENTION"
+        return 0
     if urg == _OSC_URGENCY["working"]:
-        return 1, "WORKING"
-    return 2, "DONE"
+        return 1
+    return 2
 
 
-def _task_bucket(task_state: str) -> tuple[int, int, str]:
-    if task_state == "failed":
-        return 0, 2, "NEEDS ATTENTION"
+def _task_bucket(task_state: str) -> tuple[int, int]:
     if task_state == "running":
-        return 1, 1, "WORKING"
-    return 2, 1, "DONE"
+        return 1, 1
+    if task_state == "failed":
+        return 2, 2
+    return 2, 1
 
 
 def _session_sort_key(session: str) -> tuple[int, str, str]:
@@ -188,13 +191,12 @@ def _build_osc_group(
         ),
         default=0,
     )
-    bucket_ord, bucket_name = _osc_bucket(urg)
+    bucket_ord = _osc_bucket(urg)
     entries = [
         StatusEntry(
             key=f"osc:{key_prefix}:{rid}",
             section="osc",
             state=str(rec.get("state") or "idle"),
-            group=bucket_name,
             kind=str(rec["kind"]) if rec.get("kind") else None,
             progress=int(p) if (p := rec.get("progress")) is not None else None,
             app=str(rec.get("app") or ""),
@@ -240,6 +242,7 @@ def build_status_snapshot(
     hc_listing: dict[str, Any] | None,
     *,
     is_seen: Callable[[dict[str, Any]], bool] | None = None,
+    session_tabs: dict[str, list[TabInfo]] | None = None,
     error: str = "",
 ) -> StatusSnapshot:
     terms_by_addr = listing_terms_by_addr(hc_listing)
@@ -313,7 +316,7 @@ def build_status_snapshot(
         cmd = _format_cmd(term)
         if is_task:
             title = cmd or tab_title or addr
-            b_ord, sub_ord, b_name = _task_bucket(task_state)
+            b_ord, sub_ord = _task_bucket(task_state)
             inbox_groups.append(
                 (
                     b_ord,
@@ -326,7 +329,6 @@ def build_status_snapshot(
                             key=f"task:{addr}",
                             section="task",
                             state=task_state,
-                            group=b_name,
                             title=title,
                             session=session,
                             tab_title=tab_title,
@@ -417,6 +419,7 @@ def build_status_snapshot(
         )
         has_urgent = merged_counts["blocked"] > 0 or merged_counts["error"] > 0
         machine_key, short_name = split_session_display(sname)
+        scwd = _session_cwd(session_panes.get(sname) or ())
         sessions_by_machine.setdefault(machine_key, []).append(
             (
                 (
@@ -431,7 +434,7 @@ def build_status_snapshot(
                     state="open" if is_open else "detached",
                     title="empty" if (not has_tasks and total_live == 0) else "",
                     session=sname,
-                    cwd=_session_cwd(session_panes.get(sname) or ()),
+                    cwd=scwd,
                     status_counts=status_counts,
                     live_count=total_live,
                 ),
@@ -445,7 +448,7 @@ def build_status_snapshot(
             continue
         state = str(m.get("state") or "unreachable")
         why = str(m.get("why") or "")
-        detail = "" if state == "connected" else (f"{state} — {why}" if why else state)
+        detail = "" if state == "connected" else (why or state)
         remote_machines_by_name[name] = StatusEntry(
             key=f"machine:{name}",
             section="machine",
@@ -496,6 +499,7 @@ def build_status_snapshot(
     return StatusSnapshot(
         entries=[*inbox_entries, *tree_entries],
         session_panes=session_panes,
+        session_tabs=dict(session_tabs) if session_tabs else {},
         error=error,
     )
 
@@ -566,6 +570,9 @@ class HerdrEngine:
         self._ready_hub_wids: set[int] = set()
         self._hub_last_snapshot: StatusSnapshot | None = None
         self._hub_immediate_push = False
+        self._detached_snaps_cache: dict[
+            str | None, tuple[float, dict[str, SessionSnapshot]]
+        ] = {}
         self._hub_push_lock = threading.Lock()
         self._hub_push_in_flight = False
         self._hub_push_pending = False
@@ -1555,25 +1562,44 @@ class HerdrEngine:
 
     @staticmethod
     def _estimate_snapshot_rows(
-        snap: StatusSnapshot | None, *, view: str = HUB_VIEW_ACTIVITY
+        snap: StatusSnapshot | None, *, view: str = HUB_VIEW_INBOX
     ) -> int:
         if snap is None:
             return HUB_MIN_ROWS
-        chrome = 4 if snap.error else 2
-        if normalize_hub_view(view) == HUB_VIEW_SESSIONS:
+        if normalize_hub_view(view) == HUB_VIEW_TREE:
             items = sum(1 for e in snap.entries if e.section in ("machine", "session"))
-            return clamp_hub_rows(chrome + max(1, items))
-        act_entries = [e for e in snap.entries if e.section in ACTIVITY_SECTIONS]
-        groups = 0
-        last_group = ""
-        for entry in act_entries:
-            if entry.group and entry.group != last_group:
-                last_group = entry.group
-                groups += 1
-        items = len(act_entries) + groups
-        return clamp_hub_rows(chrome + max(1, items))
+            first_sess = next((e for e in snap.entries if e.section == "session"), None)
+            if first_sess is not None:
+                tabs = snap.session_tabs.get(first_sess.session) or ()
+                peek_h = min(18, 3 + len(tabs) * 5) if tabs else 7
+            else:
+                peek_h = 6
+            return clamp_hub_rows(2 + max(1, items, peek_h))
 
-    def _estimated_hub_rows(self, view: str = HUB_VIEW_ACTIVITY) -> int:
+        needs = 0
+        ambient = 0
+        quiet = 0
+        for e in snap.entries:
+            if e.section not in INBOX_SECTIONS:
+                continue
+            if e.seen:
+                if not e.record_id:
+                    quiet += 1
+            elif (
+                e.section == "osc"
+                and not e.record_id
+                and e.state in ("blocked", "error")
+            ):
+                needs += 1
+            else:
+                ambient += 1
+        body = (
+            needs * 2 + (1 if needs and ambient else 0) + ambient + (1 if quiet else 0)
+        )
+        min_peek = 10 if (needs or ambient) else 4
+        return clamp_hub_rows(2 + max(1, body, min_peek))
+
+    def _estimated_hub_rows(self, view: str = HUB_VIEW_INBOX) -> int:
         with self._hub_state_lock:
             return self._estimate_snapshot_rows(self._hub_last_snapshot, view=view)
 
@@ -2029,18 +2055,6 @@ class HerdrEngine:
             self._window_had_unseen[int(win.id)] = False
             win.program_status_seen_by_user()
 
-    def rename_tab(self, window_id: int, title: str) -> None:
-        cleaned = title.strip()
-        if not cleaned:
-            raise ValueError("Tab title cannot be empty.")
-        win = self.boss.window_id_map.get(window_id)
-        tab = win.tabref() if win is not None else None
-        if win is None or tab is None:
-            raise ValueError("Pane is not open in a Kitty tab.")
-        tab.set_title(cleaned)
-        if (tm := self._window_tm(win)) is not None:
-            self.schedule_autosave(tm, reset=True)
-
     def rename_session(self, old_key: SessionKey, new_name: str) -> SessionKey:
         new_key = SessionKey(old_key.machine, validate_session_name(new_name))
         if new_key == old_key:
@@ -2128,21 +2142,58 @@ class HerdrEngine:
             window_title=f"Run herdr-core command ({key.machine or 'local'})",
         )
 
+    def send_text_to_window(self, window_id: int, text: str) -> None:
+        win = self.boss.window_id_map.get(window_id)
+        if win is None or not hasattr(win, "write_to_child"):
+            raise ValueError("Target pane is not open in Kitty.")
+        win.write_to_child(text)
+
+    def push_hub_peek(
+        self,
+        hub_wid: int,
+        hc_id: str,
+        *,
+        window_id: int | None = None,
+        lines: int = 24,
+    ) -> None:
+        if self._shutting_down or not hc_id:
+            return
+        win = (
+            self.boss.window_id_map.get(window_id)
+            if window_id is not None
+            else self._find_window_by_hc_id(hc_id)
+        )
+        if win is not None and hasattr(win, "as_text"):
+            try:
+                raw = str(win.as_text(as_ansi=False, add_history=False) or "")
+                tail = raw.splitlines()[-max(1, lines) :]
+                self._write_to_hub_window(hub_wid, encode_hub_peek_dcs(hc_id, tail))
+                return
+            except RECOVERABLE_ERRORS:
+                pass
+
+        def _worker() -> None:
+            out_lines: list[str] = []
+            err = ""
+            try:
+                res = self.client.terminal_read(hc_id, lines=lines)
+                raw_text = str((res or {}).get("text") or "")
+                out_lines = raw_text.splitlines()[-max(1, lines) :]
+            except RECOVERABLE_ERRORS as exc:
+                err = str(exc)
+            self._write_to_hub_window(
+                hub_wid, encode_hub_peek_dcs(hc_id, out_lines, error=err)
+            )
+
+        self._hub_push_executor.submit(_worker)
+        self._kick_gil_pump()
+
     def handle_hub_action(self, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         raw_hub_wid = payload.get("hub_window_id")
         hub_wid = int(raw_hub_wid) if raw_hub_wid is not None else None
         if action == "back":
             self.focus_last_session_or_hide_hub(hub_window_id=hub_wid)
-            return
-        if action == "quit_daemon":
-            self.boss.quit()
-            return
-        if action == "refresh":
-            self.push_hub_snapshot()
-            return
-        if action == "resize_hub" and payload.get("rows") is not None:
-            self.hub.resize_hub_window(int(payload["rows"]), window_id=hub_wid)
             return
         if action == "focus" and payload.get("window_id") is not None:
             self.focus_window(int(payload["window_id"]))
@@ -2159,18 +2210,27 @@ class HerdrEngine:
                 cwd=str(payload.get("cwd") or "") or None,
             )
             return
-        if action == "run_task" and payload.get("line"):
+        if action == "rerun_task" and payload.get("line"):
+            if old_hc := str(payload.get("hc_id") or ""):
+                with suppress(*RECOVERABLE_ERRORS):
+                    self.remove_terminal(old_hc)
             raw_sess = str(payload.get("session") or "")
-            raw_wid = payload.get("window_id")
             self.run_task_in_session(
                 str(payload["line"]),
                 key=parse_session_spec(raw_sess) if raw_sess else None,
-                machine=str(payload.get("machine") or "") or None,
-                window_id=int(raw_wid) if raw_wid is not None else None,
                 cwd=str(payload.get("cwd") or "") or None,
-                location=str(payload.get("location") or "tab"),
-                hide_hub=True,
+                location="tab",
+                hide_hub=False,
             )
+            self.push_hub_snapshot()
+            return
+        if (
+            action == "send_text"
+            and payload.get("window_id") is not None
+            and payload.get("text") is not None
+        ):
+            self.send_text_to_window(int(payload["window_id"]), str(payload["text"]))
+            self.schedule_hub_push()
             return
         if action == "attach" and payload.get("hc_id"):
             self.attach_hc(
@@ -2183,7 +2243,9 @@ class HerdrEngine:
             return
 
         if action == "detach" and payload.get("session"):
-            self.detach_session(parse_session_spec(str(payload["session"])))
+            key = parse_session_spec(str(payload["session"]))
+            self._detached_snaps_cache.pop(key.machine, None)
+            self.detach_session(key)
         elif action == "mark_seen" and payload.get("hc_id"):
             raw_wid = payload.get("window_id")
             self.mark_seen_from_hub(
@@ -2195,31 +2257,25 @@ class HerdrEngine:
         elif action == "rm_terminal" and payload.get("hc_id"):
             self.remove_terminal(str(payload["hc_id"]))
         elif action == "rename" and payload.get("session") and payload.get("new_name"):
-            self.rename_session(
-                parse_session_spec(str(payload["session"])),
-                str(payload["new_name"]),
-            )
-        elif (
-            action == "rename_tab"
-            and payload.get("window_id") is not None
-            and payload.get("title")
-        ):
-            self.rename_tab(int(payload["window_id"]), str(payload["title"]))
+            key = parse_session_spec(str(payload["session"]))
+            self._detached_snaps_cache.pop(key.machine, None)
+            self.rename_session(key, str(payload["new_name"]))
         elif action == "rm" and payload.get("session"):
-            self.delete_session(parse_session_spec(str(payload["session"])))
-        elif action == "machine_add" and payload.get("spec"):
-            self.client.machine_add(**parse_machine_add_spec(str(payload["spec"])))
+            key = parse_session_spec(str(payload["session"]))
+            self._detached_snaps_cache.pop(key.machine, None)
+            self.delete_session(key)
         elif action == "machine_connect" and payload.get("machine"):
             self.client.machine_connect(str(payload["machine"]))
-        elif action == "machine_rm" and payload.get("machine"):
-            self.client.machine_rm(str(payload["machine"]))
         else:
             raise ValueError(f"Unsupported hub-action: {action!r}")
         self.push_hub_snapshot()
 
-    def _collect_kitty_windows(self) -> tuple[set[str], dict[str, dict[str, Any]]]:
+    def _collect_kitty_windows(
+        self,
+    ) -> tuple[set[str], dict[str, dict[str, Any]], dict[str, SessionSnapshot]]:
         open_sessions: set[str] = set()
         win_by_hc_id: dict[str, dict[str, Any]] = {}
+        open_snaps: dict[str, SessionSnapshot] = {}
         for tm in self.boss.all_tab_managers:
             if tm in self._detaching_tms:
                 continue
@@ -2242,7 +2298,67 @@ class HerdrEngine:
                         }
             if os_sess:
                 open_sessions.add(os_sess)
-        return open_sessions, win_by_hc_id
+                with suppress(AttributeError, RuntimeError):
+                    open_snaps[os_sess] = self._snapshot_tab_manager(tm)
+        return open_sessions, win_by_hc_id, open_snaps
+
+    def _get_detached_snaps(self, machine: str | None) -> dict[str, SessionSnapshot]:
+        now = time.monotonic()
+        cached = self._detached_snaps_cache.get(machine)
+        if cached is not None and now - cached[0] < _DETACHED_SNAPS_TTL_SECONDS:
+            return cached[1]
+        try:
+            snaps = self.store.get_all_snapshots(on=machine)
+        except RECOVERABLE_ERRORS:
+            snaps = cached[1] if cached is not None else {}
+        self._detached_snaps_cache[machine] = (now, snaps)
+        return snaps
+
+    def _collect_session_tabs(
+        self,
+        open_snaps: dict[str, SessionSnapshot],
+        hc_listing: dict[str, Any] | None,
+    ) -> dict[str, list[TabInfo]]:
+        terms_by_addr = listing_terms_by_addr(hc_listing)
+        restorable_ids = {
+            addr for addr, info in terms_by_addr.items() if term_is_restorable(info)
+        }
+        all_snaps: dict[str, SessionSnapshot] = dict(open_snaps)
+
+        detached_machines: set[str | None] = set()
+        for addr, info in terms_by_addr.items():
+            if not term_is_restorable(info):
+                continue
+            if sname := term_session_name(addr, terms_by_addr):
+                m = addr_machine(addr)
+                disp = SessionKey(m, sname).display
+                if disp not in all_snaps:
+                    detached_machines.add(m)
+
+        machine_states = listing_machine_states(hc_listing)
+        for m in detached_machines:
+            if m is not None and machine_states.get(m, "connected") != "connected":
+                continue
+            for name, snap in self._get_detached_snaps(m).items():
+                disp = SessionKey(m, name).display
+                if disp not in all_snaps:
+                    all_snaps[disp] = snap
+
+        result: dict[str, list[TabInfo]] = {}
+        for sname, snap in all_snaps.items():
+            active_idx = int(snap.get("active_tab_index") or 0)
+            tabs: list[TabInfo] = []
+            for idx, tab_snap in enumerate(snap.get("tabs") or ()):
+                tab_info = tab_info_from_snap(
+                    tab_snap,
+                    active=(idx == active_idx),
+                    live_hc_ids=restorable_ids if restorable_ids else None,
+                )
+                if tab_info is not None:
+                    tabs.append(tab_info)
+            if tabs:
+                result[sname] = tabs
+        return result
 
     def _build_snapshot_from_listing(
         self,
@@ -2250,6 +2366,7 @@ class HerdrEngine:
         win_by_hc_id: dict[str, dict[str, Any]],
         hc_listing: dict[str, Any] | None,
         *,
+        open_snaps: dict[str, SessionSnapshot] | None = None,
         error: str = "",
     ) -> StatusSnapshot:
         for addr, term in listing_terms_by_addr(hc_listing).items():
@@ -2263,11 +2380,13 @@ class HerdrEngine:
                 if not self._window_had_unseen.get(wid, False):
                     self._advance_seen(addr, token)
                 self._sync_seen_addrs.discard(addr)
+        session_tabs = self._collect_session_tabs(open_snaps or {}, hc_listing)
         return build_status_snapshot(
             open_sessions,
             win_by_hc_id,
             hc_listing,
             is_seen=self.is_terminal_seen,
+            session_tabs=session_tabs,
             error=error,
         )
 
@@ -2391,15 +2510,9 @@ class HerdrEngine:
         if action == "interrupt" and payload.get("hc_id"):
             hc_id = str(payload["hc_id"])
             return lambda: self.client.terminal_interrupt(hc_id)
-        if action == "machine_add" and payload.get("spec"):
-            parsed = parse_machine_add_spec(str(payload["spec"]))
-            return lambda: self.client.machine_add(**parsed)
         if action == "machine_connect" and payload.get("machine"):
             machine = str(payload["machine"])
             return lambda: self.client.machine_connect(machine)
-        if action == "machine_rm" and payload.get("machine"):
-            machine = str(payload["machine"])
-            return lambda: self.client.machine_rm(machine)
         return None
 
     def _handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:
@@ -2408,6 +2521,20 @@ class HerdrEngine:
             self._on_hub_ready(hub_win)
             return
         hub_wid = int(hub_win.id)
+        if action == "peek" and payload.get("hc_id"):
+            raw_wid = payload.get("window_id")
+            self.push_hub_peek(
+                hub_wid,
+                str(payload["hc_id"]),
+                window_id=int(raw_wid) if raw_wid is not None else None,
+                lines=int(payload.get("lines") or 24),
+            )
+            return
+        if action == "set_view" and payload.get("view"):
+            self.hub.set_view_for_os_window(
+                int(hub_win.os_window_id), str(payload["view"])
+            )
+            return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
         try:
@@ -2464,11 +2591,12 @@ class HerdrEngine:
         if self._shutting_down:
             return
         self._last_hub_push_at = time.monotonic()
-        open_sessions, win_by_hc_id = self._collect_kitty_windows()
+        open_sessions, win_by_hc_id, open_snaps = self._collect_kitty_windows()
         if sync:
             self._fetch_and_broadcast(
                 open_sessions,
                 win_by_hc_id,
+                open_snaps,
                 shown=shown,
                 view=view,
                 target_wid=target_wid,
@@ -2498,6 +2626,7 @@ class HerdrEngine:
             self._hub_push_worker,
             open_sessions,
             win_by_hc_id,
+            open_snaps,
             use_shown,
             use_view,
             use_target_wid,
@@ -2508,6 +2637,7 @@ class HerdrEngine:
         self,
         open_sessions: set[str],
         win_by_hc_id: dict[str, dict[str, Any]],
+        open_snaps: dict[str, SessionSnapshot],
         *,
         shown: bool,
         view: str | None = None,
@@ -2520,7 +2650,11 @@ class HerdrEngine:
         except RECOVERABLE_ERRORS as exc:
             err = f"hc: {exc}"
         snap = self._build_snapshot_from_listing(
-            open_sessions, win_by_hc_id, hc_listing, error=err
+            open_sessions,
+            win_by_hc_id,
+            hc_listing,
+            open_snaps=open_snaps,
+            error=err,
         )
         self._broadcast_snapshot(snap, shown=shown, view=view, target_wid=target_wid)
 
@@ -2528,6 +2662,7 @@ class HerdrEngine:
         self,
         open_sessions: set[str],
         win_by_hc_id: dict[str, dict[str, Any]],
+        open_snaps: dict[str, SessionSnapshot],
         shown: bool,
         view: str | None,
         target_wid: int | None,
@@ -2536,6 +2671,7 @@ class HerdrEngine:
             self._fetch_and_broadcast(
                 open_sessions,
                 win_by_hc_id,
+                open_snaps,
                 shown=shown,
                 view=view,
                 target_wid=target_wid,

@@ -5,9 +5,9 @@ import importlib
 import json
 import os
 import secrets
-import shlex
 import subprocess
 from contextlib import suppress
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
 
 if TYPE_CHECKING:
@@ -15,12 +15,15 @@ if TYPE_CHECKING:
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
-HUB_COLUMNS = 72
-HUB_MIN_ROWS = 3
+HUB_LEFT_PEEK_COLS = 54
+HUB_PEEK_COLS = 50
+HUB_COLUMNS = 1 + HUB_LEFT_PEEK_COLS + 1 + HUB_PEEK_COLS + 1
+HUB_MIN_ROWS = 4
 HUB_MAX_ROWS = 36
-HUB_VIEW_ACTIVITY = "activity"
-HUB_VIEW_SESSIONS = "sessions"
-HUB_VIEWS = frozenset({HUB_VIEW_ACTIVITY, HUB_VIEW_SESSIONS})
+HUB_VIEW_INBOX = "inbox"
+HUB_VIEW_TREE = "tree"
+HUB_VIEWS = frozenset({HUB_VIEW_INBOX, HUB_VIEW_TREE})
+
 _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_ACTION = "hc_act"
@@ -39,7 +42,7 @@ RECOVERABLE_ERRORS = (
 
 OSC_UNSEEN_STATES = frozenset({"done", "error"})
 OSC_URGENT_STATES = frozenset({"blocked", "error"})
-ACTIVITY_SECTIONS = frozenset({"osc", "task"})
+INBOX_SECTIONS = frozenset({"osc", "task"})
 WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
 WRAPPER_TITLES = WRAPPER_BIN_NAMES | {"sh"}
 SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
@@ -111,11 +114,20 @@ class SessionSnapshot(TypedDict):
     updated_ms: NotRequired[int]
 
 
+class TabInfo(NamedTuple):
+    title: str
+    layout: str
+    active: bool = False
+    panes: tuple[str, ...] = ()
+    active_hc_id: str = ""
+    # Recursive split tree: {"h": bool, "bias": float, "one": node, "two": node} or hc_id str.
+    splits: Any = None
+
+
 class StatusEntry(NamedTuple):
     key: str
     section: str  # "osc" | "task" | "machine" | "session" | "pane"
     state: str
-    group: str = ""  # "NEEDS ATTENTION" | "WORKING" | "DONE" | "MACHINES" | ""
     kind: str | None = None
     progress: int | None = None
     app: str = ""
@@ -137,9 +149,11 @@ class StatusEntry(NamedTuple):
         return self.window_id is not None
 
 
-class StatusSnapshot(NamedTuple):
+@dataclass(frozen=True)
+class StatusSnapshot:
     entries: list[StatusEntry]
     session_panes: dict[str, list[StatusEntry]]
+    session_tabs: dict[str, list[TabInfo]] = field(default_factory=dict)
     error: str = ""
 
 
@@ -183,71 +197,6 @@ def parse_session_spec(raw: str) -> SessionKey:
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
         ) from exc
     return SessionKey(machine, name)
-
-
-def parse_machine_add_spec(raw: str) -> dict[str, Any]:
-    tokens = shlex.split(raw.strip())
-    if not tokens:
-        raise ValueError(
-            "Enter an SSH target (e.g. user@host) or --name <name> --via <cmd>."
-        )
-    opts: dict[str, str] = {}
-    temporary = False
-    pos: list[str] = []
-    it = iter(tokens)
-    for tok in it:
-        if tok in ("--temp", "--temporary"):
-            temporary = True
-        elif tok.startswith("-"):
-            key, has_eq, val = tok.partition("=")
-            dest = {
-                "--name": "name",
-                "-n": "name",
-                "--via": "via",
-                "--session": "session",
-            }.get(key)
-            if dest is None:
-                raise ValueError(f"Unknown option {tok!r}.")
-            if not has_eq:
-                nxt = next(it, None)
-                if nxt is None:
-                    raise ValueError(f"Missing value after {key}.")
-                val = nxt
-            opts[dest] = val
-        else:
-            pos.append(tok)
-
-    name, via, session = opts.get("name"), opts.get("via"), opts.get("session")
-    target: str | None = None
-    if len(pos) == 1:
-        target = pos[0]
-    elif len(pos) == 2 and not name and not via:
-        name, target = pos
-    elif pos:
-        raise ValueError(
-            "Expected <target>, <name> <target>, or --name <name> --via <cmd>."
-        )
-    if target and via:
-        raise ValueError("Specify either an SSH target or --via, not both.")
-    if not target and not via:
-        raise ValueError(
-            "Enter an SSH target (e.g. user@host) or --name <name> --via <cmd>."
-        )
-    if via and not name:
-        raise ValueError("--via requires --name <name>.")
-    if name is not None:
-        name = name.strip()
-        if not name or name == "local" or any(ch in name for ch in ":/ \t\n\r"):
-            raise ValueError(
-                f"Invalid machine name {name!r}: cannot be 'local', empty, or contain ':', '/', or spaces."
-            )
-    return {
-        "target": target,
-        "via": via,
-        "name": name,
-        "session": session,
-        "temporary": temporary,
-    }
 
 
 _CWD_MAX_LEN = 22
@@ -486,6 +435,102 @@ def _opt_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
 
+def _tab_info_to_dict(tab: TabInfo) -> dict[str, Any]:
+    return {
+        "title": tab.title,
+        "layout": tab.layout,
+        "active": tab.active,
+        "panes": list(tab.panes),
+        "active_hc_id": tab.active_hc_id,
+        "splits": tab.splits,
+    }
+
+
+def _tab_info_from_dict(raw: dict[str, Any]) -> TabInfo:
+    return TabInfo(
+        title=str(raw.get("title") or ""),
+        layout=str(raw.get("layout") or "splits"),
+        active=bool(raw.get("active", False)),
+        panes=tuple(str(p) for p in (raw.get("panes") or ()) if p),
+        active_hc_id=str(raw.get("active_hc_id") or ""),
+        splits=raw.get("splits"),
+    )
+
+
+def _rewrite_split_node(node: Any, id_to_hc: dict[int, str]) -> Any:
+    if isinstance(node, int):
+        return id_to_hc.get(node)
+    if not isinstance(node, dict):
+        return None
+    one = _rewrite_split_node(node.get("one"), id_to_hc)
+    two = _rewrite_split_node(node.get("two"), id_to_hc)
+    if one is None:
+        return two
+    if two is None:
+        return one
+    return {
+        "h": bool(node.get("horizontal", True)),
+        "bias": float(node.get("bias", 0.5)),
+        "one": one,
+        "two": two,
+    }
+
+
+def tab_info_from_snap(
+    tab_snap: TabSnap,
+    *,
+    active: bool = False,
+    live_hc_ids: set[str] | None = None,
+) -> TabInfo | None:
+    windows = [
+        w
+        for w in tab_snap.get("windows") or ()
+        if w.get("hc_id") and (live_hc_ids is None or w["hc_id"] in live_hc_ids)
+    ]
+    if not windows:
+        return None
+    panes = tuple(str(w["hc_id"]) for w in windows)
+    active_hc = str(tab_snap.get("active_hc_id") or "")
+    if active_hc not in panes:
+        active_hc = panes[0]
+
+    layout = str(tab_snap.get("layout") or "splits")
+    splits: Any = None
+    lstate = tab_snap.get("layout_state")
+    if isinstance(lstate, dict):
+        pairs = lstate.get("pairs")
+        if pairs is None and isinstance(lstate.get("other_layouts"), dict):
+            sp_state = lstate["other_layouts"].get("splits")
+            if isinstance(sp_state, dict):
+                pairs = sp_state.get("pairs")
+        if isinstance(pairs, dict):
+            wid_to_hc = {
+                int(w["kitty_window_id"]): str(w["hc_id"])
+                for w in windows
+                if w.get("kitty_window_id")
+            }
+            id_to_hc = dict(wid_to_hc)
+            all_wins = lstate.get("all_windows")
+            if isinstance(all_wins, dict):
+                for grp in all_wins.get("window_groups") or ():
+                    if not isinstance(grp, dict) or grp.get("id") is None:
+                        continue
+                    for wid in grp.get("window_ids") or ():
+                        if (hc := wid_to_hc.get(int(wid))) is not None:
+                            id_to_hc[int(grp["id"])] = hc
+                            break
+            splits = _rewrite_split_node(pairs, id_to_hc)
+
+    return TabInfo(
+        title=str(tab_snap.get("title") or ""),
+        layout=layout,
+        active=active,
+        panes=panes,
+        active_hc_id=active_hc,
+        splits=splits,
+    )
+
+
 def _status_entry_to_dict(entry: StatusEntry) -> dict[str, Any]:
     data = entry._asdict()
     data["status_counts"] = [[st, cnt] for st, cnt in entry.status_counts]
@@ -498,7 +543,6 @@ def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
         key=str(raw["key"]),
         section=str(raw["section"]),
         state=str(raw["state"]),
-        group=str(raw.get("group") or ""),
         kind=str(raw_kind) if raw_kind is not None else None,
         progress=_opt_int(raw.get("progress")),
         app=str(raw.get("app") or ""),
@@ -522,7 +566,7 @@ def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
 
 
 def normalize_hub_view(raw: str | None) -> str:
-    return HUB_VIEW_SESSIONS if raw == HUB_VIEW_SESSIONS else HUB_VIEW_ACTIVITY
+    return HUB_VIEW_TREE if raw == HUB_VIEW_TREE else HUB_VIEW_INBOX
 
 
 def encode_hub_snapshot_dcs(
@@ -538,12 +582,32 @@ def encode_hub_snapshot_dcs(
             sname: [_status_entry_to_dict(p) for p in panes]
             for sname, panes in snapshot.session_panes.items()
         },
+        "session_tabs": {
+            sname: [_tab_info_to_dict(t) for t in tabs]
+            for sname, tabs in snapshot.session_tabs.items()
+        },
         "error": snapshot.error,
         "shown": shown,
     }
     if view is not None:
         payload["view"] = normalize_hub_view(view)
     return encode_hub_dcs(payload)
+
+
+def encode_hub_peek_dcs(
+    hc_id: str,
+    lines: Sequence[str],
+    *,
+    error: str = "",
+) -> bytes:
+    return encode_hub_dcs(
+        {
+            "herdr": "peek",
+            "hc_id": hc_id,
+            "lines": list(lines),
+            "error": error,
+        }
+    )
 
 
 def encode_hub_hidden_dcs() -> bytes:
@@ -566,11 +630,21 @@ def decode_hub_snapshot(
             str(sname): [_status_entry_from_dict(p) for p in panes]
             for sname, panes in (data.get("session_panes") or {}).items()
         },
+        session_tabs={
+            str(sname): [_tab_info_from_dict(t) for t in tabs]
+            for sname, tabs in (data.get("session_tabs") or {}).items()
+        },
         error=str(data.get("error") or ""),
     )
     raw_view = data.get("view")
     view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
     return snapshot, bool(data.get("shown", False)), view
+
+
+def decode_hub_peek(data: dict[str, Any]) -> tuple[str, list[str], str]:
+    hc_id = str(data.get("hc_id") or "")
+    lines = [str(line) for line in (data.get("lines") or ())]
+    return hc_id, lines, str(data.get("error") or "")
 
 
 def _history_lines() -> int:

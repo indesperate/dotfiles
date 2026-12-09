@@ -29,7 +29,9 @@ from .common import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
+_READ_ONLY_METHODS = frozenset(
+    {"terminal.list", "terminal.get", "terminal.read", "doc.get"}
+)
 _RECENT_RESTART_TTL_SECONDS = 5.0
 _BACKOFF_INITIAL_SECONDS = 0.5
 _BACKOFF_MAX_SECONDS = 5.0
@@ -327,6 +329,22 @@ class HerdrClient:
             if err.kind not in ("not_found", "live"):
                 raise
 
+    def terminal_read(
+        self,
+        terminal: str,
+        *,
+        lines: int = 24,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        return (
+            self.call(
+                "terminal.read",
+                {"terminal": terminal, "lines": max(0, int(lines))},
+                timeout=timeout,
+            )
+            or {}
+        )
+
     def terminal_interrupt(
         self, terminal: str, *, timeout: float = 0.5
     ) -> dict[str, Any]:
@@ -339,35 +357,8 @@ class HerdrClient:
             or {}
         )
 
-    def machine_add(
-        self,
-        *,
-        target: str | None = None,
-        via: str | None = None,
-        name: str | None = None,
-        session: str | None = None,
-        temporary: bool = False,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {
-            "temporary": bool(temporary),
-            **{
-                k: v
-                for k, v in (
-                    ("target", target),
-                    ("via", via),
-                    ("name", name),
-                    ("session", session),
-                )
-                if v
-            },
-        }
-        return self.call("machine.add", params, timeout=15.0) or {}
-
     def machine_connect(self, machine: str) -> dict[str, Any]:
         return self.call("machine.connect", {"machine": machine}) or {}
-
-    def machine_rm(self, machine: str) -> None:
-        self.call("machine.rm", {"machine": machine})
 
     def doc_get(self, name: str, *, on: str | None = None) -> dict[str, Any]:
         return self.call("doc.get", {"name": name, "on": on})
