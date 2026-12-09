@@ -12,7 +12,6 @@ from .common import (
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
     SessionKey,
-    decode_hub_action,
     log_kitty_error,
     make_attach_exec_prefix,
     parse_session_spec,
@@ -133,12 +132,6 @@ def handle_result(
     cmd = cmd_args[0] if cmd_args else ""
     engine = get_engine(boss)
 
-    if cmd == "hub-action":
-        if len(cmd_args) < 2:
-            raise ValueError("Missing hub-action payload.")
-        engine.handle_hub_action(decode_hub_action(cmd_args[1]))
-        return
-
     if cmd == "engine-tick":
         try:
             engine.engine_tick()
@@ -164,7 +157,7 @@ def handle_result(
         else:
             boss.show_error(
                 "launch_wrapper.py",
-                "Expected command: hub, hub-toggle, run, engine-tick, or hub-action.",
+                "Expected command: hub, hub-toggle, run, or engine-tick.",
             )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))
@@ -184,6 +177,10 @@ def on_tab_bar_dirty(boss: Any, window: Any, data: dict[str, Any]) -> None:
 
 def on_focus_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_focus_change(window, data)
+
+
+def on_set_user_var(boss: Any, window: Any, data: dict[str, Any]) -> None:
+    get_engine(boss).on_set_user_var(window, data)
 
 
 def on_cwd_change(boss: Any, window: Any, data: dict[str, Any]) -> None:

@@ -33,6 +33,7 @@ _register_herdr_package()
 
 from herdr.common import (
     ACTIVITY_SECTIONS,
+    HUB_COLUMNS,
     HUB_MIN_ROWS,
     HUB_VIEW_ACTIVITY,
     HUB_VIEW_SESSIONS,
@@ -42,10 +43,9 @@ from herdr.common import (
     StatusEntry,
     StatusSnapshot,
     clamp_hub_rows,
-    decode_hub_frame,
-    encode_hub_action,
-    hub_socket_address,
-    kitty_remote_action,
+    decode_hub_snapshot,
+    encode_hub_osc,
+    encode_kitty_cmd,
     normalize_hub_view,
     parse_machine_add_spec,
     parse_session_spec,
@@ -58,16 +58,10 @@ from herdr.common import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-_HUB_STREAM_LIMIT = 4 * 1024 * 1024
-_RECONNECT_INITIAL_SECONDS = 0.02
-_RECONNECT_MAX_SECONDS = 1.0
-_INITIAL_REFRESH_WAIT_SECONDS = 0.12
 _ANIM_INTERVAL_SECONDS = 0.1
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _URGENT_ACTIONS = frozenset({"back", "quit_daemon"})
-_HUB_HIDING_ACTIONS = frozenset(
-    {"back", "quit_daemon", "open", "focus", "attach", "new_pane", "run_task"}
-)
+_IMMEDIATE_HIDE_ACTIONS = frozenset({"back", "focus", "quit_daemon"})
 _NORMAL_MOVE_DELTAS: dict[str, int] = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
 _KEY_MOVE_DELTAS: tuple[tuple[tuple[str, ...], int], ...] = (
     (("down", "j"), 1),
@@ -537,26 +531,6 @@ def _build_visible_rows(
     return rows
 
 
-def _dispatch_hub_action(payload: dict[str, Any]) -> str | None:
-    listen_on = os.environ.get("KITTY_LISTEN_ON", "")
-    if not listen_on:
-        return "KITTY_LISTEN_ON is not set (enable listen_on in kitty.conf)"
-    try:
-        resp = kitty_remote_action(
-            listen_on,
-            f"kitten launch_wrapper.py hub-action {encode_hub_action(payload)}",
-            no_response=False,
-            timeout=20.0,
-        )
-    except ImportError as exc:
-        return f"kitty.remote_control unavailable: {exc}"
-    except (*RECOVERABLE_ERRORS, EOFError) as exc:
-        return str(exc)
-    if isinstance(resp, dict) and not resp.get("ok", True):
-        return str(resp.get("error") or "hub action failed")
-    return None
-
-
 def _action_for_entry(entry: StatusEntry) -> dict[str, Any] | None:
     if entry.window_id is not None:
         return {"action": "focus", "window_id": entry.window_id}
@@ -925,13 +899,11 @@ class _StatusHandler(_BaseHandler):
     def __init__(
         self,
         *,
-        socket_addr: str | None = None,
         dispatcher: Callable[[dict[str, Any]], str | None] | None = None,
         window_id: int | None = None,
         view: str = HUB_VIEW_ACTIVITY,
     ) -> None:
-        self._socket_addr = socket_addr
-        self._dispatcher = dispatcher or _dispatch_hub_action
+        self._dispatcher = dispatcher
         if window_id is not None:
             self._window_id: int | None = window_id
         else:
@@ -952,10 +924,10 @@ class _StatusHandler(_BaseHandler):
         self._has_snapshot = False
         self._hiding = False
         self._action_in_flight = False
+        self._next_req_id = 0
+        self._pending_action: tuple[int, str, bool] | None = None
         self._requested_rows: int | None = None
         self._anim_frame = 0
-        self._reader_task: asyncio.Task[None] | None = None
-        self._refresh_task: asyncio.Task[None] | None = None
         self._resize_task: asyncio.Task[None] | None = None
         self._anim_task: asyncio.Task[None] | None = None
 
@@ -987,23 +959,15 @@ class _StatusHandler(_BaseHandler):
         self.status_note = msg
         self._draw()
 
-    def _resolve_socket_addr(self) -> str:
-        if self._socket_addr is not None:
-            return self._socket_addr
-        raw_pid = os.environ.get("KITTY_PID", "")
-        if not raw_pid.isdigit():
-            raise RuntimeError("KITTY_PID is not set")
-        return hub_socket_address(int(raw_pid))
-
     def initialize(self) -> None:
         self.cmd.set_cursor_visible(False)
         self.cmd.set_line_wrapping(False)
-        self._reader_task = self.asyncio_loop.create_task(self._socket_reader_loop())
         self._draw()
+        self._write_pty_raw(encode_hub_osc({"action": "ready"}))
 
     def finalize(self) -> None:
         self._closing = True
-        for attr in ("_refresh_task", "_reader_task", "_resize_task", "_anim_task"):
+        for attr in ("_resize_task", "_anim_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -1077,65 +1041,31 @@ class _StatusHandler(_BaseHandler):
             self._resize_task.cancel()
             self._resize_task = None
 
-    def _schedule_initial_refresh(self) -> None:
-        if self._has_snapshot or self._closing:
+    def on_kitty_cmd_response(self, response: dict[str, Any]) -> None:
+        if self._closing or not isinstance(response, dict):
             return
-        if self._refresh_task is not None and not self._refresh_task.done():
+        kind = response.get("herdr")
+        if kind == "hidden":
+            self._on_hidden()
             return
-
-        async def _kick() -> None:
-            await asyncio.sleep(_INITIAL_REFRESH_WAIT_SECONDS)
-            if self._has_snapshot or self._closing:
-                return
+        if kind == "snapshot":
             try:
-                err = await self.asyncio_loop.run_in_executor(
-                    None, self._dispatcher, {"action": "refresh"}
-                )
-            except RECOVERABLE_ERRORS as exc:
-                err = str(exc)
-            if err and not self._has_snapshot and not self._closing:
-                self._note(err)
-
-        self._refresh_task = self.asyncio_loop.create_task(_kick())
-
-    async def _socket_reader_loop(self) -> None:
-        try:
-            addr = self._resolve_socket_addr()
-        except RuntimeError as exc:
-            self._note(str(exc))
-            return
-
-        backoff = _RECONNECT_INITIAL_SECONDS
-        while not self._closing:
-            writer: asyncio.StreamWriter | None = None
-            try:
-                reader, writer = await asyncio.open_unix_connection(
-                    addr, limit=_HUB_STREAM_LIMIT
-                )
-                backoff = _RECONNECT_INITIAL_SECONDS
-                self._schedule_initial_refresh()
-                while not self._closing:
-                    raw_line = await reader.readline()
-                    if not raw_line:
-                        break
-                    try:
-                        snap, shown, view, hidden = decode_hub_frame(raw_line)
-                    except (TypeError, ValueError, KeyError):
-                        continue
-                    if hidden:
-                        self._on_hidden()
-                    elif snap is not None:
-                        self._apply_snapshot(snap, shown=shown, view=view)
-            except asyncio.CancelledError:
+                snap, shown, view = decode_hub_snapshot(response)
+            except (TypeError, ValueError, KeyError):
                 return
-            except OSError:
-                await asyncio.sleep(backoff)
-                backoff = min(_RECONNECT_MAX_SECONDS, backoff * 2.0)
-            finally:
-                if writer is not None:
-                    writer.close()
-                    with suppress(OSError):
-                        await writer.wait_closed()
+            self._apply_snapshot(snap, shown=shown, view=view)
+            return
+        if kind == "reply":
+            pending = self._pending_action
+            if pending is None:
+                return
+            req_id, ok_note, track_busy = pending
+            if response.get("id") != req_id:
+                return
+            self._pending_action = None
+            raw_err = response.get("error")
+            err = str(raw_err) if raw_err else None
+            self._finish_action(err, ok_note=ok_note, track_busy=track_busy)
 
     def _activity_counts(self) -> tuple[int, bool]:
         total = 0
@@ -1203,6 +1133,41 @@ class _StatusHandler(_BaseHandler):
             return payload
         return {**payload, "hub_window_id": self._window_id}
 
+    def _write_pty_raw(self, data: bytes) -> bool:
+        if self._dispatcher is not None:
+            return False
+        if self.__dict__.get("write") is None and not hasattr(self, "_schedule_write"):
+            return False
+        write_fn = getattr(self, "write", None)
+        if not callable(write_fn):
+            return False
+        write_fn(data)
+        return True
+
+    def _write_pty_cmds(self, *commands: tuple[str, dict[str, Any]]) -> bool:
+        return self._write_pty_raw(
+            b"".join(
+                encode_kitty_cmd(name, payload, no_response=True)
+                for name, payload in commands
+            )
+        )
+
+    def _try_pty_action(self, payload: dict[str, Any]) -> bool:
+        action = payload.get("action")
+        if action == "back":
+            return self._write_pty_cmds(
+                ("set-float-spec", {"settings": ["hidden=yes"], "self": True})
+            )
+        if action == "focus" and payload.get("window_id") is not None:
+            wid = int(payload["window_id"])
+            return self._write_pty_cmds(
+                ("set-float-spec", {"settings": ["hidden=yes"], "self": True}),
+                ("focus-window", {"match": f"id:{wid}"}),
+            )
+        if action == "quit_daemon":
+            return self._write_pty_cmds(("action", {"action": "quit"}))
+        return False
+
     def _sync_hub_height(self, desired_rows: int) -> None:
         clamped = clamp_hub_rows(desired_rows)
         if (
@@ -1218,16 +1183,27 @@ class _StatusHandler(_BaseHandler):
         self._requested_rows = clamped
         if self._resize_task is not None and not self._resize_task.done():
             self._resize_task.cancel()
+            self._resize_task = None
+        if self._write_pty_cmds(
+            (
+                "set-float-spec",
+                {"settings": [f"size={HUB_COLUMNS}x{clamped}"], "self": True},
+            )
+        ):
+            return
+        if self._dispatcher is None:
+            return
         try:
             loop = self.asyncio_loop
         except (AttributeError, RuntimeError):
             return
 
         payload = self._with_hub_window_id({"action": "resize_hub", "rows": clamped})
+        dispatcher = self._dispatcher
 
         async def _send() -> None:
             with suppress(asyncio.CancelledError, *RECOVERABLE_ERRORS):
-                await loop.run_in_executor(None, self._dispatcher, payload)
+                await loop.run_in_executor(None, dispatcher, payload)
 
         self._resize_task = loop.create_task(_send())
 
@@ -1241,9 +1217,6 @@ class _StatusHandler(_BaseHandler):
         if self._closing:
             return
         self._has_snapshot = True
-        if self._refresh_task is not None:
-            self._refresh_task.cancel()
-            self._refresh_task = None
         self.snapshot = snap
         view_changed = False
         if view is not None:
@@ -1255,20 +1228,23 @@ class _StatusHandler(_BaseHandler):
             self._anim_frame = 0
             self._reset_transient_state(clear_filter=True)
             self._requested_rows = None
-            self.status_note = ""
+            if not self._action_in_flight:
+                self.status_note = ""
             self.selected_idx = 0
             self.scroll_offset = 0
         self._rebuild_visible()
-        self._draw()
+        if not self._hiding:
+            self._draw()
 
     def _finish_action(
         self, err: str | None, *, ok_note: str, track_busy: bool = True
     ) -> None:
         if track_busy:
             self._action_in_flight = False
-        if err:
-            self._hiding = False
         if self._closing:
+            return
+        if self._hiding:
+            self.status_note = err or ""
             return
         if err or ok_note or track_busy:
             self._note(err or ok_note)
@@ -1282,24 +1258,43 @@ class _StatusHandler(_BaseHandler):
     ) -> None:
         action = payload.get("action")
         is_urgent = action in _URGENT_ACTIONS
-        if not is_urgent:
-            if self._action_in_flight:
-                return
-            self._action_in_flight = True
-        if action in _HUB_HIDING_ACTIONS:
+        if not is_urgent and self._action_in_flight:
+            return
+        if action in _IMMEDIATE_HIDE_ACTIONS:
             self._on_hidden()
         if action == "back":
             self._reset_transient_state(clear_filter=True)
+            self.status_note = ""
+        if self._try_pty_action(payload):
+            return
+        if not is_urgent:
+            self._action_in_flight = True
         if busy_note:
             self._note(busy_note)
+
+        if self._dispatcher is None:
+            self._next_req_id += 1
+            req_id = self._next_req_id
+            if not is_urgent:
+                self._pending_action = (req_id, ok_note, True)
+            if not self._write_pty_raw(encode_hub_osc({**payload, "id": req_id})):
+                self._pending_action = None
+                self._finish_action(
+                    "Hub PTY writer is not available",
+                    ok_note=ok_note,
+                    track_busy=not is_urgent,
+                )
+            return
+
         dispatch_payload = (
             self._with_hub_window_id(payload) if action == "back" else payload
         )
+        dispatcher = self._dispatcher
 
         async def _runner() -> None:
             try:
                 err = await self.asyncio_loop.run_in_executor(
-                    None, self._dispatcher, dispatch_payload
+                    None, dispatcher, dispatch_payload
                 )
             except RECOVERABLE_ERRORS as exc:
                 err = str(exc)
@@ -1314,7 +1309,8 @@ class _StatusHandler(_BaseHandler):
 
     def on_resize(self, new_size: Any) -> None:
         super().on_resize(new_size)
-        self._draw()
+        if not self._hiding:
+            self._draw()
 
     def on_interrupt(self) -> None:
         if self.mode != "normal":

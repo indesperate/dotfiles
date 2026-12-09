@@ -23,6 +23,7 @@ HUB_VIEW_SESSIONS = "sessions"
 HUB_VIEWS = frozenset({HUB_VIEW_ACTIVITY, HUB_VIEW_SESSIONS})
 _DEFAULT_HISTORY_LINES = 2000
 
+USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
@@ -318,22 +319,51 @@ def log_kitty_error(msg: str) -> None:
         importlib.import_module("kitty.utils").log_error(msg)
 
 
-def kitty_remote_action(
-    listen_on: str,
-    action: str,
+def encode_kitty_cmd(
+    name: str,
+    payload: dict[str, Any] | None = None,
     *,
     no_response: bool = True,
-    timeout: float = 1.0,
-) -> Any:
-    rc = importlib.import_module("kitty.remote_control")
-    cmd = rc.create_basic_command("action", {"action": action}, no_response=no_response)
-    return rc.do_io(
-        listen_on,
-        cmd,
-        no_response=no_response,
-        response_timeout=timeout,
-        encrypter=rc.NoEncryption(),
+) -> bytes:
+    version: tuple[int, ...] = (0, 40, 0)
+    with suppress(ImportError, AttributeError):
+        raw_ver = getattr(importlib.import_module("kitty.constants"), "version", None)
+        if isinstance(raw_ver, (tuple, list)) and len(raw_ver) >= 2:
+            version = tuple(int(x) for x in raw_ver)
+    cmd: dict[str, Any] = {
+        "cmd": name,
+        "version": list(version),
+        "no_response": no_response,
+    }
+    if payload is not None:
+        cmd["payload"] = payload
+    return encode_hub_dcs(cmd)
+
+
+def encode_hub_dcs(msg: dict[str, Any]) -> bytes:
+    body = (
+        "@kitty-cmd" + json.dumps(msg, separators=(",", ":"), ensure_ascii=True)
+    ).encode("ascii")
+    return b"\x1bP" + body + b"\x1b\\"
+
+
+def encode_hub_osc(payload: dict[str, Any]) -> bytes:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.b64encode(raw)
+    return (
+        b"\x1b]1337;SetUserVar="
+        + USER_VAR_HC_ACTION.encode("ascii")
+        + b"="
+        + b64
+        + b"\x07"
     )
+
+
+def decode_hub_osc_value(raw: str) -> dict[str, Any]:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise TypeError("Hub OSC payload must be a JSON object.")
+    return data
 
 
 def addr_machine(address: str) -> str | None:
@@ -452,23 +482,6 @@ def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
     }
 
 
-def hub_socket_address(pid: int) -> str:
-    return f"\0kitty-herdr-hub-{pid}"
-
-
-def encode_hub_action(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def decode_hub_action(encoded: str) -> dict[str, Any]:
-    padded = encoded + "=" * (-len(encoded) % 4)
-    data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    if not isinstance(data, dict):
-        raise TypeError("Hub action payload must be a JSON object.")
-    return data
-
-
 def _opt_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
@@ -512,13 +525,14 @@ def normalize_hub_view(raw: str | None) -> str:
     return HUB_VIEW_SESSIONS if raw == HUB_VIEW_SESSIONS else HUB_VIEW_ACTIVITY
 
 
-def encode_hub_message(
+def encode_hub_snapshot_dcs(
     snapshot: StatusSnapshot,
     *,
     shown: bool = False,
     view: str | None = None,
 ) -> bytes:
     payload: dict[str, Any] = {
+        "herdr": "snapshot",
         "entries": [_status_entry_to_dict(e) for e in snapshot.entries],
         "session_panes": {
             sname: [_status_entry_to_dict(p) for p in panes]
@@ -529,21 +543,23 @@ def encode_hub_message(
     }
     if view is not None:
         payload["view"] = normalize_hub_view(view)
-    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    return encode_hub_dcs(payload)
 
 
-def encode_hub_hidden() -> bytes:
-    return b'{"hidden":true}\n'
+def encode_hub_hidden_dcs() -> bytes:
+    return encode_hub_dcs({"herdr": "hidden"})
 
 
-def decode_hub_frame(
-    line: str | bytes,
-) -> tuple[StatusSnapshot | None, bool, str | None, bool]:
-    data = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
-    if not isinstance(data, dict):
-        raise TypeError("Hub message must be a JSON object.")
-    if data.get("hidden") and "entries" not in data:
-        return None, False, None, True
+def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
+    payload: dict[str, Any] = {"herdr": "reply", "id": req_id}
+    if error is not None:
+        payload["error"] = error
+    return encode_hub_dcs(payload)
+
+
+def decode_hub_snapshot(
+    data: dict[str, Any],
+) -> tuple[StatusSnapshot, bool, str | None]:
     snapshot = StatusSnapshot(
         entries=[_status_entry_from_dict(item) for item in (data.get("entries") or ())],
         session_panes={
@@ -554,14 +570,7 @@ def decode_hub_frame(
     )
     raw_view = data.get("view")
     view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
-    return snapshot, bool(data.get("shown", False)), view, False
-
-
-def decode_hub_message(line: str | bytes) -> tuple[StatusSnapshot, bool, str | None]:
-    snapshot, shown, view, _hidden = decode_hub_frame(line)
-    if snapshot is None:
-        raise ValueError("Expected snapshot hub message, got hidden control frame.")
-    return snapshot, shown, view
+    return snapshot, bool(data.get("shown", False)), view
 
 
 def _history_lines() -> int:

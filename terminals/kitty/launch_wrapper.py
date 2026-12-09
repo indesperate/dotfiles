@@ -58,6 +58,7 @@ if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabl
         on_program_status_change,
         on_quit,
         on_resize,
+        on_set_user_var,
         on_tab_bar_dirty,
     )
     from herdr.hooks import prefix_for_launch as _herdr_prefix_for_launch
@@ -74,6 +75,7 @@ if __name__ in ("__kitty_watcher__", "kitten", "__run_kitten__") or _herdr_enabl
         "on_program_status_change",
         "on_quit",
         "on_resize",
+        "on_set_user_var",
         "on_tab_bar_dirty",
         "prefix_for_launch",
     ]
