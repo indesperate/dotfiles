@@ -194,15 +194,19 @@ def parse_session_spec(raw: str) -> SessionKey:
     return SessionKey(machine, name)
 
 
-_CWD_MAX_LEN = 22
-_CWD_LEAF_MAX_LEN = 16
+_CWD_MAX_LEN = 32
+_CWD_TRUNCATION_LEN = 2
+_CWD_FISH_DIR_LEN = 2
+_REMOTE_HOME_ROOTS = frozenset({"home", "Users"})
 
 
-def _fish_shorten_segment(seg: str) -> str:
-    if not seg or seg == "~":
+def _fish_shorten_segment(seg: str, length: int = _CWD_FISH_DIR_LEN) -> str:
+    if not seg or seg == "~" or length <= 0:
         return seg
     dots = len(seg) - len(seg.lstrip("."))
-    return seg[: dots + 1] if dots < len(seg) else seg
+    if dots >= len(seg):
+        return seg
+    return seg[: dots + length]
 
 
 def _truncate_segment(seg: str, max_len: int) -> str:
@@ -211,49 +215,88 @@ def _truncate_segment(seg: str, max_len: int) -> str:
     return seg[: max(1, max_len - 1)] + "…"
 
 
+def _split_cwd_home(path: str, *, remote: bool) -> tuple[bool, list[str], str]:
+    home = HOME.rstrip("/")
+    if path == "~" or path.startswith("~/"):
+        rel = path[1:].lstrip("/")
+        return True, [p for p in rel.split("/") if p], "~/"
+    if home and (path == home or path.startswith(home + "/")):
+        rel = path[len(home) :].lstrip("/")
+        return True, [p for p in rel.split("/") if p], "~/"
+    parts = [p for p in path.split("/") if p]
+    if (
+        remote
+        and path.startswith("/")
+        and len(parts) >= 2
+        and parts[0] in _REMOTE_HOME_ROOTS
+    ):
+        return True, parts[2:], "~/"
+    return False, parts, "/" if path.startswith("/") else ""
+
+
 def short_cwd(
     cwd: str,
     *,
     max_len: int = _CWD_MAX_LEN,
-    max_leaf: int = _CWD_LEAF_MAX_LEN,
+    truncation_length: int = _CWD_TRUNCATION_LEN,
+    fish_dir_len: int = _CWD_FISH_DIR_LEN,
+    remote: bool = False,
 ) -> str:
     if not cwd:
         return ""
     path = cwd.rstrip("/") or "/"
-    in_home = path == HOME or path.startswith(HOME + "/")
-    if in_home:
-        rel = path[len(HOME) :].lstrip("/")
-        if not rel:
-            return "~"
-        parts = [p for p in rel.split("/") if p]
-        lead = "~/"
-    elif path == "/":
-        return "/"
-    else:
-        parts = [p for p in path.split("/") if p]
-        if not parts:
-            return path
-        lead = "/" if path.startswith("/") else ""
+    in_home, parts, lead = _split_cwd_home(path, remote=remote)
+    if in_home and not parts:
+        return "~"
+    if not parts:
+        return "/" if path == "/" else path
 
-    leaf = _truncate_segment(parts[-1], max_leaf)
-    parents = [_fish_shorten_segment(p) for p in parts[:-1]]
+    keep = max(1, truncation_length)
+    raw_parents = parts[:-keep] if len(parts) > keep else []
+    raw_tail = parts[-keep:]
 
-    def _assemble(cur_parents: list[str], *, clipped: bool = False) -> str:
+    def _join(
+        parents: Sequence[str], tail: Sequence[str], *, clipped: bool = False
+    ) -> str:
         prefix = ("~/…/" if in_home else "…/") if clipped else lead
-        if cur_parents:
-            prefix += "/".join(cur_parents) + "/"
-        return prefix + leaf
+        segs = [*parents, *tail]
+        return prefix + "/".join(segs)
 
-    result = _assemble(parents)
+    # 1. Exact Starship style: fish-shorten hidden ancestors to fish_dir_len, keep last `keep` full.
+    parents_2 = [_fish_shorten_segment(p, fish_dir_len) for p in raw_parents]
+    result = _join(parents_2, raw_tail)
     if len(result) <= max_len:
         return result
 
-    while parents and len(_assemble(parents, clipped=True)) > max_len:
-        parents.pop(0)
-    result = _assemble(parents, clipped=bool(parts[:-1]))
+    # 2. If tight, fold earlier tail segments into fish-shortened parents while keeping leaf full.
+    leaf = raw_tail[-1]
+    all_raw_parents = parts[:-1]
+    if len(raw_tail) > 1:
+        parents_2_all = [
+            _fish_shorten_segment(p, fish_dir_len) for p in all_raw_parents
+        ]
+        result = _join(parents_2_all, (leaf,))
+        if len(result) <= max_len:
+            return result
+
+    # 3. Tighten ancestor segments to 1-char fish style before dropping any parent.
+    parents_1 = [_fish_shorten_segment(p, 1) for p in all_raw_parents]
+    result = _join(parents_1, (leaf,))
     if len(result) <= max_len:
         return result
 
+    # 4. Drop leftmost parents with `…/` only when doing so actually reduces length.
+    trimmed = list(parents_1)
+    while trimmed:
+        cand = _join(trimmed[1:], (leaf,), clipped=True)
+        if len(cand) >= len(result) and len(trimmed) == 1:
+            break
+        trimmed.pop(0)
+        result = cand
+        if len(result) <= max_len:
+            return result
+
+    # 5. Truncate the leaf itself to stay within max_len.
     prefix_len = len(result) - len(leaf)
     return result[:prefix_len] + _truncate_segment(leaf, max(2, max_len - prefix_len))
 

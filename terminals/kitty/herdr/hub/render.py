@@ -629,11 +629,14 @@ def _render_right_details(
         hit_map.session_chip = (1, x_offset + 1, x_offset + 1 + lw, e.session)
 
     cwd_raw = e.cwd or (sess_entry.cwd if sess_entry else "")
+    cwd_budget = inner_w - lw - 6
     right_chip = (
         T.chip_segs(
-            T.ICON_FOLDER, short_cwd(cwd_raw, max_len=inner_w - lw - 7), color=T.PEACH
+            T.ICON_FOLDER,
+            short_cwd(cwd_raw, max_len=cwd_budget, remote=bool(machine)),
+            color=T.PEACH,
         )
-        if cwd_raw and inner_w - lw - 7 >= 6
+        if cwd_raw and cwd_budget >= 3
         else []
     )
     gap = max(1, inner_w - lw - T.segs_width(right_chip))

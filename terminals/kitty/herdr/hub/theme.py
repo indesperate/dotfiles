@@ -47,7 +47,7 @@ ICON_LOCAL, ICON_REMOTE, ICON_TAB, ICON_FOLDER = (
     "\U000f0322 ",
     "\U000f048b ",
     "\U000f04e9 ",
-    "\uf07b ",
+    "\U000f0256 ",
 )
 ICON_WARN, ICON_ERR, ICON_CHECK = "\uf071 ", "\uea87 ", "\uf00c "
 ICON_TERM, ICON_CMD = "\ue795 ", "\uf120 "

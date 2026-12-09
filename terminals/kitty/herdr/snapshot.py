@@ -39,7 +39,7 @@ def _session_cwd(panes: Sequence[StatusEntry]) -> str:
     counts: dict[str, int] = {}
     best: dict[str, tuple[tuple[int, int, int, int], str]] = {}
     for idx, pane in enumerate(panes):
-        short = short_cwd(pane.cwd)
+        short = short_cwd(pane.cwd, remote=":" in pane.session)
         if not short:
             continue
         counts[short] = counts.get(short, 0) + 1
