@@ -30,7 +30,6 @@ from .common import (
     addr_machine,
     decode_hub_osc_value,
     encode_hub_hidden_dcs,
-    encode_hub_peek_dcs,
     encode_hub_reply_dcs,
     encode_hub_snapshot_dcs,
     encode_kitty_cmd,
@@ -859,11 +858,17 @@ class HerdrEngine:
     def is_hub_window(self, window: Any) -> bool:
         return self.hub.is_hub_window(window)
 
+    def is_peek_window(self, window: Any) -> bool:
+        return self.hub.is_peek_window(window)
+
+    def is_float_window(self, window: Any) -> bool:
+        return self.hub.is_float_window(window)
+
     def tm_session_key(self, tm: Any) -> SessionKey | None:
         if tm is None or tm in self._detaching_tms:
             return None
         for w in self._iter_tm_windows(tm):
-            if self.is_hub_window(w):
+            if self.is_float_window(w):
                 continue
             if (key := self.window_session_key(w)) is not None:
                 return key
@@ -894,7 +899,7 @@ class HerdrEngine:
             (
                 w
                 for w in self._iter_all_windows()
-                if not self.is_hub_window(w) and self.window_hc_id(w) == hc_id
+                if not self.is_float_window(w) and self.window_hc_id(w) == hc_id
             ),
             None,
         )
@@ -979,6 +984,8 @@ class HerdrEngine:
 
     def on_focus_change(self, window: Any, data: dict[str, Any]) -> None:
         focused = bool(data.get("focused"))
+        if self.is_peek_window(window):
+            return
         if self.is_hub_window(window):
             if focused:
                 with self._hub_push_lock:
@@ -992,14 +999,16 @@ class HerdrEngine:
             return
         if not focused:
             return
-        # Clicking or focusing a pane behind a floating Hub dismisses the Hub cleanly.
-        self.hub.hide_in_os_window(int(window.os_window_id))
+        # Clicking or focusing a pane behind a floating Hub or Peek dismisses it cleanly.
+        os_wid = int(window.os_window_id)
+        self.hub.hide_in_os_window(os_wid)
+        self.hub.close_peek_in_os_window(os_wid)
         key, _ = self._ensure_window_bound(window)
         if key is not None or self.tm_session_key(self._window_tm(window)) is not None:
-            self.note_last_session_os_window(int(window.os_window_id))
+            self.note_last_session_os_window(os_wid)
 
     def on_resize(self, window: Any, _data: dict[str, Any]) -> None:
-        if self.is_hub_window(window):
+        if self.is_float_window(window):
             return
         if self.window_hc_id(window):
             self.schedule_autosave(
@@ -1025,7 +1034,7 @@ class HerdrEngine:
             active_hc_id: str | None = None
 
             for w in tab:
-                if self.is_hub_window(w):
+                if self.is_float_window(w):
                     continue
                 hc_id = self.window_hc_id(w)
                 if not hc_id:
@@ -1203,6 +1212,8 @@ class HerdrEngine:
         return _term_is_lost(term)
 
     def on_close(self, window: Any, data: dict[str, Any]) -> None:
+        if self.is_peek_window(window):
+            return
         wid = int(window.id)
         win_key, hc_id = self._ensure_window_bound(window)
         self._window_cwds.pop(wid, None)
@@ -1236,7 +1247,7 @@ class HerdrEngine:
 
         if reason == "window" and hc_id:
             other_hc_windows = any(
-                w is not window and not self.is_hub_window(w) and self.window_hc_id(w)
+                w is not window and not self.is_float_window(w) and self.window_hc_id(w)
                 for w in self._iter_tm_windows(tm)
             )
             if cause == "program_exit" and self._is_stream_loss(key, hc_id):
@@ -1356,7 +1367,7 @@ class HerdrEngine:
             win = self.boss.window_id_map.get(window_id)
             if (
                 win is not None
-                and not self.is_hub_window(win)
+                and not self.is_float_window(win)
                 and int(win.os_window_id) == int(tm.os_window_id)
             ):
                 return win
@@ -1365,16 +1376,18 @@ class HerdrEngine:
             main_win = getattr(
                 getattr(active_tab, "windows", None), "active_main_window", None
             )
-            if main_win is not None and not self.is_hub_window(main_win):
+            if main_win is not None and not self.is_float_window(main_win):
                 return main_win
-        if (anchor := tm.active_window) is not None and not self.is_hub_window(anchor):
+        if (anchor := tm.active_window) is not None and not self.is_float_window(
+            anchor
+        ):
             return anchor
         for tab in tm.tabs:
             tab_active = tab.active_window
-            if tab_active is not None and not self.is_hub_window(tab_active):
+            if tab_active is not None and not self.is_float_window(tab_active):
                 return tab_active
             for w in tab:
-                if not self.is_hub_window(w):
+                if not self.is_float_window(w):
                     return w
         return None
 
@@ -1753,6 +1766,7 @@ class HerdrEngine:
         return os_window_id
 
     def focus_window(self, window_id: int) -> None:
+        self.hub.close_all_peeks()
         self.hub.hide_all_floats()
         os_wid = self.boss.set_active_window(
             window_id, switch_os_window_if_needed=False
@@ -1978,51 +1992,34 @@ class HerdrEngine:
             window_title=f"Run herdr-core command ({key.machine or 'local'})",
         )
 
-    def send_text_to_window(self, window_id: int, text: str) -> None:
-        win = self.boss.window_id_map.get(window_id)
-        if win is None or not hasattr(win, "write_to_child"):
-            raise ValueError("Target pane is not open in Kitty.")
-        win.write_to_child(text)
-
-    def push_hub_peek(
+    def open_peek_float(
         self,
-        hub_wid: int,
         hc_id: str,
         *,
-        window_id: int | None = None,
-        lines: int = 24,
-    ) -> None:
-        if self._shutting_down or not hc_id:
-            return
-        win = (
-            self.boss.window_id_map.get(window_id)
-            if window_id is not None
-            else self._find_window_by_hc_id(hc_id)
+        is_task: bool = False,
+        state: str = "",
+        cwd: str | None = None,
+        title: str = "",
+        hub_window_id: int | None = None,
+    ) -> Any:
+        tm = None
+        if (
+            hub_window_id is not None
+            and (hub_win := self.boss.window_id_map.get(hub_window_id)) is not None
+        ):
+            tm = self._window_tm(hub_win)
+        if tm is None:
+            tm = self._find_last_session_tm() or self.boss.active_tab_manager
+        if tm is None:
+            raise ValueError("No Kitty OS window available for peek float.")
+        return self.hub.open_peek_in_tm(
+            tm,
+            hc_id,
+            is_task=is_task,
+            state=state,
+            cwd=cwd,
+            title=title,
         )
-        if win is not None and hasattr(win, "as_text"):
-            try:
-                raw = str(win.as_text(as_ansi=False, add_history=False) or "")
-                tail = raw.splitlines()[-max(1, lines) :]
-                self._write_to_hub_window(hub_wid, encode_hub_peek_dcs(hc_id, tail))
-                return
-            except RECOVERABLE_ERRORS:
-                pass
-
-        def _worker() -> None:
-            out_lines: list[str] = []
-            err = ""
-            try:
-                res = self.client.terminal_read(hc_id, lines=lines)
-                raw_text = str((res or {}).get("text") or "")
-                out_lines = raw_text.splitlines()[-max(1, lines) :]
-            except RECOVERABLE_ERRORS as exc:
-                err = str(exc)
-            self._write_to_hub_window(
-                hub_wid, encode_hub_peek_dcs(hc_id, out_lines, error=err)
-            )
-
-        self._hub_push_executor.submit(_worker)
-        self._kick_gil_pump()
 
     def handle_hub_action(self, payload: dict[str, Any]) -> None:
         action = payload.get("action")
@@ -2030,6 +2027,16 @@ class HerdrEngine:
         hub_wid = int(raw_hub_wid) if raw_hub_wid is not None else None
         if action == "back":
             self.focus_last_session_or_hide_hub(hub_window_id=hub_wid)
+            return
+        if action == "peek_float" and payload.get("hc_id"):
+            self.open_peek_float(
+                str(payload["hc_id"]),
+                is_task=bool(payload.get("is_task")),
+                state=str(payload.get("state") or ""),
+                cwd=str(payload.get("cwd") or "") or None,
+                title=str(payload.get("title") or ""),
+                hub_window_id=hub_wid,
+            )
             return
         if action == "focus" and payload.get("window_id") is not None:
             self.focus_window(int(payload["window_id"]))
@@ -2059,14 +2066,6 @@ class HerdrEngine:
                 hide_hub=False,
             )
             self.push_hub_snapshot()
-            return
-        if (
-            action == "send_text"
-            and payload.get("window_id") is not None
-            and payload.get("text") is not None
-        ):
-            self.send_text_to_window(int(payload["window_id"]), str(payload["text"]))
-            self.schedule_hub_push()
             return
         if action == "attach" and payload.get("hc_id"):
             self.attach_hc(
@@ -2109,7 +2108,7 @@ class HerdrEngine:
             for tab in tm.tabs:
                 tab_title = str(tab.name or "")
                 for win in tab:
-                    if self.is_hub_window(win):
+                    if self.is_float_window(win):
                         continue
                     key, hc_id = self._ensure_window_bound(win)
                     hc_sess = key.display if key is not None else ""
@@ -2334,15 +2333,6 @@ class HerdrEngine:
             self._on_hub_ready(hub_win)
             return
         hub_wid = int(hub_win.id)
-        if action == "peek" and payload.get("hc_id"):
-            raw_wid = payload.get("window_id")
-            self.push_hub_peek(
-                hub_wid,
-                str(payload["hc_id"]),
-                window_id=int(raw_wid) if raw_wid is not None else None,
-                lines=int(payload.get("lines") or 24),
-            )
-            return
         if action == "set_view" and payload.get("view"):
             self.hub.set_view_for_os_window(
                 int(hub_win.os_window_id), str(payload["view"])

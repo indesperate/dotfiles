@@ -9,6 +9,7 @@ from .common import (
     RECOVERABLE_ERRORS,
     USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
+    USER_VAR_HC_PEEK,
     USER_VAR_HC_SESSION,
     WRAPPER_BIN_NAMES,
     SessionKey,
@@ -49,7 +50,11 @@ result_handler = _load_result_handler()
 def prefix_for_launch(ctx: Any) -> list[str] | None:
     if ctx.launch_type not in ("window", "tab", "os-window"):
         return None
-    if ctx.user_vars.get(USER_VAR_HC_ID) or ctx.user_vars.get(USER_VAR_HC_HUB):
+    if (
+        ctx.user_vars.get(USER_VAR_HC_ID)
+        or ctx.user_vars.get(USER_VAR_HC_HUB)
+        or ctx.user_vars.get(USER_VAR_HC_PEEK)
+    ):
         return None
     if ctx.argv and os.path.basename(ctx.argv[0]) in _SKIP_LAUNCH_BINS:
         return None
@@ -61,7 +66,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     src_win, tm = engine.resolve_source(ctx.source_window_id)
 
     is_os_window = ctx.launch_type == "os-window"
-    if not is_os_window and engine.is_hub_window(src_win):
+    if not is_os_window and engine.is_float_window(src_win):
         return ["/usr/bin/env", "true"]
 
     if (

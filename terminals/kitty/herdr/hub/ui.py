@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from ..common import HOME, OSC_URGENT_STATES, StatusEntry
+from ..common import HOME, HUB_VIEW_TREE, OSC_URGENT_STATES, StatusEntry
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -60,6 +60,8 @@ BORDER = SURFACE2
 DIVIDER = SURFACE1
 SEL_BG = SURFACE0
 KEYCAP_BG = SURFACE1
+PRIMARY_BTN_BG = "#223045"
+PRIMARY_KEY_BG = "#2e415e"
 
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
@@ -75,7 +77,6 @@ ICON_TREE = "\uf0e8"
 ICON_WARN = "\uf071"
 ICON_ERR = "\uea87"
 ICON_CHECK = "\uf00c"
-ICON_CHECK_ALL = "\U000f0139"
 ICON_DOT = "\uf111"
 ICON_RING = "\uf10c"
 ICON_TAB = "\U000f04e9"
@@ -84,10 +85,9 @@ ICON_CMD = "\uf120"
 ICON_HOURGLASS = "\uf252"
 ICON_QUESTION = "\uf059"
 ICON_REFRESH = "\uf021"
-ICON_MSG = "\uf27a"
+ICON_EDIT = "\uf044"
 ICON_STOP = "\uf04d"
 ICON_JUMP = "\uf08e"
-ICON_X = "\uf00d"
 ICON_TRASH = "\uf1f8"
 ICON_SEARCH = "\uf002"
 ICON_PLUS = "\uf457"
@@ -151,6 +151,7 @@ class Seg(NamedTuple):
 
 class VisibleRow(NamedTuple):
     entry: StatusEntry
+    pane: str = HUB_VIEW_TREE
     match_score: int = 2
     collapsed: bool = False
     has_children: bool = False
@@ -158,12 +159,13 @@ class VisibleRow(NamedTuple):
     parent_key: str = ""
     chevron_cols: tuple[int, int] | None = None
     digit: int | None = None
-    is_last_child: bool = False
+    sub_count: int = 0
 
 
 class BodyLine(NamedTuple):
     text: str
     row_idx: int | None = None
+    section_click: str = ""
 
 
 class ActionBtn(NamedTuple):
@@ -171,14 +173,7 @@ class ActionBtn(NamedTuple):
     icon: str
     label: str
     color: str
-
-
-@dataclass
-class PeekData:
-    hc_id: str = ""
-    lines: list[str] = field(default_factory=list)
-    error: str = ""
-    loading: bool = False
+    primary: bool = False
 
 
 @dataclass

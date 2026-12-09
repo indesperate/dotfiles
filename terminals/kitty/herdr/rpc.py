@@ -28,9 +28,7 @@ from .common import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_READ_ONLY_METHODS = frozenset(
-    {"terminal.list", "terminal.get", "terminal.read", "doc.get"}
-)
+_READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
 _RECENT_RESTART_TTL_SECONDS = 5.0
 _BACKOFF_INITIAL_SECONDS = 0.5
 _BACKOFF_MAX_SECONDS = 5.0
@@ -327,22 +325,6 @@ class HerdrClient:
         except HerdrRPCError as err:
             if err.kind not in ("not_found", "live"):
                 raise
-
-    def terminal_read(
-        self,
-        terminal: str,
-        *,
-        lines: int = 24,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        return (
-            self.call(
-                "terminal.read",
-                {"terminal": terminal, "lines": max(0, int(lines))},
-                timeout=timeout,
-            )
-            or {}
-        )
 
     def terminal_interrupt(
         self, terminal: str, *, timeout: float = 0.5

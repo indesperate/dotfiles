@@ -17,6 +17,8 @@ HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
 HUB_WIDTH_PCT = 80
 HUB_HEIGHT_PCT = 65
+PEEK_WIDTH_PCT = 82
+PEEK_HEIGHT_PCT = 78
 HUB_MIN_ROWS = 4
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_TREE = "tree"
@@ -26,6 +28,7 @@ _DEFAULT_HISTORY_LINES = 2000
 
 USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
+USER_VAR_HC_PEEK = "hc_peek"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 LABEL_KITTY_SESSION = "kitty_session"
@@ -572,22 +575,6 @@ def encode_hub_snapshot_dcs(
     return encode_hub_dcs(payload)
 
 
-def encode_hub_peek_dcs(
-    hc_id: str,
-    lines: Sequence[str],
-    *,
-    error: str = "",
-) -> bytes:
-    return encode_hub_dcs(
-        {
-            "herdr": "peek",
-            "hc_id": hc_id,
-            "lines": list(lines),
-            "error": error,
-        }
-    )
-
-
 def encode_hub_hidden_dcs() -> bytes:
     return encode_hub_dcs({"herdr": "hidden"})
 
@@ -617,12 +604,6 @@ def decode_hub_snapshot(
     raw_view = data.get("view")
     view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
     return snapshot, bool(data.get("shown", False)), view
-
-
-def decode_hub_peek(data: dict[str, Any]) -> tuple[str, list[str], str]:
-    hc_id = str(data.get("hc_id") or "")
-    lines = [str(line) for line in (data.get("lines") or ())]
-    return hc_id, lines, str(data.get("error") or "")
 
 
 def _history_lines() -> int:
@@ -657,6 +638,18 @@ def make_pane_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
             '"$1" rm "$3" 2>/dev/null || true'
         )
         return ["/bin/sh", "-c", script, "herdr-hc-task", hc_bin, hist, address]
+    return [hc_bin, "attach", "--history", hist, address]
+
+
+def make_peek_cmd(hc_bin: str, address: str, *, is_task: bool) -> list[str]:
+    hist = str(_history_lines())
+    if is_task:
+        script = (
+            '"$1" attach --history "$2" "$3" 2>/dev/null || "$1" read --lines "$2" "$3"; '
+            'printf "\\n[%s — press Enter to close]" "$3"; '
+            "IFS= read -r _"
+        )
+        return ["/bin/sh", "-c", script, "herdr-hc-peek", hc_bin, hist, address]
     return [hc_bin, "attach", "--history", hist, address]
 
 

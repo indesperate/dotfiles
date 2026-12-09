@@ -10,9 +10,15 @@ from ..common import (
     HUB_HEIGHT_PCT,
     HUB_VIEW_INBOX,
     HUB_WIDTH_PCT,
+    PEEK_HEIGHT_PCT,
+    PEEK_WIDTH_PCT,
     USER_VAR_HC_HUB,
+    USER_VAR_HC_PEEK,
+    addr_machine,
+    make_peek_cmd,
     normalize_hub_view,
 )
+from ..rpc import find_hc_binary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -22,6 +28,25 @@ _FLOAT_SPEC = (
     "border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
+_PEEK_BORDER_COLORS: dict[str, str] = {
+    "blocked": "#f9e2af",
+    "error": "#f38ba8",
+    "failed": "#f38ba8",
+    "working": "#94e2d5",
+    "running": "#94e2d5",
+    "done": "#a6e3a1",
+    "finished": "#a6e3a1",
+}
+
+
+def _peek_float_spec(state: str = "") -> str:
+    accent = _PEEK_BORDER_COLORS.get(state, "#89b4fa")
+    return (
+        f"size={PEEK_WIDTH_PCT}%x{PEEK_HEIGHT_PCT}% anchor=center opacity=0.97 "
+        f"border-style=solid border-width=2px border-radius=8px "
+        f"border-color=#45475a border-active-color={accent} "
+        "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
+    )
 
 
 def _fdt() -> Any:
@@ -29,7 +54,7 @@ def _fdt() -> Any:
 
 
 class HubWindowManager:
-    """Manages native Kitty float-os-window Hub popups."""
+    """Manages native Kitty float-os-window Hub and live Peek popups."""
 
     def __init__(
         self, boss: Any, *, on_hidden: Callable[[Any], None] | None = None
@@ -46,20 +71,33 @@ class HubWindowManager:
         for tab in tm.tabs:
             yield from tab
 
+    def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
+        if tm is None:
+            return
+        for grp in getattr(tm, "os_window_floats", ()) or ():
+            yield from grp
+        yield from self._iter_tm_windows(tm)
+
     def is_hub_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_HUB))
 
+    def is_peek_window(self, window: Any) -> bool:
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_PEEK))
+
+    def is_float_window(self, window: Any) -> bool:
+        return self.is_hub_window(window) or self.is_peek_window(window)
+
     def find_float_in_tm(self, tm: Any) -> Any:
-        if tm is None:
-            return None
-        for grp in getattr(tm, "os_window_floats", ()) or ():
-            for w in grp:
-                if self.is_hub_window(w):
-                    return w
-        for w in self._iter_tm_windows(tm):
-            if self.is_hub_window(w):
-                return w
-        return None
+        return next(
+            (w for w in self._iter_tm_floats(tm) if self.is_hub_window(w)),
+            None,
+        )
+
+    def find_peek_in_tm(self, tm: Any) -> Any:
+        return next(
+            (w for w in self._iter_tm_floats(tm) if self.is_peek_window(w)),
+            None,
+        )
 
     def _float_group(self, win: Any) -> tuple[Any, Any]:
         if win is None:
@@ -129,6 +167,7 @@ class HubWindowManager:
         target_view = normalize_hub_view(view)
         prev_view = self._os_window_views.get(os_wid)
         self._os_window_views[os_wid] = target_view
+        self.close_all_peeks()
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
@@ -179,6 +218,68 @@ class HubWindowManager:
             self.boss.focus_os_window(os_wid)
         return win, True
 
+    def open_peek_in_tm(
+        self,
+        tm: Any,
+        hc_id: str,
+        *,
+        is_task: bool = False,
+        state: str = "",
+        cwd: str | None = None,
+        title: str = "",
+    ) -> Any:
+        if tm is None or not hc_id:
+            return None
+        target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
+        if target_tab is None:
+            return None
+        os_wid = int(tm.os_window_id)
+        self.close_all_peeks()
+        self.hide_all_floats()
+
+        launch_args = [
+            "--type=float-os-window",
+            f"--float-spec={_peek_float_spec(state)}",
+            f"--var={USER_VAR_HC_PEEK}={hc_id}",
+        ]
+        if title:
+            launch_args.append(f"--title={title}")
+        if addr_machine(hc_id) is None and cwd and os.path.isdir(cwd):
+            launch_args.append(f"--cwd={cwd}")
+        else:
+            launch_args.append(f"--cwd={HOME}")
+
+        launch_mod = importlib.import_module("kitty.launch")
+        opts, _ = launch_mod.parse_launch_args(launch_args)
+        cmd = make_peek_cmd(find_hc_binary(), hc_id, is_task=is_task)
+        win = launch_mod.launch(
+            self.boss,
+            opts,
+            cmd,
+            target_tab=target_tab,
+            force_target_tab=True,
+        )
+        if win is not None:
+            self.boss.set_active_window(win.id, switch_os_window_if_needed=False)
+            self.boss.focus_os_window(os_wid)
+        return win
+
+    def close_peek_in_os_window(self, os_wid: int) -> bool:
+        tm = self.boss.os_window_map.get(os_wid)
+        closed = False
+        for w in list(self._iter_tm_floats(tm)):
+            if self.is_peek_window(w):
+                self.boss.mark_window_for_close(w)
+                closed = True
+        return closed
+
+    def close_all_peeks(self) -> bool:
+        closed = False
+        for tm in list(self.boss.all_tab_managers):
+            if self.close_peek_in_os_window(int(tm.os_window_id)):
+                closed = True
+        return closed
+
     def hide_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
         hub_win = self.find_float_in_tm(tm)
@@ -203,5 +304,6 @@ class HubWindowManager:
         return hid
 
     def focus_session_and_hide_hub(self, target_os_wid: int) -> None:
+        self.close_all_peeks()
         self.hide_all_floats()
         self.boss.focus_os_window(target_os_wid)

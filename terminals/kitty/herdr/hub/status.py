@@ -1,50 +1,33 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-
-def _register_herdr_package() -> None:
-    if "herdr" in sys.modules:
-        return
-    hub_dir = os.path.dirname(
-        os.path.abspath(_register_herdr_package.__code__.co_filename)
+if not __package__:
+    _KITTY_DIR = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
-    herdr_dir = os.path.dirname(hub_dir)
-    spec = importlib.util.spec_from_file_location(
-        "herdr",
-        os.path.join(herdr_dir, "__init__.py"),
-        submodule_search_locations=[herdr_dir],
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load herdr package from {herdr_dir}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["herdr"] = module
-    spec.loader.exec_module(module)
+    if _KITTY_DIR not in sys.path:
+        sys.path.insert(0, _KITTY_DIR)
+    __package__ = "herdr.hub"
 
-
-_register_herdr_package()
-
-from herdr.common import (
+from ..common import (
     HUB_MIN_ROWS,
     HUB_VIEW_INBOX,
     HUB_VIEW_TREE,
     INBOX_SECTIONS,
     StatusEntry,
     StatusSnapshot,
-    decode_hub_peek,
     decode_hub_snapshot,
     encode_hub_osc,
     encode_kitty_cmd,
     normalize_hub_view,
+    random_session_name,
 )
-from herdr.hub.inbox import InboxView
-from herdr.hub.peek import render_peek
-from herdr.hub.tree import TreeView
-from herdr.hub.ui import (
+from .details import render_details
+from .ui import (
     BORDER,
     CYAN,
     DIVIDER,
@@ -53,7 +36,9 @@ from herdr.hub.ui import (
     ICON_CHECK,
     ICON_INBOX,
     ICON_JUMP,
+    ICON_PLUS,
     ICON_SEARCH,
+    ICON_TERM,
     ICON_TREE,
     ICON_WARN,
     OV0,
@@ -67,7 +52,6 @@ from herdr.hub.ui import (
     YELLOW,
     BodyLine,
     Mode,
-    PeekData,
     Prompt,
     Seg,
     VisibleRow,
@@ -84,6 +68,7 @@ from herdr.hub.ui import (
     style,
     truncate,
 )
+from .view import HubView
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -111,8 +96,7 @@ else:
     from kittens.tui.operations import MouseTracking, pending_update
 
 _ANIM_INTERVAL = 0.1
-_PEEK_MIN_COLS = 72
-_PEEK_LINES = 48
+_DETAILS_MIN_COLS = 72
 _MOVE_DELTAS = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
 _MOVE_SPECS = (
     (("down", "j"), 1),
@@ -125,7 +109,7 @@ _SPECIAL_KEYS = (
     ("space", "space"),
     ("tab", "tab"),
 )
-_FALLBACK_CHAR_KEYS = "acdinrtxy/123456789"
+_FALLBACK_CHAR_KEYS = "acdprtix/123456789"
 
 
 def _matches_any(ev: Any, *specs: str) -> bool:
@@ -140,20 +124,19 @@ class _StatusHandler(Handler):
     mouse_tracking = MouseTracking.buttons_only
 
     def __init__(self, *, view: str = HUB_VIEW_INBOX) -> None:
-        self._views: dict[str, InboxView | TreeView] = {
-            HUB_VIEW_INBOX: InboxView(),
-            HUB_VIEW_TREE: TreeView(),
-        }
-        self._view: InboxView | TreeView = self._views[normalize_hub_view(view)]
+        self._view = HubView()
+        self._focused_pane = normalize_hub_view(view)
+        self._pane_last_key: dict[str, str] = {}
         self.snapshot = StatusSnapshot(entries=[], session_panes={})
         self.visible_rows: list[VisibleRow] = []
         self._rendered_lines: list[BodyLine] = []
-        self._peek_action_hits: list[tuple[int, int, str]] = []
-        self._peek_action_y = -1
+        self._action_hits: list[tuple[int, int, str]] = []
+        self._action_y = -1
         self._last_left_w = 0
-        self._last_has_peek = False
+        self._last_has_details = False
         self.selected_idx = 0
-        self.scroll_offset = 0
+        self._tree_scroll = 0
+        self._agent_scroll = 0
         self._next_req_id = 0
         self._anim_frame = 0
         self.status_note = ""
@@ -168,153 +151,141 @@ class _StatusHandler(Handler):
         self.pending_rm: StatusEntry | None = None
         self._pending_action: tuple[int, str, bool] | None = None
         self._anim_task: asyncio.Task[None] | None = None
-        self._peek = PeekData()
 
     @property
     def view(self) -> str:
-        return self._view.name
+        return self._focused_pane
 
     @property
     def filter_text(self) -> str:
         return str(self._filter_edit.current_input)
 
-    @filter_text.setter
-    def filter_text(self, value: str) -> None:
-        self._filter_edit.clear()
-        if value:
-            self._filter_edit.add_text(value)
+    def _current_row(self) -> VisibleRow | None:
+        if 0 <= self.selected_idx < len(self.visible_rows):
+            return self.visible_rows[self.selected_idx]
+        return None
 
-    # --- View host callbacks ---
+    def _sync_focused_pane(self) -> None:
+        if (row := self._current_row()) is None:
+            return
+        self._pane_last_key[row.pane] = row.entry.key
+        if row.pane != self._focused_pane:
+            self._focused_pane = row.pane
+            self._emit_action({"action": "set_view", "view": self._focused_pane})
 
-    def note(self, msg: str) -> None:
-        self.status_note = msg
+    # --- Host interface exposed to HubView ---
+
+    def random_name(self) -> str:
+        return random_session_name()
+
+    def note(self, text: str) -> None:
+        self.status_note = text
         self._draw()
 
-    def redraw(self) -> None:
-        self._sync_peek()
+    def draw(self) -> None:
         self._draw()
 
-    def peek_lines_for(self, hc_id: str) -> list[str]:
-        return self._peek.lines if (hc_id and self._peek.hc_id == hc_id) else []
+    def rebuild_and_draw(self) -> None:
+        self._rebuild_visible()
+        self._draw()
 
-    def move(self, delta: int) -> None:
-        if rows := self.visible_rows:
-            prev = self.selected_idx
-            self.selected_idx = max(0, min(len(rows) - 1, self.selected_idx + delta))
-            self.status_note = ""
-            if self.selected_idx != prev:
-                self._sync_peek()
-            self._draw()
-
-    def select_key(self, key: str) -> bool:
+    def select_key(self, key: str) -> None:
         for idx, row in enumerate(self.visible_rows):
             if row.entry.key == key:
                 self.selected_idx = idx
-                self._sync_peek()
-                return True
-        return False
+                self._sync_focused_pane()
+                self._draw()
+                return
 
     def open_prompt(self, prompt: Prompt) -> None:
-        self._prompt = prompt
-        self._prompt_edit = make_line_edit(prompt.text)
         self.mode = Mode.PROMPT
-        self._draw()
-
-    def fail_prompt(self, msg: str) -> None:
-        if self._prompt is not None:
-            self._prompt.error = msg
+        self._prompt = prompt
+        self._prompt_edit.clear()
+        if prompt.text:
+            self._prompt_edit.add_text(prompt.text)
+        self.pending_rm = None
+        self.status_note = ""
         self._draw()
 
     def close_prompt(self) -> None:
-        self._reset_transient(clear_filter=False)
+        self.mode = Mode.NORMAL
+        self._prompt = None
 
-    def cancel_mode(self) -> None:
-        was_filter = self.mode == Mode.FILTER
-        self._reset_transient(clear_filter=was_filter)
-        if was_filter:
+    def confirm_delete(self, entry: StatusEntry) -> None:
+        self.mode = Mode.CONFIRM_RM
+        self.pending_rm = entry
+        self.status_note = ""
+        self._draw()
+
+    def cancel_mode(self, *, clear_filter: bool = False) -> None:
+        self._reset_transient(clear_filter=clear_filter)
+        if clear_filter:
             self._rebuild_visible()
         self._draw()
 
-    def confirm_delete(self, entry: StatusEntry) -> None:
-        self.pending_rm = entry
-        self.mode = Mode.CONFIRM_RM
-        self._draw()
+    # --- Kitty IPC & lifecycle ---
 
-    def rebuild_and_draw(self, *, preserve_key: str | None = None) -> None:
-        self._rebuild_visible(preserve_key=preserve_key)
-        self._sync_peek()
-        self._draw()
+    def _emit_action(self, payload: dict[str, Any]) -> None:
+        self.write(encode_hub_osc(payload))
+
+    def _emit_kitty_cmd(self, name: str, payload: dict[str, Any]) -> None:
+        self.write(encode_kitty_cmd(name, payload, no_response=True))
+
+    def _hide_float_locally(self) -> None:
+        self._hiding = True
+        self._stop_anim()
+        self._emit_kitty_cmd(
+            "set-float-spec", {"match": "self", "settings": ["hidden=yes"]}
+        )
 
     def run_action(
-        self, payload: dict[str, Any], *, ok_note: str = "", busy_note: str = ""
+        self,
+        payload: dict[str, Any],
+        *,
+        ok_note: str = "",
+        busy_note: str = "",
     ) -> None:
-        action = payload.get("action")
-        is_urgent = action == "back"
-        if not is_urgent and self._action_in_flight:
+        act = str(payload.get("action") or "")
+        if act in ("back", "focus", "open", "attach", "new_pane", "peek_float"):
+            self._hide_float_locally()
+            if act == "focus" and payload.get("window_id") is not None:
+                self._emit_kitty_cmd(
+                    "focus-window", {"match": f"id:{int(payload['window_id'])}"}
+                )
+                return
+            self._emit_action(payload)
             return
-        if action in ("back", "focus"):
-            self._on_hidden()
-        if action == "back":
-            self._reset_transient(clear_filter=True)
-            self.status_note = ""
-        if self._try_pty_action(payload):
-            return
-        if not is_urgent:
-            self._action_in_flight = True
-        if busy_note:
-            self.note(busy_note)
+
         self._next_req_id += 1
         req_id = self._next_req_id
-        if not is_urgent:
-            self._pending_action = (req_id, ok_note, True)
-        if not self._write_pty_raw(encode_hub_osc({**payload, "id": req_id})):
-            self._pending_action = None
-            self._finish_action(
-                "Hub PTY writer is not available",
-                ok_note=ok_note,
-                track_busy=not is_urgent,
-            )
-
-    # --- Kitty lifecycle & animation ---
+        self._pending_action = (req_id, ok_note, True)
+        self._action_in_flight = True
+        if busy_note:
+            self.status_note = busy_note
+            self._draw()
+        self._emit_action({**payload, "id": req_id})
 
     def initialize(self) -> None:
         self.cmd.set_cursor_visible(False)
         self.cmd.set_line_wrapping(False)
-        self._write_pty_raw(POINTER_PUSH_HAND.encode("ascii"))
+        self.write(POINTER_PUSH_HAND)
         self._draw()
-        self._write_pty_raw(encode_hub_osc({"action": "ready"}))
+        self._emit_action({"action": "ready"})
 
     def finalize(self) -> None:
         self._closing = True
         self._stop_anim()
-        self._write_pty_raw(POINTER_POP.encode("ascii"))
+        self.write(POINTER_POP)
         self.cmd.set_cursor_visible(True)
         self.cmd.set_line_wrapping(True)
 
-    def perform_default_key_action(self, ev: Any) -> bool:
-        if self.mode in (Mode.FILTER, Mode.PROMPT):
-            return False
-        return bool(super().perform_default_key_action(ev))
-
-    def on_resize(self, new_size: Any) -> None:
-        super().on_resize(new_size)
-        if not self._hiding:
-            self._draw()
-
-    def on_key(self, key_event: Any) -> None:
-        self.on_key_event(key_event)
-
     def on_interrupt(self) -> None:
-        if self.mode != Mode.NORMAL:
-            self.cancel_mode()
-        else:
-            self._on_escape_normal()
+        self.run_action({"action": "back"})
 
     def on_eot(self) -> None:
         if self.mode == Mode.FILTER:
             self._filter_edit.delete()
             self._rebuild_visible(snap_filter=True)
-            self._sync_peek()
             self._draw()
         elif self.mode == Mode.PROMPT and self._prompt is not None:
             self._prompt_edit.delete()
@@ -342,7 +313,6 @@ class _StatusHandler(Handler):
         return (
             not self._has_snapshot
             or (self._action_in_flight and bool(self.status_note))
-            or self._peek.loading
             or urgent > 0
             or working > 0
             or any(self._view.row_animates(r) for r in self.visible_rows)
@@ -359,127 +329,76 @@ class _StatusHandler(Handler):
             return
         if self._anim_task is not None and not self._anim_task.done():
             return
-        try:
-            loop = self.asyncio_loop
-        except (AttributeError, RuntimeError):
+        loop = getattr(self, "asyncio_loop", None)
+        if loop is None:
             return
 
         async def _tick() -> None:
             try:
-                while self._needs_animation():
+                while not self._closing and self._needs_animation():
                     await asyncio.sleep(_ANIM_INTERVAL)
-                    if not self._needs_animation():
+                    if self._closing or not self._needs_animation():
                         break
                     self._anim_frame = (self._anim_frame + 1) % 1000
                     self._draw()
             except asyncio.CancelledError:
                 return
-            finally:
-                if self._anim_task is asyncio.current_task():
-                    self._anim_task = None
 
         self._anim_task = loop.create_task(_tick())
 
-    # --- PTY DCS / OSC protocol ---
-
-    def _on_hidden(self) -> None:
-        self._hiding = True
-        self._stop_anim()
+    def on_resize(self, new_size: Any) -> None:
+        super().on_resize(new_size)
+        self._draw()
 
     def on_kitty_cmd_response(self, response: dict[str, Any]) -> None:
-        if self._closing or not isinstance(response, dict):
-            return
         kind = response.get("herdr")
-        if kind == "hidden":
-            self._on_hidden()
-        elif kind == "snapshot":
-            try:
-                snap, shown, view = decode_hub_snapshot(response)
-            except (TypeError, ValueError, KeyError):
-                return
+        if kind == "snapshot":
+            snap, shown, view = decode_hub_snapshot(response)
             self._apply_snapshot(snap, shown=shown, view=view)
-        elif kind == "peek":
-            hc_id, lines, err = decode_hub_peek(response)
-            if hc_id and hc_id == self._peek.hc_id:
-                self._peek = PeekData(
-                    hc_id=hc_id, lines=lines, error=err, loading=False
-                )
-                if not self._hiding:
-                    self._draw()
-        elif kind == "reply" and (pending := self._pending_action) is not None:
-            req_id, ok_note, track_busy = pending
-            if response.get("id") == req_id:
+        elif kind == "reply":
+            raw_id = response.get("id")
+            err = str(response["error"]) if response.get("error") else None
+            if self._pending_action is not None and raw_id == self._pending_action[0]:
+                _, ok_note, track_busy = self._pending_action
                 self._pending_action = None
-                raw_err = response.get("error")
-                self._finish_action(
-                    str(raw_err) if raw_err else None,
-                    ok_note=ok_note,
-                    track_busy=track_busy,
-                )
+                self._finish_action(err, ok_note=ok_note, track_busy=track_busy)
+            elif err:
+                self.note(err)
+        elif kind == "hidden":
+            self._hiding = True
+            self._stop_anim()
 
-    def _write_pty_raw(self, data: bytes) -> bool:
-        if self.__dict__.get("write") is None and not hasattr(self, "_schedule_write"):
-            return False
-        self.write(data)
-        return True
+    # --- State & selection ---
 
-    def _write_pty_cmds(self, *commands: tuple[str, dict[str, Any]]) -> bool:
-        return self._write_pty_raw(
-            b"".join(encode_kitty_cmd(n, p, no_response=True) for n, p in commands)
+    def _reset_transient(self, *, clear_filter: bool = False) -> None:
+        self.mode = Mode.NORMAL
+        self._prompt = None
+        self.pending_rm = None
+        if clear_filter:
+            self._filter_edit.clear()
+
+    def _focus_pane(self, target_pane: str) -> None:
+        norm = normalize_hub_view(target_pane)
+        indices = self._view.pane_indices(self.visible_rows, norm)
+        if not indices:
+            return
+        if (cur := self._current_row()) is not None:
+            self._pane_last_key[cur.pane] = cur.entry.key
+        changed = norm != self._focused_pane
+        self._focused_pane = norm
+        if changed:
+            self._emit_action({"action": "set_view", "view": norm})
+        saved_key = self._pane_last_key.get(norm)
+        target_idx = next(
+            (i for i in indices if self.visible_rows[i].entry.key == saved_key),
+            None,
         )
-
-    def _try_pty_action(self, payload: dict[str, Any]) -> bool:
-        action = payload.get("action")
-        if action == "back":
-            return self._write_pty_cmds(
-                ("set-float-spec", {"settings": ["hidden=yes"], "self": True})
-            )
-        if action == "focus" and payload.get("window_id") is not None:
-            wid = int(payload["window_id"])
-            return self._write_pty_cmds(
-                ("set-float-spec", {"settings": ["hidden=yes"], "self": True}),
-                ("focus-window", {"match": f"id:{wid}"}),
-            )
-        return False
-
-    def _sync_peek(self, *, force: bool = False) -> None:
-        if self._closing or self._hiding:
-            return
-        row = self._current_row()
-        entry = row.entry if row is not None else None
-        if entry is None or entry.section in ("machine", "session") or not entry.hc_id:
-            if self._peek.hc_id:
-                self._peek = PeekData()
-            return
-        if not force and self._peek.hc_id == entry.hc_id and not self._peek.loading:
-            return
-        keep_lines = self._peek.lines if self._peek.hc_id == entry.hc_id else []
-        self._peek = PeekData(
-            hc_id=entry.hc_id, lines=keep_lines, loading=not bool(keep_lines)
-        )
-        self._write_pty_raw(
-            encode_hub_osc(
-                {
-                    "action": "peek",
-                    "hc_id": entry.hc_id,
-                    "window_id": entry.window_id,
-                    "lines": _PEEK_LINES,
-                }
-            )
-        )
-
-    def _switch_view(self, target_view: str) -> None:
-        norm = normalize_hub_view(target_view)
-        if norm == self._view.name:
-            return
-        self._view = self._views[norm]
-        self.scroll_offset = 0
-        self.status_note = ""
-        self._reset_transient(clear_filter=True)
-        self.visible_rows = self._view.build_rows(self.snapshot, self.filter_text)
-        self.selected_idx = self._view.default_index(self.visible_rows)
-        self._write_pty_raw(encode_hub_osc({"action": "set_view", "view": norm}))
-        self._sync_peek(force=True)
+        if target_idx is None:
+            target_idx = self._view.default_index(self.visible_rows, norm)
+            if target_idx not in indices:
+                target_idx = indices[0]
+        self.selected_idx = target_idx
+        self._pane_last_key[norm] = self.visible_rows[target_idx].entry.key
         self._draw()
 
     def _apply_snapshot(
@@ -489,26 +408,28 @@ class _StatusHandler(Handler):
             return
         self._has_snapshot = True
         self.snapshot = snap
-        view_changed = False
+        pane_changed = False
         if view is not None:
             target = normalize_hub_view(view)
-            view_changed = target != self._view.name
-            self._view = self._views[target]
-        if shown or view_changed:
+            pane_changed = target != self._focused_pane
+            self._focused_pane = target
+        if shown or pane_changed:
             self._hiding = False
             self._anim_frame = 0
-            self.scroll_offset = 0
+            self._tree_scroll = 0
+            self._agent_scroll = 0
             self._reset_transient(clear_filter=True)
             self._view.reset_view_state()
             if not self._action_in_flight:
                 self.status_note = ""
             self.visible_rows = self._view.build_rows(self.snapshot, self.filter_text)
-            self.selected_idx = self._view.default_index(self.visible_rows)
-            self._peek = PeekData()
+            self.selected_idx = self._view.default_index(
+                self.visible_rows, self._focused_pane
+            )
+            self._sync_focused_pane()
         else:
             self._rebuild_visible()
         if not self._hiding:
-            self._sync_peek(force=True)
             self._draw()
 
     def _finish_action(
@@ -523,55 +444,45 @@ class _StatusHandler(Handler):
         elif err or ok_note or track_busy:
             self.note(err or ok_note)
 
-    # --- State & selection ---
-
-    def _current_row(self) -> VisibleRow | None:
-        rows = self.visible_rows
-        return rows[max(0, min(self.selected_idx, len(rows) - 1))] if rows else None
-
-    def _reset_transient(self, *, clear_filter: bool = True) -> None:
-        self.mode = Mode.NORMAL
-        self._prompt = None
-        self.pending_rm = None
-        if clear_filter:
-            self.filter_text = ""
-
-    def _rebuild_visible(
-        self, *, preserve_key: str | None = None, snap_filter: bool = False
-    ) -> None:
-        target_key = preserve_key or (
-            prev.entry.key if (prev := self._current_row()) is not None else None
+    def _rebuild_visible(self, *, snap_filter: bool = False) -> None:
+        prev_key = (
+            self.visible_rows[self.selected_idx].entry.key
+            if 0 <= self.selected_idx < len(self.visible_rows)
+            else None
         )
-        self.visible_rows = self._view.build_rows(self.snapshot, self.filter_text)
-        rows = self.visible_rows
-        found = target_key is not None and any(r.entry.key == target_key for r in rows)
-        if found and target_key is not None:
-            self.selected_idx = next(
-                i for i, r in enumerate(rows) if r.entry.key == target_key
-            )
-        if self.filter_text.strip() and rows:
-            best = max(r.match_score for r in rows)
-            if not found or (
-                snap_filter and rows[self.selected_idx].match_score < best
-            ):
-                self.selected_idx = next(
-                    (i for i, r in enumerate(rows) if r.match_score == best), 0
+        rows = self._view.build_rows(self.snapshot, self.filter_text)
+        self.visible_rows = rows
+
+        found = False
+        if prev_key is not None:
+            for idx, r in enumerate(rows):
+                if r.entry.key == prev_key:
+                    self.selected_idx = idx
+                    found = True
+                    break
+
+        if snap_filter and rows:
+            if not found or rows[self.selected_idx].match_score < 2:
+                self.selected_idx = max(
+                    range(len(rows)), key=lambda i: rows[i].match_score
                 )
-                self.scroll_offset = 0
+                self._tree_scroll = 0
+                self._agent_scroll = 0
         elif not found:
             self.selected_idx = (
-                max(0, min(self.selected_idx, len(rows) - 1)) if rows else 0
+                self._view.default_index(rows, self._focused_pane) if rows else 0
             )
+        self._sync_focused_pane()
 
     def _jump_digit(self, digit: int) -> None:
         for idx, row in enumerate(self.visible_rows):
-            if row.digit == digit:
+            if row.pane == self._focused_pane and row.digit == digit:
                 if idx == self.selected_idx:
-                    self._view.on_activate(row, self)
+                    self._view.on_second_select(row, self)
                 else:
                     self.selected_idx = idx
                     self.status_note = ""
-                    self._sync_peek()
+                    self._sync_focused_pane()
                     self._draw()
                 return
 
@@ -608,174 +519,228 @@ class _StatusHandler(Handler):
         cx, cy = int(mouse_event.cell_x), int(mouse_event.cell_y)
         if cy == 0:
             if 5 <= cx <= 6:
-                self._switch_view(HUB_VIEW_INBOX)
+                self._focus_pane(HUB_VIEW_TREE)
             elif 7 <= cx <= 9:
-                self._switch_view(HUB_VIEW_TREE)
+                self._focus_pane(HUB_VIEW_INBOX)
             return
 
-        if self._last_has_peek and cy == self._peek_action_y:
-            peek_x = cx - (2 + self._last_left_w)
-            for start_x, end_x, key in self._peek_action_hits:
-                if start_x <= peek_x <= end_x:
+        if self._last_has_details and cy == self._action_y:
+            details_x = cx - (2 + self._last_left_w)
+            for start_x, end_x, key in self._action_hits:
+                if start_x <= details_x <= end_x:
                     if key == "↵":
                         if (row := self._current_row()) is not None:
                             self._view.on_activate(row, self)
+                    elif key == "␣":
+                        self._dispatch_normal_key("space")
                     else:
                         self._dispatch_normal_key(key)
                     return
 
-        if self._last_has_peek and cx > self._last_left_w:
+        line_idx = cy - 1
+        if (
+            not (0 <= line_idx < len(self._rendered_lines))
+            or cx <= 0
+            or cx > self._last_left_w
+        ):
             return
-        body_idx = cy - 1
-        if not (0 <= body_idx < len(self._rendered_lines)):
+        body_line = self._rendered_lines[line_idx]
+        if body_line.row_idx is None:
+            if body_line.section_click:
+                self._focus_pane(body_line.section_click)
             return
-        row_idx = self._rendered_lines[body_idx].row_idx
-        if row_idx is None or not (0 <= row_idx < len(self.visible_rows)):
+        row_idx = body_line.row_idx
+        if not (0 <= row_idx < len(self.visible_rows)):
             return
         row = self.visible_rows[row_idx]
+        left_col = cx - 1
         if (
             row.chevron_cols is not None
-            and row.chevron_cols[0] <= cx - 1 <= row.chevron_cols[1]
+            and row.chevron_cols[0] <= left_col <= row.chevron_cols[1]
+            and self._view.on_chevron_click(row, self)
         ):
+            return
+        if row_idx == self.selected_idx:
+            self._view.on_second_select(row, self)
+        else:
             self.selected_idx = row_idx
             self.status_note = ""
-            if self._view.on_chevron_click(row, self):
-                return
-        if row_idx == self.selected_idx:
-            if self.mode == Mode.FILTER:
-                self.mode = Mode.NORMAL
-            self._view.on_activate(row, self)
+            self._sync_focused_pane()
+            self._draw()
+
+    def move(self, delta: int) -> None:
+        if not self.visible_rows:
             return
-        self.selected_idx = row_idx
+        if delta <= -10_000 or delta >= 10_000:
+            indices = self._view.pane_indices(self.visible_rows, self._focused_pane)
+            target = (
+                (indices[0] if delta < 0 else indices[-1])
+                if indices
+                else (0 if delta < 0 else len(self.visible_rows) - 1)
+            )
+            self.selected_idx = target
+        else:
+            self.selected_idx = max(
+                0, min(len(self.visible_rows) - 1, self.selected_idx + delta)
+            )
         self.status_note = ""
-        self._sync_peek()
+        self._sync_focused_pane()
         self._draw()
 
     def _on_escape_normal(self) -> None:
         if self.filter_text:
-            self.filter_text = ""
-            self._rebuild_visible()
-            self._sync_peek()
-            self._draw()
+            self.cancel_mode(clear_filter=True)
+        elif self.status_note:
+            self.note("")
         else:
             self.run_action({"action": "back"})
 
-    def _confirm_rm(self, ch: str) -> None:
-        entry = self.pending_rm
-        self.pending_rm = None
-        self.mode = Mode.NORMAL
-        if ch.lower() != "y" or entry is None:
-            self.note("cancelled")
+    def _dispatch_normal_key(self, key: str) -> None:
+        if key == "tab":
+            target = (
+                HUB_VIEW_TREE
+                if self._focused_pane == HUB_VIEW_INBOX
+                else HUB_VIEW_INBOX
+            )
+            self._focus_pane(target)
             return
-        if spec := delete_action_for_entry(entry):
-            payload, ok_note, busy_note = spec
-            self.run_action(payload, ok_note=ok_note, busy_note=busy_note)
-
-    def _dispatch_normal_key(self, key: str) -> bool:
         if key in _MOVE_DELTAS:
             self.move(_MOVE_DELTAS[key])
-            return True
-        if len(key) == 1 and "1" <= key <= "9":
-            self._jump_digit(int(key))
-            return True
-        if key == "tab":
-            self._switch_view(
-                HUB_VIEW_TREE if self._view.name == HUB_VIEW_INBOX else HUB_VIEW_INBOX
-            )
-            return True
+            return
         if key == "/":
             self.mode = Mode.FILTER
-            self.note("")
-            return True
-        if key == "q":
-            self.run_action({"action": "back"})
-            return True
-        if key == "o":
-            if (row := self._current_row()) is not None:
-                self._view.on_activate(row, self)
-            return True
-        mapped = {"h": "left", "l": "right", " ": "space"}.get(key, key)
-        return self._view.on_key(mapped, self._current_row(), self.snapshot, self)
-
-    def on_text(self, text: str, _in_bracketed_paste: bool = False) -> None:
-        if not _in_bracketed_paste and text == "\x1b":
-            self.on_interrupt()
+            self.status_note = ""
+            self._draw()
             return
-        if not _in_bracketed_paste and text == "\t" and self.mode == Mode.NORMAL:
+        if len(key) == 1 and "1" <= key <= "9":
+            self._jump_digit(int(key))
+            return
+        self._view.on_key(key, self._current_row(), self.snapshot, self)
+
+    def on_text(
+        self, text: str, in_bracketed_paste: bool = False, in_repeat: bool = False
+    ) -> None:
+        del in_bracketed_paste, in_repeat
+        if self._closing or self._hiding or not text:
+            return
+        if self.mode == Mode.NORMAL and text == "\t":
             self._dispatch_normal_key("tab")
             return
-        printable = "".join(c for c in text if c.isprintable())
+        printable = "".join(ch for ch in text if ch.isprintable())
         if not printable:
             return
         if self.mode == Mode.FILTER:
             self._filter_edit.add_text(printable)
             self._rebuild_visible(snap_filter=True)
-            self._sync_peek()
             self._draw()
         elif self.mode == Mode.PROMPT and self._prompt is not None:
             self._prompt_edit.add_text(printable)
             self._prompt.text = str(self._prompt_edit.current_input)
             self._prompt.error = ""
             self._draw()
-        elif not _in_bracketed_paste:
-            if self.mode == Mode.CONFIRM_RM:
-                self._confirm_rm(printable[0])
-                return
-            for idx, ch in enumerate(printable):
-                if self.mode != Mode.NORMAL:
-                    self.on_text(printable[idx:], False)
-                    return
-                if self._dispatch_normal_key(ch) and ch == "q":
-                    return
-
-    def on_key_event(self, ev: Any, _in_bracketed_paste: bool = False) -> None:
-        if ev.type not in (1, 2) or ev.key.endswith(
-            ("_SHIFT", "_CONTROL", "_ALT", "_SUPER", "_HYPER", "_META", "_LOCK")
-        ):
-            return
-        if self.mode == Mode.CONFIRM_RM:
-            if ev.type == 1:
-                yes = _matches_any(ev, "y", "shift+y") or ev.text.lower() == "y"
-                self._confirm_rm("y" if yes else "n")
-            return
-        if self.mode == Mode.FILTER:
-            if _matches_any(ev, "esc", "ctrl+c"):
-                self.cancel_mode()
-            elif _matches_any(ev, "enter", "kp_enter"):
-                self.mode = Mode.NORMAL
+        elif self.mode == Mode.CONFIRM_RM:
+            self._handle_confirm_char(printable[0])
+        elif printable.startswith("/") and len(printable) > 1:
+            self.mode = Mode.FILTER
+            self.status_note = ""
+            self._filter_edit.add_text(printable[1:])
+            self._rebuild_visible(snap_filter=True)
+            self._draw()
+        elif len(printable) == 1:
+            ch = printable
+            if ch == "q":
+                self.run_action({"action": "back"})
+            elif ch == "o":
                 if (row := self._current_row()) is not None:
                     self._view.on_activate(row, self)
-            elif _matches_any(ev, "down", "ctrl+n"):
-                self.move(1)
-            elif _matches_any(ev, "up", "ctrl+p"):
-                self.move(-1)
-            elif edit_line_key(self._filter_edit, ev):
-                self._rebuild_visible(snap_filter=True)
-                self._sync_peek()
-                self._draw()
-            elif _is_plain(ev):
-                self.on_text(ev.text)
-            return
-        if self.mode == Mode.PROMPT and (pr := self._prompt) is not None:
-            if _matches_any(ev, "esc", "ctrl+c"):
-                self.cancel_mode()
-            elif _matches_any(ev, "enter", "kp_enter"):
-                self._view.submit_prompt(pr, self.snapshot, self)
-            elif edit_line_key(self._prompt_edit, ev):
-                pr.text = str(self._prompt_edit.current_input)
-                pr.error = ""
-                self._draw()
-            elif _is_plain(ev):
-                self.on_text(ev.text)
-            return
+            elif ch == " ":
+                self._dispatch_normal_key("space")
+            elif ch == "h":
+                self._dispatch_normal_key("left")
+            elif ch == "l":
+                self._dispatch_normal_key("right")
+            else:
+                self._dispatch_normal_key(ch)
 
+    def _handle_confirm_char(self, ch: str) -> None:
+        if ch.lower() == "y" and self.pending_rm is not None:
+            entry = self.pending_rm
+            self._reset_transient()
+            if (spec := delete_action_for_entry(entry)) is not None:
+                action, ok_note, busy_note = spec
+                self.run_action(action, ok_note=ok_note, busy_note=busy_note)
+            else:
+                self._draw()
+            return
+        self._reset_transient()
+        self.note("cancelled")
+
+    def _on_key_confirm_rm(self, ev: Any) -> None:
+        if ev.type != 1:
+            return
+        if ev.matches("y") or (ev.text and ev.text.lower() == "y"):
+            self._handle_confirm_char("y")
+        elif _matches_any(ev, "esc", "ctrl+c", "n") or ev.text:
+            self._handle_confirm_char("n")
+
+    def _on_key_filter(self, ev: Any) -> None:
+        if ev.type not in (1, 2):
+            return
+        if _matches_any(ev, "esc", "ctrl+c"):
+            self.cancel_mode(clear_filter=True)
+        elif _matches_any(ev, "enter", "kp_enter"):
+            self.mode = Mode.NORMAL
+            if (row := self._current_row()) is not None:
+                self._view.on_activate(row, self)
+            else:
+                self._draw()
+        elif _matches_any(ev, "down", "ctrl+n"):
+            self.move(1)
+        elif _matches_any(ev, "up", "ctrl+p"):
+            self.move(-1)
+        elif edit_line_key(self._filter_edit, ev):
+            self._rebuild_visible(snap_filter=True)
+            self._draw()
+
+    def _on_key_prompt(self, ev: Any) -> None:
+        if ev.type not in (1, 2) or self._prompt is None:
+            return
+        if _matches_any(ev, "esc", "ctrl+c"):
+            self.cancel_mode()
+        elif _matches_any(ev, "enter", "kp_enter"):
+            self._prompt.text = str(self._prompt_edit.current_input)
+            self._view.submit_prompt(self._prompt, self.snapshot, self)
+        elif edit_line_key(self._prompt_edit, ev):
+            self._prompt.text = str(self._prompt_edit.current_input)
+            self._prompt.error = ""
+            self._draw()
+
+    def on_key(self, key_event: Any) -> None:
+        self.on_key_event(key_event)
+
+    def on_key_event(self, key_event: Any, in_bracketed_paste: bool = False) -> None:
+        del in_bracketed_paste
+        if self._closing or self._hiding:
+            return
+        ev = key_event
+        if self.mode == Mode.CONFIRM_RM:
+            self._on_key_confirm_rm(ev)
+            return
+        if self.mode == Mode.FILTER:
+            self._on_key_filter(ev)
+            return
+        if self.mode == Mode.PROMPT:
+            self._on_key_prompt(ev)
+            return
+        if ev.type not in (1, 2):
+            return
         for specs, delta in _MOVE_SPECS:
             if _matches_any(ev, *specs):
                 self.move(delta)
                 return
         for specs, nav in _NAV_SPECS:
             if _matches_any(ev, *specs):
-                self._view.on_key(nav, self._current_row(), self.snapshot, self)
+                self._dispatch_normal_key(nav)
                 return
         if ev.type != 1:
             return
@@ -801,15 +766,15 @@ class _StatusHandler(Handler):
 
     def _top_border(self, cols: int) -> str:
         urgent, working = self._counts()
-        in_inbox = self._view.name == HUB_VIEW_INBOX
+        in_tree = self._focused_pane == HUB_VIEW_TREE
         bolt_col = (
             YELLOW if (urgent and pulse_bright(self._anim_frame)) or urgent else CYAN
         )
         left = [
             Seg(" "),
             Seg(f"{ICON_BOLT} ", bolt_col, bold=urgent > 0),
-            Seg(f"{ICON_INBOX} ", TEXT if in_inbox else SURFACE2, bold=in_inbox),
-            Seg(f"{ICON_TREE} ", TEXT if not in_inbox else SURFACE2, bold=not in_inbox),
+            Seg(f"{ICON_TREE} ", TEXT if in_tree else SURFACE2, bold=in_tree),
+            Seg(f"{ICON_INBOX} ", TEXT if not in_tree else SURFACE2, bold=not in_tree),
         ]
         right: list[Seg] = []
         if self._has_snapshot:
@@ -842,9 +807,15 @@ class _StatusHandler(Handler):
             ft = truncate(self.filter_text, max(8, cols - 16))
             left = [Seg(f" {ICON_SEARCH} ", CYAN), Seg(f"{ft} · Esc ", OV1)]
         elif self._has_snapshot:
-            max_d = max((r.digit or 0 for r in self.visible_rows), default=0)
-            other_ic = ICON_TREE if self._view.name == HUB_VIEW_INBOX else ICON_INBOX
+            in_agents = self._focused_pane == HUB_VIEW_INBOX
+            pane_idxs = self._view.pane_indices(self.visible_rows, self._focused_pane)
+            max_d = max((self.visible_rows[i].digit or 0 for i in pane_idxs), default=0)
+            other_ic = ICON_TREE if in_agents else ICON_INBOX
             left = [Seg(" ")]
+            if in_agents:
+                left.extend([Seg("␣", SUB1, bold=True), Seg(f" {ICON_TERM}  ", OV0)])
+            else:
+                left.extend([Seg("a", SUB1, bold=True), Seg(f" {ICON_PLUS}  ", OV0)])
             if max_d:
                 left.extend(
                     [Seg(f"1-{max_d}", SUB1, bold=True), Seg(f" {ICON_JUMP}  ", OV0)]
@@ -857,10 +828,13 @@ class _StatusHandler(Handler):
                     Seg(f" {other_ic} ", OV0),
                 ]
             )
-            if self.visible_rows:
-                right = [
-                    Seg(f" {self.selected_idx + 1}/{len(self.visible_rows)} ", OV1)
-                ]
+            if pane_idxs:
+                pos = (
+                    pane_idxs.index(self.selected_idx) + 1
+                    if self.selected_idx in pane_idxs
+                    else 1
+                )
+                right = [Seg(f" {pos}/{len(pane_idxs)} ", OV1)]
         return render_border_line("╰", "╯", left, right, cols)
 
     def _render_tray(self, inner: int) -> tuple[list[str], int | None]:
@@ -941,9 +915,9 @@ class _StatusHandler(Handler):
 
         if not self._has_snapshot:
             self._rendered_lines = []
-            self._peek_action_hits = []
-            self._peek_action_y = -1
-            self._last_has_peek = False
+            self._action_hits = []
+            self._action_y = -1
+            self._last_has_details = False
             blank = fit_segs([], inner)
             self._write_frame(
                 top=self._top_border(cols),
@@ -959,54 +933,42 @@ class _StatusHandler(Handler):
             )
             return
 
-        show_peek = cols >= _PEEK_MIN_COLS
-        left_w = max(28, min(58, (inner * 42) // 100)) if show_peek else inner
-        peek_w = max(0, inner - left_w - 1) if show_peek else 0
+        show_details = cols >= _DETAILS_MIN_COLS
+        left_w = max(28, min(58, (inner * 42) // 100)) if show_details else inner
+        details_w = max(0, inner - left_w - 1) if show_details else 0
 
-        body_lines = self._view.render_body(
+        page, self._tree_scroll, self._agent_scroll = self._view.render_split_body(
             self.visible_rows,
-            self.snapshot,
             left_w,
+            max_body,
             selected_idx=self.selected_idx,
+            focused_pane=self._focused_pane,
+            tree_scroll=self._tree_scroll,
+            agent_scroll=self._agent_scroll,
             filtering=bool(self.filter_text),
             frame=frame,
         )
-
-        sel_indices = [
-            i for i, ln in enumerate(body_lines) if ln.row_idx == self.selected_idx
-        ]
-        sel_start = sel_indices[0] if sel_indices else 0
-        sel_end = sel_indices[-1] if sel_indices else 0
-
-        max_scroll = max(0, len(body_lines) - max_body)
-        self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
-        if sel_start < self.scroll_offset:
-            self.scroll_offset = sel_start
-        elif sel_end >= self.scroll_offset + max_body:
-            self.scroll_offset = min(max_scroll, sel_end - max_body + 1)
-
-        page = body_lines[self.scroll_offset : self.scroll_offset + max_body]
         self._rendered_lines = page
         self._last_left_w = left_w
-        self._last_has_peek = show_peek and peek_w > 0
+        self._last_has_details = show_details and details_w > 0
 
         cur_row = self._current_row()
         cur_entry = cur_row.entry if cur_row is not None else None
         blank_left = fit_segs([], left_w)
-        if show_peek and peek_w > 0:
-            peek_lines, action_hits = render_peek(
-                cur_entry, self.snapshot, self._peek, peek_w, max_body, frame=frame
+        if show_details and details_w > 0:
+            detail_lines, action_hits = render_details(
+                cur_entry, self.snapshot, details_w, max_body, frame=frame
             )
-            self._peek_action_hits = action_hits
-            self._peek_action_y = 1 + max_body - 1 if action_hits else -1
+            self._action_hits = action_hits
+            self._action_y = 1 + max_body - 1 if action_hits else -1
             sep = style("│", fg=DIVIDER)
             combined = [
-                f"{page[i].text if i < len(page) else blank_left}{sep}{peek_lines[i]}"
+                f"{page[i].text if i < len(page) else blank_left}{sep}{detail_lines[i]}"
                 for i in range(max_body)
             ]
         else:
-            self._peek_action_hits = []
-            self._peek_action_y = -1
+            self._action_hits = []
+            self._action_y = -1
             combined = [
                 page[i].text if i < len(page) else blank_left for i in range(max_body)
             ]
