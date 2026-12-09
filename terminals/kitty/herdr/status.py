@@ -43,6 +43,8 @@ from herdr.common import (
 )
 from herdr.sessions import SessionsView
 from herdr.tui import (
+    POINTER_POP,
+    POINTER_PUSH_HAND,
     BaseHandler,
     EventType,
     MouseButton,
@@ -52,7 +54,10 @@ from herdr.tui import (
     VisibleRow,
     confirm_delete_text,
     delete_action_for_entry,
+    edit_line_key,
+    make_line_edit,
     pending_update,
+    render_edit_footer,
     render_top_border,
     spinner,
     styled,
@@ -99,7 +104,9 @@ class _StatusHandler(BaseHandler):
         self.selected_idx = self.scroll_offset = self._next_req_id = (
             self._anim_frame
         ) = 0
-        self.status_note = self.filter_text = ""
+        self.status_note = ""
+        self._filter_edit = make_line_edit()
+        self._prompt_edit = make_line_edit()
         self.mode = "normal"  # "normal" | "filter" | "prompt" | "confirm_rm"
         self._show_hint = self._closing = self._has_snapshot = False
         self._hiding = self._action_in_flight = False
@@ -112,6 +119,16 @@ class _StatusHandler(BaseHandler):
     @property
     def view(self) -> str:
         return self._view.name
+
+    @property
+    def filter_text(self) -> str:
+        return str(self._filter_edit.current_input)
+
+    @filter_text.setter
+    def filter_text(self, value: str) -> None:
+        self._filter_edit.clear()
+        if value:
+            self._filter_edit.add_text(value)
 
     # --- View host callbacks ---
 
@@ -136,7 +153,9 @@ class _StatusHandler(BaseHandler):
         return False
 
     def open_prompt(self, prompt: Prompt) -> None:
-        self._prompt, self.mode = prompt, "prompt"
+        self._prompt = prompt
+        self._prompt_edit = make_line_edit(prompt.text)
+        self.mode = "prompt"
         self._draw()
 
     def fail_prompt(self, msg: str) -> None:
@@ -198,14 +217,23 @@ class _StatusHandler(BaseHandler):
     def initialize(self) -> None:
         self.cmd.set_cursor_visible(False)
         self.cmd.set_line_wrapping(False)
+        self._write_pty_raw(POINTER_PUSH_HAND.encode("ascii"))
         self._draw()
         self._write_pty_raw(encode_hub_osc({"action": "ready"}))
 
     def finalize(self) -> None:
         self._closing = True
         self._stop_anim()
+        self._write_pty_raw(POINTER_POP.encode("ascii"))
         self.cmd.set_cursor_visible(True)
         self.cmd.set_line_wrapping(True)
+
+    def perform_default_key_action(self, ev: Any) -> bool:
+        if self.mode in ("filter", "prompt"):
+            return False
+        if hasattr(super(), "perform_default_key_action"):
+            return bool(super().perform_default_key_action(ev))
+        return False
 
     def on_resize(self, new_size: Any) -> None:
         if hasattr(super(), "on_resize"):
@@ -520,11 +548,12 @@ class _StatusHandler(BaseHandler):
         if not printable:
             return
         if self.mode == "filter":
-            self.filter_text += printable
+            self._filter_edit.add_text(printable)
             self._rebuild_visible(snap_filter=True)
             self._draw()
         elif self.mode == "prompt" and self._prompt is not None:
-            self._prompt.text += printable
+            self._prompt_edit.add_text(printable)
+            self._prompt.text = str(self._prompt_edit.current_input)
             self._prompt.error = ""
             self._draw()
         elif not _in_bracketed_paste:
@@ -559,13 +588,8 @@ class _StatusHandler(BaseHandler):
                 self.move(1)
             elif _matches_any(ev, "up", "ctrl+p"):
                 self.move(-1)
-            elif ev.matches("backspace"):
-                self.filter_text = self.filter_text[:-1]
+            elif edit_line_key(self._filter_edit, ev):
                 self._rebuild_visible(snap_filter=True)
-                self._draw()
-            elif _matches_any(ev, "ctrl+u", "ctrl+w"):
-                self.filter_text = ""
-                self._rebuild_visible()
                 self._draw()
             elif _is_plain(ev):
                 self.on_text(ev.text)
@@ -575,11 +599,9 @@ class _StatusHandler(BaseHandler):
                 self.cancel_mode()
             elif _matches_any(ev, "enter", "kp_enter"):
                 self._view.submit_prompt(pr, self.snapshot, self)
-            elif ev.matches("backspace"):
-                pr.text, pr.error = pr.text[:-1], ""
-                self._draw()
-            elif _matches_any(ev, "ctrl+u", "ctrl+w"):
-                pr.text = pr.error = ""
+            elif edit_line_key(self._prompt_edit, ev):
+                pr.text = str(self._prompt_edit.current_input)
+                pr.error = ""
                 self._draw()
             elif _is_plain(ev):
                 self.on_text(ev.text)
@@ -625,30 +647,41 @@ class _StatusHandler(BaseHandler):
             or bool(self.filter_text or self.status_note or self.snapshot.error)
         )
 
-    def _render_footer(self, inner_cols: int) -> str:
+    def _render_footer(self, inner_cols: int) -> tuple[str, int | None]:
         if self.mode == "filter":
             empty = bool(self.filter_text.strip()) and not self.visible_rows
-            hint = "no matches · Esc clear" if empty else "Enter open · Esc clear"
-            return styled(
-                truncate(f" / {self.filter_text}█  ({hint})", inner_cols),
-                fg="red" if empty else "cyan",
-                bold=True,
-            )
+            hint = "  (no matches · Esc)" if empty else "  (Enter open · Esc)"
+            text, cur_x = render_edit_footer(" / ", self._filter_edit, hint, inner_cols)
+            return styled(text, fg="red" if empty else "cyan", bold=True), cur_x
         if self.mode == "prompt" and (pr := self._prompt) is not None:
-            body = f"{pr.label}: {pr.prefix}{pr.text}█"
-            text = f" {pr.error} | {body}" if pr.error else f" {body}  ({pr.hint})"
-            return styled(
-                truncate(text, inner_cols), fg="red" if pr.error else "cyan", bold=True
+            prefix = (
+                f" {pr.error} | {pr.label}: {pr.prefix}"
+                if pr.error
+                else f" {pr.label}: {pr.prefix}"
             )
+            hint = "" if pr.error else f"  ({pr.hint})"
+            text, cur_x = render_edit_footer(
+                prefix, self._prompt_edit, hint, inner_cols
+            )
+            return styled(text, fg="red" if pr.error else "cyan", bold=True), cur_x
         if self.mode == "confirm_rm" and self.pending_rm is not None:
-            return styled(
-                truncate(f" {confirm_delete_text(self.pending_rm)} [y/N]", inner_cols),
-                fg="yellow",
-                bold=True,
+            return (
+                styled(
+                    truncate(
+                        f" {confirm_delete_text(self.pending_rm)} [y/N]", inner_cols
+                    ),
+                    fg="yellow",
+                    bold=True,
+                ),
+                None,
             )
         if self.filter_text:
-            return styled(
-                truncate(f" [/{self.filter_text}] · Esc clear", inner_cols), dim=True
+            return (
+                styled(
+                    truncate(f" [/{self.filter_text}] · Esc clear", inner_cols),
+                    dim=True,
+                ),
+                None,
             )
         if self.status_note:
             note = (
@@ -656,18 +689,25 @@ class _StatusHandler(BaseHandler):
                 if self._action_in_flight
                 else f" {self.status_note}"
             )
-            return styled(
-                truncate(note, inner_cols),
-                fg="cyan" if self._action_in_flight else None,
-                dim=not self._action_in_flight,
+            return (
+                styled(
+                    truncate(note, inner_cols),
+                    fg="cyan" if self._action_in_flight else None,
+                    dim=not self._action_in_flight,
+                ),
+                None,
             )
         if self._show_hint:
-            return styled(truncate(f" {self._view.hint_text}", inner_cols), dim=True)
-        if self.snapshot.error:
-            return styled(
-                truncate(f" err: {self.snapshot.error}", inner_cols), fg="red"
+            return (
+                styled(truncate(f" {self._view.hint_text}", inner_cols), dim=True),
+                None,
             )
-        return ""
+        if self.snapshot.error:
+            return (
+                styled(truncate(f" err: {self.snapshot.error}", inner_cols), fg="red"),
+                None,
+            )
+        return "", None
 
     def _write_frame(
         self,
@@ -690,15 +730,26 @@ class _StatusHandler(BaseHandler):
             top_border,
             *(_box(line) for line in body[: min(list_rows, max_body)]),
         ]
+        cursor_xy: tuple[int, int] | None = None
         if show_footer:
             if len(framed) + 3 <= rows:
                 framed.append(styled(f"├{'─' * inner}┤", dim=True))
-            framed.append(_box(self._render_footer(inner)))
+            footer_y = len(framed)
+            footer_text, cur_x = self._render_footer(inner)
+            framed.append(_box(footer_text))
+            if cur_x is not None and footer_y < rows:
+                cursor_xy = (1 + cur_x, footer_y)
         framed.append(styled(f"╰{'─' * inner}╯", dim=True))
         with pending_update(self.write):
             self.cmd.clear_screen()
             self.cmd.set_cursor_position(0, 0)
             self.write("\r\n".join(framed[:rows]))
+            if cursor_xy is not None:
+                self.cmd.set_cursor_shape("beam")
+                self.cmd.set_cursor_position(*cursor_xy)
+                self.cmd.set_cursor_visible(True)
+            else:
+                self.cmd.set_cursor_visible(False)
         self._sync_anim()
 
     def _draw(self) -> None:

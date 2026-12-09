@@ -82,8 +82,12 @@ def _opt_import(name: str) -> Any:
 
 _fdt = _opt_import("kitty.fast_data_types")
 _tui_handler = _opt_import("kittens.tui.handler")
+_tui_line_edit = _opt_import("kittens.tui.line_edit")
 _tui_loop = _opt_import("kittens.tui.loop")
 _tui_ops = _opt_import("kittens.tui.operations")
+
+POINTER_PUSH_HAND = "\x1b]22;>pointer\x1b\\"
+POINTER_POP = "\x1b]22;<\x1b\\"
 
 styled: Callable[..., str] = (
     _tui_ops.styled if _tui_ops is not None else (lambda text, **_kw: text)
@@ -102,6 +106,7 @@ if TYPE_CHECKING:
         def write(self, data: bytes | str) -> None: ...
         def on_resize(self, new_size: Any) -> None: ...
         def on_mouse_event(self, mouse_event: Any) -> None: ...
+        def perform_default_key_action(self, key_event: Any) -> bool: ...
 else:
     BaseHandler: Any = _tui_handler.Handler if _tui_handler is not None else object
 
@@ -109,6 +114,7 @@ TuiLoop: Any = _tui_loop.Loop if _tui_loop is not None else None
 MouseTracking: Any = getattr(_tui_ops, "MouseTracking", None)
 MouseButton: Any = getattr(_tui_loop, "MouseButton", None)
 EventType: Any = getattr(_tui_loop, "EventType", None)
+_KittyLineEdit: Any = getattr(_tui_line_edit, "LineEdit", None)
 
 
 class Seg(NamedTuple):
@@ -389,4 +395,144 @@ def render_top_border(
         styled(f"╭{'─' * left_fill}", dim=True)
         + styled(title, fg=color, bold=True)
         + styled(f"{'─' * (avail - left_fill)}╮", dim=True)
+    )
+
+
+class _FallbackLineEdit:
+    """Minimal fallback matching kittens.tui.line_edit.LineEdit outside Kitty."""
+
+    def __init__(self) -> None:
+        self.current_input = ""
+        self.cursor_pos = 0
+
+    def clear(self) -> None:
+        self.current_input = ""
+        self.cursor_pos = 0
+
+    def split_at_cursor(self) -> tuple[str, str]:
+        idx = (
+            truncate_index(self.current_input, self.cursor_pos)
+            if self.cursor_pos
+            else 0
+        )
+        return self.current_input[:idx], self.current_input[idx:]
+
+    def add_text(self, text: str) -> None:
+        before, after = self.split_at_cursor()
+        self.current_input = before + text + after
+        self.cursor_pos = wcswidth(before + text)
+
+    def backspace(self) -> bool:
+        before, after = self.split_at_cursor()
+        if not before:
+            return False
+        self.current_input = before[:-1] + after
+        self.cursor_pos = wcswidth(before[:-1])
+        return True
+
+    def delete(self) -> bool:
+        before, after = self.split_at_cursor()
+        if not after:
+            return False
+        self.current_input = before + after[1:]
+        return True
+
+    def left(self) -> bool:
+        before, _ = self.split_at_cursor()
+        if not before:
+            return False
+        self.cursor_pos = wcswidth(before[:-1])
+        return True
+
+    def right(self) -> bool:
+        before, after = self.split_at_cursor()
+        if not after:
+            return False
+        self.cursor_pos = wcswidth(before + after[0])
+        return True
+
+    def home(self) -> bool:
+        if not self.cursor_pos:
+            return False
+        self.cursor_pos = 0
+        return True
+
+    def end(self) -> bool:
+        total = wcswidth(self.current_input)
+        if self.cursor_pos == total:
+            return False
+        self.cursor_pos = total
+        return True
+
+    def on_key(self, ev: Any) -> bool:
+        if ev.matches("home") or ev.matches("ctrl+a"):
+            return self.home()
+        if ev.matches("end") or ev.matches("ctrl+e"):
+            return self.end()
+        if ev.matches("backspace"):
+            self.backspace()
+            return True
+        if ev.matches("delete") or ev.matches("ctrl+d"):
+            self.delete()
+            return True
+        if ev.matches("left") or ev.matches("ctrl+b"):
+            self.left()
+            return True
+        if ev.matches("right") or ev.matches("ctrl+f"):
+            self.right()
+            return True
+        return False
+
+
+def make_line_edit(initial: str = "") -> Any:
+    ed = _KittyLineEdit() if _KittyLineEdit is not None else _FallbackLineEdit()
+    if initial:
+        ed.add_text(initial)
+    return ed
+
+
+def edit_line_key(ed: Any, ev: Any) -> bool:
+    if ev.matches("ctrl+u"):
+        ed.clear()
+        return True
+    if ev.matches("ctrl+k"):
+        before, _ = ed.split_at_cursor()
+        ed.current_input = str(before)
+        ed.cursor_pos = wcswidth(ed.current_input)
+        return True
+    if ev.matches("ctrl+w"):
+        before, after = ed.split_at_cursor()
+        trimmed = str(before).rstrip()
+        cut = trimmed.rfind(" ")
+        nbefore = trimmed[: cut + 1] if cut >= 0 else ""
+        ed.current_input = nbefore + str(after)
+        ed.cursor_pos = wcswidth(nbefore)
+        return True
+    return bool(ed.on_key(ev))
+
+
+def render_edit_footer(
+    prefix: str, ed: Any, hint: str, inner_cols: int
+) -> tuple[str, int]:
+    """Format an editable footer line and return (plain_text, cursor_inner_x)."""
+    text = str(ed.current_input).replace("\r", " ").replace("\n", " ")
+    pref_w = wcswidth(prefix)
+    cur_pos = int(ed.cursor_pos)
+    if pref_w + wcswidth(text) + wcswidth(hint) <= inner_cols:
+        return f"{prefix}{text}{hint}", min(inner_cols - 1, pref_w + cur_pos)
+    if pref_w + wcswidth(text) <= inner_cols:
+        return f"{prefix}{text}", min(inner_cols - 1, pref_w + cur_pos)
+
+    avail = max(1, inner_cols - pref_w)
+    before, after = ed.split_at_cursor()
+    before_s = str(before).replace("\r", " ").replace("\n", " ")
+    after_s = str(after).replace("\r", " ").replace("\n", " ")
+    # Keep cursor visible by trimming left side of before_s if needed.
+    max_before = max(0, avail - 1)
+    while before_s and wcswidth(before_s) > max_before:
+        before_s = before_s[1:]
+    rem_after = max(0, avail - wcswidth(before_s))
+    vis_after = after_s[: truncate_index(after_s, rem_after)] if rem_after else ""
+    return f"{prefix}{before_s}{vis_after}", min(
+        inner_cols - 1, pref_w + wcswidth(before_s)
     )
