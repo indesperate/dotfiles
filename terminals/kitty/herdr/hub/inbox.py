@@ -5,7 +5,6 @@ from typing import Any
 from ..common import (
     HUB_VIEW_INBOX,
     INBOX_SECTIONS,
-    OSC_UNSEEN_STATES,
     StatusEntry,
     StatusSnapshot,
 )
@@ -17,7 +16,6 @@ from .ui import (
     ICON_CHECK,
     ICON_CMD,
     ICON_ERR,
-    ICON_EYE,
     ICON_HOURGLASS,
     ICON_QUESTION,
     OV0,
@@ -92,11 +90,8 @@ def _progress_segs(
 class InboxView:
     name = HUB_VIEW_INBOX
 
-    def __init__(self) -> None:
-        self._show_quiet = False
-
     def reset_view_state(self) -> None:
-        self._show_quiet = False
+        pass
 
     def default_index(self, _rows: list[VisibleRow]) -> int:
         return 0
@@ -105,12 +100,9 @@ class InboxView:
         self, snapshot: StatusSnapshot, filter_query: str = ""
     ) -> list[VisibleRow]:
         query = filter_query.strip()
-        show_seen = self._show_quiet or bool(query)
         raw_rows: list[tuple[StatusEntry, int]] = []
         for entry in snapshot.entries:
             if entry.section not in INBOX_SECTIONS:
-                continue
-            if entry.seen and not show_seen:
                 continue
             score = entry_filter_score(entry, query) if query else 2
             if score:
@@ -139,19 +131,10 @@ class InboxView:
             )
         return rows
 
-    def quiet_count(self, snapshot: StatusSnapshot) -> int:
-        if self._show_quiet:
-            return 0
-        return sum(
-            1
-            for e in snapshot.entries
-            if e.section in INBOX_SECTIONS and not e.record_id and e.seen
-        )
-
     def row_animates(self, row: VisibleRow) -> bool:
         e = row.entry
         return (
-            (not e.seen) and e.state in ("working", "blocked")
+            e.state in ("working", "blocked")
             if e.section == "osc"
             else e.state == "running"
         )
@@ -159,7 +142,7 @@ class InboxView:
     def render_body(
         self,
         rows: list[VisibleRow],
-        snapshot: StatusSnapshot,
+        _snapshot: StatusSnapshot,
         width: int,
         *,
         selected_idx: int,
@@ -174,34 +157,25 @@ class InboxView:
                 else [Seg("  "), Seg(f"{ICON_CHECK} ", GREEN), Seg("all clear", OV1)]
             )
             lines.append(BodyLine(fit_segs(empty, width)))
-        else:
-            seen_urgent = False
-            added_div = False
-            for idx, row in enumerate(rows):
-                if is_needs_you(row.entry):
-                    seen_urgent = True
-                elif seen_urgent and not added_div:
-                    added_div = True
-                    lines.append(
-                        BodyLine(
-                            fit_segs(
-                                [Seg(" "), Seg("╌" * max(1, width - 2), DIVIDER)], width
-                            )
+            return lines
+
+        had_urgent = False
+        added_div = False
+        for idx, row in enumerate(rows):
+            if is_needs_you(row.entry):
+                had_urgent = True
+            elif had_urgent and not added_div:
+                added_div = True
+                lines.append(
+                    BodyLine(
+                        fit_segs(
+                            [Seg(" "), Seg("╌" * max(1, width - 2), DIVIDER)], width
                         )
                     )
-                lines.extend(
-                    self._render_row(
-                        row, idx, width, selected=(idx == selected_idx), frame=frame
-                    )
                 )
-
-        if not filtering and (quiet := self.quiet_count(snapshot)):
-            lines.append(
-                BodyLine(
-                    fit_segs(
-                        [Seg("   "), Seg(f"{ICON_EYE} ", OV0), Seg(str(quiet), OV0)],
-                        width,
-                    )
+            lines.extend(
+                self._render_row(
+                    row, idx, width, selected=(idx == selected_idx), frame=frame
                 )
             )
         return lines
@@ -217,9 +191,9 @@ class InboxView:
     ) -> list[BodyLine]:
         e = row.entry
         bg = SEL_BG if selected else None
-        accent_col = state_color(e.state, seen=e.seen)
+        accent_col = state_color(e.state)
         accent = Seg("▎", accent_col, bold=True) if selected else Seg(" ")
-        sym, sym_col = state_glyph(e.state, seen=e.seen, frame=frame)
+        sym, sym_col = state_glyph(e.state, frame=frame)
 
         if e.record_id:
             segs = [
@@ -240,27 +214,17 @@ class InboxView:
             Seg(f"{sym} ", sym_col),
         ]
         if e.session:
-            head.extend(session_segs(e.session, muted=e.seen or not e.is_open))
+            head.extend(session_segs(e.session, muted=not e.is_open))
             if e.app:
-                head.append(Seg(f"  {e.app}", OV0 if e.seen else OV1))
+                head.append(Seg(f"  {e.app}", OV1))
         else:
-            head.append(
-                Seg(
-                    e.app or e.title or e.hc_id,
-                    OV0 if e.seen else TEXT,
-                    bold=not e.seen,
-                )
-            )
+            head.append(Seg(e.app or e.title or e.hc_id, TEXT, bold=True))
 
         right = (
             _progress_segs(
                 e.progress, sym_col, frame=frame, animate=(e.state == "working")
             )
-            if (
-                not e.seen
-                and e.progress is not None
-                and e.state in ("working", "blocked")
-            )
+            if e.progress is not None and e.state in ("working", "blocked")
             else []
         )
         detail = self._entry_detail(e)
@@ -278,9 +242,7 @@ class InboxView:
             return out
 
         if detail:
-            det_fg = (
-                OV0 if e.seen else (OV1 if e.state in ("done", "finished") else SUB0)
-            )
+            det_fg = OV1 if e.state in ("done", "finished") else SUB0
             head.append(Seg(f"  {detail}", det_fg))
         if e.section == "task" and e.state == "failed" and e.exit_code is not None:
             head.extend([Seg("  "), Seg(f" {ICON_ERR} {e.exit_code} ", RED, bg=RED_BG)])
@@ -306,10 +268,6 @@ class InboxView:
     def on_key(
         self, key: str, row: VisibleRow | None, _snapshot: StatusSnapshot, host: Any
     ) -> bool:
-        if key == "M":
-            self._show_quiet = not self._show_quiet
-            host.rebuild_and_draw()
-            return True
         if row is None:
             return False
         entry = row.entry
@@ -362,25 +320,6 @@ class InboxView:
                     },
                     ok_note=f"reran {entry.title}",
                     busy_note="rerunning…",
-                )
-            return True
-
-        if key == "m":
-            if entry.section != "osc" or not entry.hc_id:
-                host.note("select an agent alert")
-            elif entry.seen:
-                host.note("already seen")
-            elif entry.state not in OSC_UNSEEN_STATES:
-                host.note("only done/error alerts can be marked seen")
-            else:
-                host.run_action(
-                    {
-                        "action": "mark_seen",
-                        "hc_id": entry.hc_id,
-                        "window_id": entry.window_id,
-                    },
-                    ok_note=f"{ICON_EYE} {entry.session or entry.app}",
-                    busy_note="marking seen…",
                 )
             return True
 

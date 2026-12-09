@@ -7,27 +7,25 @@ from typing import TYPE_CHECKING, Any
 
 from ..common import (
     HOME,
-    HUB_COLUMNS,
+    HUB_HEIGHT_PCT,
     HUB_VIEW_INBOX,
+    HUB_WIDTH_PCT,
     USER_VAR_HC_HUB,
-    clamp_hub_rows,
     normalize_hub_view,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+_FLOAT_SPEC = (
+    f"size={HUB_WIDTH_PCT}%x{HUB_HEIGHT_PCT}% anchor=center opacity=0.95 "
+    "border-style=none border-radius=8pt "
+    "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
+)
+
 
 def _fdt() -> Any:
     return importlib.import_module("kitty.fast_data_types")
-
-
-def _float_spec_str(rows: int) -> str:
-    return (
-        f"size={HUB_COLUMNS}x{clamp_hub_rows(rows)} anchor=center opacity=0.95 "
-        "border-style=none border-radius=8pt "
-        "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
-    )
 
 
 class HubWindowManager:
@@ -123,7 +121,6 @@ class HubWindowManager:
     def show_in_tm(
         self,
         tm: Any,
-        rows: int,
         *,
         view: str = HUB_VIEW_INBOX,
         focus_os_window: bool = True,
@@ -140,10 +137,10 @@ class HubWindowManager:
             tab, grp = self._float_group(hub_win)
             if tab is not None and grp is not None and grp.floating is not None:
                 new_spec = grp.floating._replace(
-                    width=HUB_COLUMNS,
-                    width_is_percent=False,
-                    height=clamp_hub_rows(rows),
-                    height_is_percent=False,
+                    width=HUB_WIDTH_PCT,
+                    width_is_percent=True,
+                    height=HUB_HEIGHT_PCT,
+                    height_is_percent=True,
                     hidden=False,
                 )
                 if new_spec != grp.floating:
@@ -165,7 +162,7 @@ class HubWindowManager:
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=float-os-window",
-                f"--float-spec={_float_spec_str(rows)}",
+                f"--float-spec={_FLOAT_SPEC}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
                 "--allow-remote-control",

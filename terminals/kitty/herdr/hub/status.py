@@ -29,15 +29,12 @@ def _register_herdr_package() -> None:
 _register_herdr_package()
 
 from herdr.common import (
-    HUB_COLUMNS,
-    HUB_LEFT_PEEK_COLS,
     HUB_MIN_ROWS,
     HUB_VIEW_INBOX,
     HUB_VIEW_TREE,
     INBOX_SECTIONS,
     StatusEntry,
     StatusSnapshot,
-    clamp_hub_rows,
     decode_hub_peek,
     decode_hub_snapshot,
     encode_hub_osc,
@@ -45,7 +42,7 @@ from herdr.common import (
     normalize_hub_view,
 )
 from herdr.hub.inbox import InboxView
-from herdr.hub.peek import peek_min_height, render_peek
+from herdr.hub.peek import render_peek
 from herdr.hub.tree import TreeView
 from herdr.hub.ui import (
     BORDER,
@@ -115,7 +112,7 @@ else:
 
 _ANIM_INTERVAL = 0.1
 _PEEK_MIN_COLS = 72
-_PEEK_LINES = 24
+_PEEK_LINES = 48
 _MOVE_DELTAS = {"j": 1, "k": -1, "g": -10_000, "G": 10_000}
 _MOVE_SPECS = (
     (("down", "j"), 1),
@@ -127,10 +124,8 @@ _NAV_SPECS = ((("h", "left"), "left"), (("l", "right"), "right"))
 _SPECIAL_KEYS = (
     ("space", "space"),
     ("tab", "tab"),
-    ("shift+m", "M"),
-    ("shift+d", "D"),
 )
-_FALLBACK_CHAR_KEYS = "acdimnrtxy/123456789"
+_FALLBACK_CHAR_KEYS = "acdinrtxy/123456789"
 
 
 def _matches_any(ev: Any, *specs: str) -> bool:
@@ -172,7 +167,6 @@ class _StatusHandler(Handler):
         self._prompt: Prompt | None = None
         self.pending_rm: StatusEntry | None = None
         self._pending_action: tuple[int, str, bool] | None = None
-        self._requested_size: tuple[int, int] | None = None
         self._anim_task: asyncio.Task[None] | None = None
         self._peek = PeekData()
 
@@ -337,7 +331,7 @@ class _StatusHandler(Handler):
             if e.section in INBOX_SECTIONS and not e.record_id:
                 if is_needs_you(e):
                     urgent += 1
-                elif (not e.seen and e.state == "working") or e.state == "running":
+                elif e.state in ("working", "running"):
                     working += 1
         return urgent, working
 
@@ -448,28 +442,6 @@ class _StatusHandler(Handler):
             )
         return False
 
-    def _sync_hub_size(self, desired_rows: int) -> None:
-        clamped_rows = clamp_hub_rows(desired_rows)
-        target = (HUB_COLUMNS, clamped_rows)
-        if (
-            self._closing
-            or self._hiding
-            or not self._has_snapshot
-            or self._requested_size == target
-        ):
-            return
-        cur_size = (int(self.screen_size.cols), int(self.screen_size.rows))
-        if self._requested_size is None and target == cur_size:
-            self._requested_size = target
-            return
-        self._requested_size = target
-        self._write_pty_cmds(
-            (
-                "set-float-spec",
-                {"settings": [f"size={HUB_COLUMNS}x{clamped_rows}"], "self": True},
-            )
-        )
-
     def _sync_peek(self, *, force: bool = False) -> None:
         if self._closing or self._hiding:
             return
@@ -526,7 +498,6 @@ class _StatusHandler(Handler):
             self._hiding = False
             self._anim_frame = 0
             self.scroll_offset = 0
-            self._requested_size = None
             self._reset_transient(clear_filter=True)
             self._view.reset_view_state()
             if not self._action_in_flight:
@@ -904,11 +875,7 @@ class _StatusHandler(Handler):
             ], cur_x
 
         if self.mode == Mode.PROMPT and (pr := self._prompt) is not None:
-            prefix = (
-                f" {pr.error} | {pr.label}: {pr.prefix}"
-                if pr.error
-                else f" {pr.label}: {pr.prefix}"
-            )
+            prefix = f" {pr.error} | {pr.label}: " if pr.error else f" {pr.label}: "
             hint = "" if pr.error else f"  ({pr.hint})"
             text, cur_x = render_edit_footer(prefix, self._prompt_edit, hint, inner)
             return [
@@ -977,9 +944,13 @@ class _StatusHandler(Handler):
             self._peek_action_hits = []
             self._peek_action_y = -1
             self._last_has_peek = False
+            blank = fit_segs([], inner)
             self._write_frame(
                 top=self._top_border(cols),
-                body=[fit_segs([Seg(f" {spinner(frame)}", CYAN)], inner)],
+                body=[
+                    fit_segs([Seg(f" {spinner(frame)}", CYAN)], inner),
+                    *([blank] * max(0, max_body - 1)),
+                ],
                 tray=[],
                 tray_cursor_x=None,
                 bottom=self._bottom_border(cols),
@@ -989,7 +960,7 @@ class _StatusHandler(Handler):
             return
 
         show_peek = cols >= _PEEK_MIN_COLS
-        left_w = min(HUB_LEFT_PEEK_COLS, max(28, inner // 2)) if show_peek else inner
+        left_w = max(28, min(58, (inner * 42) // 100)) if show_peek else inner
         peek_w = max(0, inner - left_w - 1) if show_peek else 0
 
         body_lines = self._view.render_body(
@@ -1000,16 +971,6 @@ class _StatusHandler(Handler):
             filtering=bool(self.filter_text),
             frame=frame,
         )
-
-        cur_row = self._current_row()
-        cur_entry = cur_row.entry if cur_row is not None else None
-        min_peek_h = peek_min_height(cur_entry, self.snapshot)
-        desired_rows = 2 + tray_h + max(1, len(body_lines), min_peek_h)
-        if self.mode == Mode.FILTER or self.filter_text:
-            cur_h = max(rows, self._requested_size[1] if self._requested_size else rows)
-            self._sync_hub_size(max(cur_h, desired_rows))
-        else:
-            self._sync_hub_size(desired_rows)
 
         sel_indices = [
             i for i, ln in enumerate(body_lines) if ln.row_idx == self.selected_idx
@@ -1029,23 +990,26 @@ class _StatusHandler(Handler):
         self._last_left_w = left_w
         self._last_has_peek = show_peek and peek_w > 0
 
+        cur_row = self._current_row()
+        cur_entry = cur_row.entry if cur_row is not None else None
+        blank_left = fit_segs([], left_w)
         if show_peek and peek_w > 0:
-            pane_h = max(len(page), min(max_body, min_peek_h))
             peek_lines, action_hits = render_peek(
-                cur_entry, self.snapshot, self._peek, peek_w, pane_h, frame=frame
+                cur_entry, self.snapshot, self._peek, peek_w, max_body, frame=frame
             )
             self._peek_action_hits = action_hits
-            self._peek_action_y = 1 + pane_h - 1 if action_hits else -1
+            self._peek_action_y = 1 + max_body - 1 if action_hits else -1
             sep = style("│", fg=DIVIDER)
-            blank_left = fit_segs([], left_w)
             combined = [
                 f"{page[i].text if i < len(page) else blank_left}{sep}{peek_lines[i]}"
-                for i in range(pane_h)
+                for i in range(max_body)
             ]
         else:
             self._peek_action_hits = []
             self._peek_action_y = -1
-            combined = [ln.text for ln in page]
+            combined = [
+                page[i].text if i < len(page) else blank_left for i in range(max_body)
+            ]
 
         tray, tray_cur_x = self._render_tray(inner)
         self._write_frame(

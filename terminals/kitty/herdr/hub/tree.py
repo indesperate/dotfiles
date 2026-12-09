@@ -298,10 +298,8 @@ class TreeView:
         host.open_prompt(
             Prompt(
                 kind="new_session",
-                label=f"New ({machine or 'local'})",
-                hint="Enter create · Esc",
-                text=random_session_name(),
-                prefix=f"{machine}:" if machine else "",
+                label=f"New ({machine})" if machine else "New",
+                hint="blank = random · Esc",
                 ctx=machine,
             )
         )
@@ -329,7 +327,7 @@ class TreeView:
         host.run_action(action, busy_note=busy)
 
     def on_key(
-        self, key: str, row: VisibleRow | None, snapshot: StatusSnapshot, host: Any
+        self, key: str, row: VisibleRow | None, _snapshot: StatusSnapshot, host: Any
     ) -> bool:
         entry = row.entry if row is not None else None
         if key == "space":
@@ -392,30 +390,12 @@ class TreeView:
                     host.open_prompt(
                         Prompt(
                             "rename_session",
-                            "Rename session",
+                            f"Rename ({k.machine})" if k.machine else "Rename",
                             "Enter save · Esc",
                             text=k.name,
-                            prefix=f"{k.machine}:" if k.machine else "",
                             ctx=k,
                         )
                     )
-            return True
-        if key == "D":
-            if entry is None or not entry.session:
-                host.note("select an open session to detach")
-            elif not any(
-                e.section == "session"
-                and e.session == entry.session
-                and e.state == "open"
-                for e in snapshot.entries
-            ):
-                host.note(f"{entry.session} is already detached")
-            else:
-                host.run_action(
-                    {"action": "detach", "session": entry.session},
-                    ok_note=f"detached {entry.session}",
-                    busy_note=f"detaching {entry.session}…",
-                )
             return True
         if key in ("x", "d"):
             if entry is not None and entry.section == "session":
@@ -426,18 +406,24 @@ class TreeView:
     def submit_prompt(
         self, prompt: Prompt, snapshot: StatusSnapshot, host: Any
     ) -> None:
-        try:
-            name = validate_session_name(prompt.text)
-        except ValueError as exc:
-            host.fail_prompt(str(exc))
-            return
         if prompt.kind == "new_session":
+            raw = prompt.text.strip()
+            try:
+                name = validate_session_name(raw) if raw else random_session_name()
+            except ValueError as exc:
+                host.fail_prompt(str(exc))
+                return
             key = SessionKey(prompt.ctx, name)
             host.close_prompt()
             host.run_action(
                 {"action": "open", "session": key.display},
                 busy_note=f"opening {key.display}…",
             )
+            return
+        try:
+            name = validate_session_name(prompt.text)
+        except ValueError as exc:
+            host.fail_prompt(str(exc))
             return
         old_key: SessionKey = prompt.ctx
         new_key = SessionKey(old_key.machine, name)

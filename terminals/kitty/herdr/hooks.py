@@ -187,10 +187,6 @@ def on_cwd_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_cwd_change(window, data)
 
 
-def on_program_status_change(boss: Any, window: Any, data: dict[str, Any]) -> None:
-    get_engine(boss).on_program_status_change(window, data)
-
-
 def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
     get_engine(boss).on_close(window, data)
 

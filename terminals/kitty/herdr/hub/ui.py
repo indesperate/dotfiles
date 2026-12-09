@@ -76,7 +76,6 @@ ICON_WARN = "\uf071"
 ICON_ERR = "\uea87"
 ICON_CHECK = "\uf00c"
 ICON_CHECK_ALL = "\U000f0139"
-ICON_EYE = "\uea70"
 ICON_DOT = "\uf111"
 ICON_RING = "\uf10c"
 ICON_TAB = "\U000f04e9"
@@ -127,7 +126,6 @@ _STATE_COLORS: dict[str, str] = {
     "running": CYAN,
     "done": GREEN,
     "finished": GREEN,
-    "seen": OV0,
     "idle": OV0,
     "connected": GREEN,
     "connecting": CYAN,
@@ -189,7 +187,6 @@ class Prompt:
     label: str
     hint: str
     text: str = ""
-    prefix: str = ""
     error: str = ""
     ctx: Any = None
 
@@ -247,13 +244,11 @@ def pulse_bright(frame: int) -> bool:
     return (frame % 10) < 7
 
 
-def state_color(state: str, *, seen: bool = False) -> str:
-    return OV0 if seen else _STATE_COLORS.get(state, OV1)
+def state_color(state: str) -> str:
+    return _STATE_COLORS.get(state, OV1)
 
 
-def state_glyph(state: str, *, seen: bool = False, frame: int = 0) -> tuple[str, str]:
-    if seen:
-        return ICON_EYE, OV0
+def state_glyph(state: str, *, frame: int = 0) -> tuple[str, str]:
     if state in ("working", "running", "connecting"):
         return spinner(frame), CYAN
     if state == "blocked":
@@ -418,7 +413,6 @@ def render_border_line(
 def is_needs_you(entry: StatusEntry) -> bool:
     return (
         entry.section == "osc"
-        and not entry.seen
         and not entry.record_id
         and entry.state in OSC_URGENT_STATES
     )

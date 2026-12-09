@@ -12,7 +12,6 @@ from .ui import (
     ICON_CHECK,
     ICON_CHECK_ALL,
     ICON_DOT,
-    ICON_EYE,
     ICON_FOLDER,
     ICON_JUMP,
     ICON_LAN_OFF,
@@ -80,7 +79,6 @@ _BOX_GLYPHS: dict[int, str] = {
 _BTN_JUMP = ActionBtn("↵", ICON_JUMP, "jump", BLUE)
 _BTN_MSG = ActionBtn("i", ICON_MSG, "msg", MAUVE)
 _BTN_STOP = ActionBtn("c", ICON_STOP, "stop", RED)
-_BTN_SEEN = ActionBtn("m", ICON_EYE, "seen", OV1)
 _BTN_KILL = ActionBtn("x", ICON_TRASH, "kill", RED)
 _BTN_REMOVE = ActionBtn("x", ICON_TRASH, "remove", RED)
 
@@ -137,7 +135,7 @@ def actions_for_entry(
             return [
                 ActionBtn("↵", ICON_JUMP, "open", BLUE),
                 ActionBtn("t", ICON_TAB, "tab", CYAN),
-                ActionBtn("D", ICON_RING, "detach", OV1),
+                ActionBtn("x", ICON_TRASH, "delete", RED),
             ]
         return [
             ActionBtn("↵", ICON_JUMP, "reopen", BLUE),
@@ -157,13 +155,7 @@ def actions_for_entry(
             btns.append(ActionBtn("a", ICON_CHECK_ALL, "always", GREEN))
         return [*btns, ActionBtn("n", ICON_X, "deny", RED), _BTN_JUMP]
 
-    btns = []
-    if entry.state == "done" and not entry.seen:
-        btns.append(_BTN_SEEN)
-    if entry.is_open:
-        btns.append(_BTN_MSG)
-    if entry.state == "error" and not entry.seen:
-        btns.append(_BTN_SEEN)
+    btns = [_BTN_MSG] if entry.is_open else []
     if entry.state in ("error", "working"):
         return [*btns, _BTN_STOP, _BTN_JUMP]
     return [*btns, _BTN_JUMP, _BTN_KILL]
@@ -287,7 +279,7 @@ def _pane_label_segs(
             pane.title or pane.app or hc_id, TEXT if is_active else SUB0, bold=is_active
         ),
     ]
-    if pane.state in _ACTIVE_STATES and not pane.seen:
+    if pane.state in _ACTIVE_STATES:
         sym, scol = state_glyph(pane.state, frame=frame)
         segs.append(Seg(f" {sym} ", scol))
     return segs
@@ -388,7 +380,7 @@ def _render_tab_compact(
             continue
         ic, ic_col = program_icon(pane.app, pane.title)
         segs.append(Seg(f" {ic} ", ic_col))
-        if pane.state in _ACTIVE_STATES and not pane.seen:
+        if pane.state in _ACTIVE_STATES:
             sym, scol = state_glyph(pane.state, frame=frame)
             segs.append(Seg(f"{sym} ", scol))
     return fit_segs(segs, width)
@@ -454,7 +446,7 @@ def _render_pane_peek(
     else:
         title = [Seg(entry.title or entry.hc_id, TEXT, bold=True)]
 
-    sym, scol = state_glyph(entry.state, seen=entry.seen, frame=frame)
+    sym, scol = state_glyph(entry.state, frame=frame)
     right_top = [Seg(f"{sym} ", scol)] if entry.state not in ("live", "idle") else []
     lines = _peek_header(ic, ic_col, title, width, right_top=right_top)
     avail = max(0, height - 1 - len(lines))
@@ -599,14 +591,3 @@ def render_peek(
     if entry.section == "session":
         return _render_session_peek(entry, snapshot, width, height, frame=frame)
     return _render_pane_peek(entry, peek, width, height, frame=frame)
-
-
-def peek_min_height(entry: StatusEntry | None, snapshot: StatusSnapshot) -> int:
-    if entry is None:
-        return 4
-    if entry.section == "machine":
-        return 6
-    if entry.section == "session":
-        tabs = snapshot.session_tabs.get(entry.session) or ()
-        return min(18, 3 + sum(1 + tab_box_height(t) for t in tabs)) if tabs else 7
-    return 10

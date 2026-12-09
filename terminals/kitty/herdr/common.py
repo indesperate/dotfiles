@@ -15,11 +15,9 @@ if TYPE_CHECKING:
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
-HUB_LEFT_PEEK_COLS = 54
-HUB_PEEK_COLS = 50
-HUB_COLUMNS = 1 + HUB_LEFT_PEEK_COLS + 1 + HUB_PEEK_COLS + 1
+HUB_WIDTH_PCT = 80
+HUB_HEIGHT_PCT = 65
 HUB_MIN_ROWS = 4
-HUB_MAX_ROWS = 36
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_TREE = "tree"
 HUB_VIEWS = frozenset({HUB_VIEW_INBOX, HUB_VIEW_TREE})
@@ -40,7 +38,6 @@ RECOVERABLE_ERRORS = (
     subprocess.SubprocessError,
 )
 
-OSC_UNSEEN_STATES = frozenset({"done", "error"})
 OSC_URGENT_STATES = frozenset({"blocked", "error"})
 INBOX_SECTIONS = frozenset({"osc", "task"})
 WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
@@ -140,7 +137,6 @@ class StatusEntry(NamedTuple):
     window_id: int | None = None
     hc_id: str = ""
     exit_code: int | None = None
-    seen: bool = False
     status_counts: tuple[tuple[str, int], ...] = ()
     live_count: int = 0
 
@@ -155,10 +151,6 @@ class StatusSnapshot:
     session_panes: dict[str, list[StatusEntry]]
     session_tabs: dict[str, list[TabInfo]] = field(default_factory=dict)
     error: str = ""
-
-
-def clamp_hub_rows(rows: int) -> int:
-    return max(HUB_MIN_ROWS, min(HUB_MAX_ROWS, rows))
 
 
 def random_session_name() -> str:
@@ -398,24 +390,11 @@ def term_session_name(
     return None
 
 
-def term_status_token(term: dict[str, Any]) -> tuple[int, int]:
-    raw_turn = term.get("turn")
-    raw_ms = term.get("status_ms")
-    turn = int(raw_turn) if isinstance(raw_turn, (int, float)) else 0
-    ms = int(raw_ms) if isinstance(raw_ms, (int, float)) else 0
-    return (turn, ms)
-
-
-def hc_term_osc_records(
-    term: dict[str, Any], *, root_seen: bool = False
-) -> list[dict[str, Any]]:
+def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     root = term.get("status")
-    if isinstance(root, dict) and (state := str(root.get("state") or "")):
-        rec: dict[str, Any] = {"id": "", **root}
-        if root_seen and state in OSC_UNSEEN_STATES:
-            rec["seen"] = True
-        records.append(rec)
+    if isinstance(root, dict) and root.get("state"):
+        records.append({"id": "", **root})
     raw_sub = term.get("records")
     if isinstance(raw_sub, dict):
         for rid, rec in raw_sub.items():
@@ -555,7 +534,6 @@ def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
         window_id=_opt_int(raw.get("window_id")),
         hc_id=str(raw.get("hc_id") or ""),
         exit_code=_opt_int(raw.get("exit_code")),
-        seen=bool(raw.get("seen", False)),
         status_counts=tuple(
             (str(pair[0]), int(pair[1]))
             for pair in (raw.get("status_counts") or ())

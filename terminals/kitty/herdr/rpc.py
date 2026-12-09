@@ -23,7 +23,6 @@ from .common import (
     term_is_task,
     term_label_session,
     term_root_state,
-    term_status_token,
 )
 
 if TYPE_CHECKING:
@@ -398,7 +397,6 @@ class HcEventSubscriber:
         self.restarted_addrs: deque[str] = deque()
         self.bell_addrs: deque[str] = deque()
         self._recently_restarted: dict[str, float] = {}
-        self._term_tokens: dict[str, tuple[int, int]] = {}
         self._missed_resync = False
         self._hub_dirty = False
 
@@ -484,22 +482,11 @@ class HcEventSubscriber:
         with self._lock:
             return self.session_by_addr.get(addr)
 
-    def term_token(self, addr: str) -> tuple[int, int] | None:
-        with self._lock:
-            return self._term_tokens.get(addr)
-
-    def observe_token(self, addr: str, token: tuple[int, int]) -> None:
-        with self._lock:
-            prev = self._term_tokens.get(addr)
-            if prev is None or token > prev:
-                self._term_tokens[addr] = token
-
     def _forget_addr_locked(self, addr: str, *, include_recent: bool = False) -> None:
         self.task_addrs.discard(addr)
         self.session_by_addr.pop(addr, None)
         self.last_urgent.pop(addr, None)
         self.lost_at.pop(addr, None)
-        self._term_tokens.pop(addr, None)
         if include_recent:
             self._recently_restarted.pop(addr, None)
 
@@ -533,7 +520,6 @@ class HcEventSubscriber:
             self.session_by_addr[addr] = sess
         else:
             self.session_by_addr.pop(addr, None)
-        self._term_tokens[addr] = term_status_token(term)
         if track_urgent:
             state = term_root_state(term)
             if state in OSC_URGENT_STATES:
@@ -546,14 +532,14 @@ class HcEventSubscriber:
     ) -> bool:
         now = time.monotonic()
         live_addrs: set[str] = set()
-        seen_addrs: set[str] = set()
+        present_addrs: set[str] = set()
         queued_recovery = False
         for term in terminals:
             if not isinstance(term, dict) or not (
                 addr := str(term.get("address") or "")
             ):
                 continue
-            seen_addrs.add(addr)
+            present_addrs.add(addr)
             self._seed_terminal_locked(term, track_urgent=True)
             if term.get("state") == "live":
                 live_addrs.add(addr)
@@ -565,9 +551,8 @@ class HcEventSubscriber:
             | self.task_addrs
             | set(self.last_urgent)
             | set(self.lost_at)
-            | set(self._term_tokens)
         )
-        for stale in tracked - seen_addrs:
+        for stale in tracked - present_addrs:
             self._forget_addr_locked(stale)
         if is_resync and live_addrs:
             self._missed_resync = True
@@ -632,18 +617,7 @@ class HcEventSubscriber:
                 else:
                     self.session_by_addr.pop(addr, None)
             elif etype == "status":
-                prev_turn, prev_ms = self._term_tokens.get(addr, (0, 0))
-                raw_ms = data.get("status_ms")
-                new_ms = int(raw_ms) if isinstance(raw_ms, (int, float)) else prev_ms
-                self._term_tokens[addr] = (prev_turn, new_ms)
                 bell_queued = self._record_urgent_locked(addr, data)
-            elif etype == "turn":
-                prev_turn, prev_ms = self._term_tokens.get(addr, (0, 0))
-                raw_turn = data.get("turn")
-                new_turn = (
-                    int(raw_turn) if isinstance(raw_turn, (int, float)) else prev_turn
-                )
-                self._term_tokens[addr] = (new_turn, prev_ms)
             elif etype == "lost":
                 self.lost_at[addr] = time.monotonic()
             elif etype == "restarted":
