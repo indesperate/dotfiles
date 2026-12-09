@@ -62,8 +62,17 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     src_win, tm = engine.resolve_source(ctx.source_window_id)
 
     is_os_window = ctx.launch_type == "os-window"
-    if not is_os_window and (engine.is_hub_window(src_win) or engine.is_hub_tm(tm)):
+    if not is_os_window and engine.is_hub_window(src_win):
         return ["/usr/bin/env", "true"]
+
+    if (
+        is_os_window
+        and ctx.is_default_shell
+        and not ctx.user_vars.get(USER_VAR_HC_SESSION)
+    ):
+        startup_prefix = engine.claim_startup_attach(int(ctx.window_id or 0))
+        if startup_prefix is not None:
+            return startup_prefix
 
     if raw_sess := ctx.user_vars.get(USER_VAR_HC_SESSION):
         key: SessionKey | None = parse_session_spec(str(raw_sess))
@@ -138,18 +147,16 @@ def handle_result(
         return
 
     try:
-        if cmd == "boot":
-            engine.boot(cmd_args[1] if len(cmd_args) > 1 else "session")
-        elif cmd == "hub":
-            engine.toggle_hub(toggle=False)
+        if cmd == "hub":
+            engine.toggle_hub(toggle=False, source_window_id=target_window_id)
         elif cmd == "hub-toggle":
-            engine.toggle_hub(toggle=True)
+            engine.toggle_hub(toggle=True, source_window_id=target_window_id)
         elif cmd == "run":
             engine.run_task(target_window_id, cmd_args[1:])
         else:
             boss.show_error(
                 "launch_wrapper.py",
-                "Expected command: boot, hub, hub-toggle, run, engine-tick, or hub-action.",
+                "Expected command: hub, hub-toggle, run, engine-tick, or hub-action.",
             )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))

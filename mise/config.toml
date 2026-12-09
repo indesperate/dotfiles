@@ -76,9 +76,6 @@ dotfiles.default_mode = "copy"
 "terminals/kitty/kitty.conf" = { variants = [
   { os = "linux", target = "{{ xdg_config_home }}/kitty/kitty.conf" },
 ] }
-"terminals/kitty/kitty-herdr.conf" = { variants = [
-  { os = "linux", target = "{{ xdg_config_home }}/kitty/kitty-herdr.conf" },
-] }
 "terminals/kitty/conf.d" = { variants = [
   { os = "linux", target = "{{ xdg_config_home }}/kitty/conf.d" },
 ] }
@@ -166,11 +163,6 @@ dotfiles.default_mode = "copy"
 # api-key
 "scripts/api-key" = { mode = "copy", permissions = "0755", variants = [
   { os = "linux", target = "~/.local/bin/api-key" },
-] }
-
-# kitty-herdr
-"scripts/kitty-herdr" = { mode = "copy", permissions = "0755", variants = [
-  { os = "linux", target = "~/.local/bin/kitty-herdr" },
 ] }
 
 # yank

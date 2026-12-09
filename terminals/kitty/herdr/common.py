@@ -15,9 +15,7 @@ if TYPE_CHECKING:
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
-SESSION_WINDOW_CLASS = "kitty-herdr"
-HUB_WINDOW_CLASS = "kitty-herdr-hub"
-HUB_PANEL_COLUMNS = 72
+HUB_COLUMNS = 72
 HUB_MIN_ROWS = 3
 HUB_MAX_ROWS = 36
 _DEFAULT_HISTORY_LINES = 2000

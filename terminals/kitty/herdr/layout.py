@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 from .common import (
     LABEL_KITTY_SESSION,
-    SESSION_WINDOW_CLASS,
     USER_VAR_HC_ID,
     USER_VAR_HC_SESSION,
     SessionKey,
@@ -40,7 +39,6 @@ def _build_kitty_session(
     pane_titles: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[Any, int]:
     session = importlib.import_module("kitty.session").Session()
-    session.os_window_class = SESSION_WINDOW_CLASS
 
     used_addrs: set[str] = set()
     emitted_panes = 0

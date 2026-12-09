@@ -789,7 +789,7 @@ _HELP_ROWS: tuple[tuple[str, str], ...] = (
     ("x / d", "Kill terminal / task or remove session / machine"),
     ("R", "Refresh snapshot"),
     ("q / Esc / ^D", "Clear filter / hide Hub"),
-    ("Q", "Quit kitty-herdr daemon"),
+    ("Q", "Quit Kitty"),
     ("? / F1", "Toggle this help"),
 )
 
@@ -878,9 +878,15 @@ class _StatusHandler(_BaseHandler):
         *,
         socket_addr: str | None = None,
         dispatcher: Callable[[dict[str, Any]], str | None] | None = None,
+        window_id: int | None = None,
     ) -> None:
         self._socket_addr = socket_addr
         self._dispatcher = dispatcher or _dispatch_hub_action
+        if window_id is not None:
+            self._window_id: int | None = window_id
+        else:
+            raw_wid = os.environ.get("KITTY_WINDOW_ID", "")
+            self._window_id = int(raw_wid) if raw_wid.isdigit() else None
         self.snapshot = StatusSnapshot(entries=[], session_panes={})
         self.active_tab = "activity"  # "activity" | "sessions"
         self._tab_selected_key: dict[str, str] = {}
@@ -1107,6 +1113,11 @@ class _StatusHandler(_BaseHandler):
         self._prompt = None
         self.pending_rm = None
 
+    def _with_hub_window_id(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._window_id is None or "hub_window_id" in payload:
+            return payload
+        return {**payload, "hub_window_id": self._window_id}
+
     def _sync_hub_height(self, desired_rows: int) -> None:
         clamped = clamp_hub_rows(desired_rows)
         if (
@@ -1127,13 +1138,11 @@ class _StatusHandler(_BaseHandler):
         except (AttributeError, RuntimeError):
             return
 
+        payload = self._with_hub_window_id({"action": "resize_hub", "rows": clamped})
+
         async def _send() -> None:
             with suppress(asyncio.CancelledError, *RECOVERABLE_ERRORS):
-                await loop.run_in_executor(
-                    None,
-                    self._dispatcher,
-                    {"action": "resize_hub", "rows": clamped},
-                )
+                await loop.run_in_executor(None, self._dispatcher, payload)
 
         self._resize_task = loop.create_task(_send())
 
@@ -1192,11 +1201,14 @@ class _StatusHandler(_BaseHandler):
             self._reset_transient_state(clear_filter=True)
         if busy_note:
             self._note(busy_note)
+        dispatch_payload = (
+            self._with_hub_window_id(payload) if action == "back" else payload
+        )
 
         async def _runner() -> None:
             try:
                 err = await self.asyncio_loop.run_in_executor(
-                    None, self._dispatcher, payload
+                    None, self._dispatcher, dispatch_payload
                 )
             except RECOVERABLE_ERRORS as exc:
                 err = str(exc)
