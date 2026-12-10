@@ -116,7 +116,6 @@ class SessionSnapshot(TypedDict):
 
 class TabInfo(NamedTuple):
     title: str
-    active: bool = False
     panes: tuple[str, ...] = ()
     active_hc_id: str = ""
     # Recursive split tree: {"h": bool, "bias": float, "one": node, "two": node} or hc_id str.
@@ -517,7 +516,6 @@ def _opt_int(val: Any) -> int | None:
 def _tab_info_from_dict(raw: dict[str, Any]) -> TabInfo:
     return TabInfo(
         title=str(raw.get("title") or ""),
-        active=bool(raw.get("active", False)),
         panes=tuple(str(p) for p in (raw.get("panes") or ()) if p),
         active_hc_id=str(raw.get("active_hc_id") or ""),
         splits=raw.get("splits"),
@@ -546,7 +544,6 @@ def _rewrite_split_node(node: Any, id_to_hc: dict[int, str]) -> Any:
 def tab_info_from_snap(
     tab_snap: TabSnap,
     *,
-    active: bool = False,
     live_hc_ids: set[str] | None = None,
 ) -> TabInfo | None:
     windows = [
@@ -589,7 +586,6 @@ def tab_info_from_snap(
 
     return TabInfo(
         title=str(tab_snap.get("title") or ""),
-        active=active,
         panes=panes,
         active_hc_id=active_hc,
         splits=splits,

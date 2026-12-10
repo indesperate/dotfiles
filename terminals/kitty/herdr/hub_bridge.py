@@ -410,12 +410,10 @@ class HubBridge:
 
         result: dict[str, list[TabInfo]] = {}
         for sname, snap in all_snaps.items():
-            active_idx = int(snap.get("active_tab_index") or 0)
             tabs: list[TabInfo] = []
-            for idx, tab_snap in enumerate(snap.get("tabs") or ()):
+            for tab_snap in snap.get("tabs") or ():
                 tab_info = tab_info_from_snap(
                     tab_snap,
-                    active=(idx == active_idx),
                     live_hc_ids=restorable_ids if hc_listing is not None else None,
                 )
                 if tab_info is not None:

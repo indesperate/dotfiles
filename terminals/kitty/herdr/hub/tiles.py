@@ -16,7 +16,6 @@ class Tile(NamedTuple):
     key: str
     entry: StatusEntry
     session: str
-    tab_idx: int
     tab_title: str
     tab_panes: tuple[str, ...]
     digit: int | None
@@ -147,30 +146,6 @@ def _layout_tree(
     _layout_tree(two, x0, y0 + h1 + gap, x1, y1, out, use_half=use_half)
 
 
-def _render_tab_header(tab: TabInfo, tab_idx: int, width: int) -> str:
-    title = T.truncate(tab.title.strip() or f"tab {tab_idx + 1}", max(4, width - 11))
-    lbl = [
-        T.Seg(" "),
-        T.Seg(T.ICON_TAB, T.MAUVE if tab.active else T.OV0),
-        T.Seg(
-            f"{T.icon_gap(T.ICON_TAB)}{title}",
-            T.TEXT if tab.active else T.OV1,
-            bold=tab.active,
-        ),
-        T.Seg(" "),
-    ]
-    rem = max(0, width - T.segs_width(lbl))
-    rule_col = T.blend_hex(T.MAUVE, 0.35) if tab.active else T.SURFACE0
-    return T.fit_segs(
-        [
-            T.Seg("─" * (rem // 2), rule_col),
-            *lbl,
-            T.Seg("─" * (rem - rem // 2), rule_col),
-        ],
-        width,
-    )
-
-
 def _tile_slice(
     tile: Tile,
     local_y: int,
@@ -244,7 +219,7 @@ def _tile_slice(
 
 
 def render_tabs_tiles(
-    tabs: Sequence[tuple[int, TabInfo]],
+    tabs: Sequence[TabInfo],
     panes_by_hc: dict[str, StatusEntry],
     *,
     session: str,
@@ -261,21 +236,22 @@ def render_tabs_tiles(
     if width < 8 or avail_height <= 0 or not tabs:
         return [], []
     prepared = [
-        (ti, tab, tree, _height_units(tree))
-        for ti, tab in tabs
+        (tab, tree, _height_units(tree))
+        for tab in tabs
         if (tree := _normalize_tab_tree(tab, panes_by_hc)) is not None
     ]
     if not prepared:
         return [], []
 
+    sep_rows = max(0, len(prepared) - 1)
     unit_h = 1
     for cand in (3, 2, 1):
         if cand == 3:
-            need = sum(1 + u * 3 for _, _, _, u in prepared)
+            need = sum(u * 3 for _, _, u in prepared) + sep_rows
         else:
-            need = sum(
-                (1 if i else 0) + 1 + u * cand + ((u - 1) if cand >= 2 else 0)
-                for i, (_, _, _, u) in enumerate(prepared)
+            need = (
+                sum(u * cand + ((u - 1) if cand >= 2 else 0) for _, _, u in prepared)
+                + sep_rows
             )
         if need <= avail_height:
             unit_h = cand
@@ -285,16 +261,14 @@ def render_tabs_tiles(
     lines: list[str] = []
     tiles: list[Tile] = []
     seq = cur_y = 0
-    for idx, (tab_idx, tab, tree, units) in enumerate(prepared):
+    for idx, (tab, tree, units) in enumerate(prepared):
         if cur_y >= avail_height:
             break
-        if idx > 0 and not use_half and cur_y + 2 <= avail_height:
-            lines.append(" " * width)
+        if idx > 0:
+            if cur_y + 2 > avail_height:
+                break
+            lines.append(T.style("─" * width, fg=T.SURFACE0))
             cur_y += 1
-        if cur_y + 2 > avail_height:
-            break
-        lines.append(_render_tab_header(tab, tab_idx, width))
-        cur_y += 1
 
         want_h = (
             (units * 3)
@@ -319,8 +293,7 @@ def render_tabs_tiles(
                         pane.key,
                         pane,
                         session,
-                        tab_idx,
-                        tab.title.strip() or f"tab {tab_idx + 1}",
+                        tab.title.strip() or f"tab {idx + 1}",
                         tab.panes,
                         seq if seq <= 9 else None,
                         rx0,

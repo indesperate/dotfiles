@@ -248,7 +248,7 @@ def sub_agents_for(entry: StatusEntry, snapshot: StatusSnapshot) -> list[StatusE
 
 def tabs_and_panes_for_row(
     row: LeftRow | None, snapshot: StatusSnapshot
-) -> tuple[list[tuple[int, TabInfo]], dict[str, StatusEntry]]:
+) -> tuple[list[TabInfo], dict[str, StatusEntry]]:
     if row is None:
         return [], {}
     sname = row.entry.session
@@ -262,12 +262,11 @@ def tabs_and_panes_for_row(
             raw_tabs = [
                 TabInfo(
                     panes[0].tab_title or "main",
-                    active=True,
                     panes=ids,
                     active_hc_id=ids[0],
                 )
             ]
-        return list(enumerate(raw_tabs)), panes_by_hc
+        return raw_tabs, panes_by_hc
 
     hc_id = row.entry.hc_id
     if not hc_id:
@@ -288,18 +287,14 @@ def tabs_and_panes_for_row(
             hc_id=hc_id,
             exit_code=e.exit_code,
         )
-    matching = [(i, tab) for i, tab in enumerate(raw_tabs) if hc_id in tab.panes]
+    matching = [tab for tab in raw_tabs if hc_id in tab.panes]
     if not matching:
         matching = [
-            (
-                0,
-                TabInfo(
-                    row.entry.tab_title or "main",
-                    active=True,
-                    panes=(hc_id,),
-                    active_hc_id=hc_id,
-                    splits=hc_id,
-                ),
+            TabInfo(
+                row.entry.tab_title or "main",
+                panes=(hc_id,),
+                active_hc_id=hc_id,
+                splits=hc_id,
             )
         ]
     return matching, panes_by_hc
@@ -405,7 +400,6 @@ class _FrameColors(NamedTuple):
     h_right: str
     f_rail: bool
     f_mid: bool
-    f_right: bool
 
 
 def _frame_colors(
@@ -425,7 +419,6 @@ def _frame_colors(
         h_right=fc if f_right else bc,
         f_rail=f_rail,
         f_mid=f_mid,
-        f_right=f_right,
     )
 
 
@@ -673,7 +666,6 @@ def _box_gutter(
     is_sel: bool,
     is_hov: bool,
     col_focused: bool,
-    show_digit: bool,
     bg: str,
     seam: str = "",
 ) -> list[T.Seg]:
@@ -687,7 +679,7 @@ def _box_gutter(
                 ul_color=seam,
             )
         ]
-    if show_digit and digit is not None:
+    if digit is not None:
         return T.num_box_segs(
             digit, active=col_focused, lifted=is_hov, empty_bg=bg, seam=seam
         )
@@ -737,7 +729,6 @@ def _render_machine_card(
         is_sel=is_sel,
         is_hov=is_hov,
         col_focused=rail_focus,
-        show_digit=True,
         bg=bg,
         seam=seam,
     )
@@ -843,7 +834,6 @@ def _render_left_card(
             is_sel=is_sel,
             is_hov=is_hov,
             col_focused=left_active and in_tree,
-            show_digit=True,
             bg=bg,
             seam=seam,
         )
@@ -897,7 +887,6 @@ def _render_left_card(
         is_sel=is_sel,
         is_hov=is_hov,
         col_focused=left_active and not in_tree,
-        show_digit=True,
         bg=bg,
         seam=seam,
     )
@@ -1234,25 +1223,17 @@ def _render_right_details(
     tabs, panes_by_hc = tabs_and_panes_for_row(row, st.snapshot)
     focus_idx = st.detail_sel_idx if st.detail_focus else -1
     divider = T.style("─" * width, fg=T.DIVIDER)
+    footer_block = [divider, footer_line]
 
     tiles_min = 2 if (tabs and height >= 5) else 0
-    if height == 2:
-        bottom_block = [divider, footer_line]
-    else:
-        need_blank = (
-            1 if (status_lines and height >= len(status_lines) + tiles_min + 4) else 0
-        )
-        max_status = max(0, height - tiles_min - 2 - need_blank)
-        trimmed = status_lines[:max_status]
-        if trimmed and need_blank:
-            bottom_block = [divider, *trimmed, blank, footer_line]
-        elif trimmed:
-            bottom_block = [divider, *trimmed, footer_line]
-        else:
-            bottom_block = [divider, footer_line]
-
-    min_gap = 1 if height > len(bottom_block) + 2 else 0
-    tiles_avail = max(0, height - len(bottom_block) - min_gap)
+    want_status = (1 + len(status_lines)) if status_lines else 0
+    tiles_avail = max(
+        0,
+        min(
+            height - len(footer_block),
+            max(tiles_min, height - len(footer_block) - want_status),
+        ),
+    )
     t_lines, tiles = render_tabs_tiles(
         tabs,
         panes_by_hc,
@@ -1269,8 +1250,17 @@ def _render_right_details(
     )
     hit_map.tiles = tiles
     tile_rows = [f" {tl} " for tl in t_lines]
-    mid_gap = max(0, height - len(tile_rows) - len(bottom_block))
-    lines = [*tile_rows, *([blank] * mid_gap), *bottom_block][:height]
+
+    rem = max(0, height - len(tile_rows) - len(footer_block))
+    if status_lines and rem >= 2:
+        status_block = [divider, *status_lines[: rem - 1]]
+    elif status_lines and rem == 1:
+        status_block = status_lines[:1]
+    else:
+        status_block = []
+
+    mid_gap = max(0, height - len(tile_rows) - len(status_block) - len(footer_block))
+    lines = [*tile_rows, *status_block, *([blank] * mid_gap), *footer_block][:height]
     if not is_sess and e.session:
         sx0 = x_offset + 1 + cw + gap
         hit_map.session_chip = (height, sx0, sx0 + sw, e.session)

@@ -177,11 +177,10 @@ class _StatusHandler(Handler):
             self._focused_pane = row.pane
             self._emit_action({"action": "set_view", "view": self._focused_pane})
 
-    def _clear_hover(self, *, reset_cell: bool = True) -> None:
+    def _clear_hover(self) -> None:
         self._hover_rail = None
         self._hover_left = self._hover_detail = self._hover_btn = ""
-        if reset_cell:
-            self._last_hover_cell = None
+        self._last_hover_cell = None
 
     def _exit_rail(self) -> None:
         if not self.rail_focus:
