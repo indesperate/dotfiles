@@ -132,8 +132,8 @@ class TimerFdWatch:
                 self._cb()
         finally:
             self._firing = False
-        if self._interval is not None:
-            self._arm(self._interval())
+            if self._interval is not None:
+                self._arm(self._interval())
 
 
 def find_hc_binary() -> str:
