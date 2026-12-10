@@ -18,6 +18,7 @@ from .common import (
     encode_hub_snapshot_dcs,
     listing_machine_states,
     listing_terms_by_addr,
+    log_kitty_error,
     normalize_hub_view,
     parse_session_spec,
     tab_info_from_snap,
@@ -478,6 +479,9 @@ class HubBridge:
             self.handle_hub_action({**payload, "hub_window_id": hub_wid})
         except RECOVERABLE_ERRORS as exc:
             err = str(exc)
+        except Exception as exc:
+            log_kitty_error(f"herdr hub action {action!r} failed: {exc!r}")
+            err = str(exc) or type(exc).__name__
         self._reply_hub_action(hub_wid, req_id, err)
 
     def schedule_hub_push(self) -> None:

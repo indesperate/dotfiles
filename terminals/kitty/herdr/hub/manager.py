@@ -161,12 +161,10 @@ class HubWindowManager:
                     width_is_percent=True,
                     height=HUB_HEIGHT_PCT,
                     height_is_percent=True,
-                    hidden=False,
                 )
                 if new_spec != grp.floating:
                     tab.set_float_spec(hub_win, new_spec)
-                else:
-                    tab.set_float_hidden(hub_win, False)
+                tab.set_float_hidden(hub_win, False)
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
             self.boss.focus_os_window(os_wid)
             return hub_win, (

@@ -1112,7 +1112,6 @@ class HerdrEngine:
         title: str | None = None,
         term: dict[str, Any] | None = None,
         keep_focus: bool = False,
-        active_win: Any = None,
     ) -> Any:
         launch_mod = importlib.import_module("kitty.launch")
         is_tab = location == "tab"
@@ -1126,18 +1125,20 @@ class HerdrEngine:
             launch_args.append(f"--tab-title={title}")
         if not is_tab:
             launch_args.append(f"--location={location}")
+            if src_win is not None:
+                launch_args.append(f"--next-to=id:{int(src_win.id)}")
         if keep_focus:
             launch_args.append("--keep-focus")
 
         opts, _ = launch_mod.parse_launch_args(launch_args)
         cmd = make_pane_cmd(find_hc_binary(), hc_id, is_task=is_task)
-        launch_kw: dict[str, Any] = {
-            "target_tab": target_tab,
-            "force_target_tab": (not is_tab) and (target_tab is not None),
-        }
-        if active_win is not None:
-            launch_kw["active"] = active_win
-        win = launch_mod.launch(self.boss, opts, cmd, **launch_kw)
+        win = launch_mod.launch(
+            self.boss,
+            opts,
+            cmd,
+            target_tab=target_tab,
+            force_target_tab=(not is_tab) and (target_tab is not None),
+        )
         if win is not None:
             self._bind_window(win, key, hc_id)
             default_title, initial_title = term_window_titles(
@@ -1349,25 +1350,28 @@ class HerdrEngine:
             keep=not is_task,
             rm=not is_task,
         )
+        created_addr = str(created["address"])
         if hide_hub:
             self.hub.hide_all_floats()
         with self._keep_hub_open():
-            if not is_task and location != "tab" and src_win is not None:
-                self.boss.set_active_window(
-                    src_win.id, switch_os_window_if_needed=False
+            try:
+                new_win = self.launch_hc_window(
+                    key,
+                    created_addr,
+                    is_task=is_task,
+                    cwd=eff_cwd,
+                    location=location,
+                    src_win=src_win,
+                    title=line[:40] if line else None,
+                    term=created,
+                    keep_focus=not hide_hub,
                 )
-            new_win = self.launch_hc_window(
-                key,
-                str(created["address"]),
-                is_task=is_task,
-                cwd=eff_cwd,
-                location=location,
-                src_win=src_win,
-                title=line[:40] if line else None,
-                term=created,
-                keep_focus=not hide_hub,
-                active_win=hub_win if not hide_hub else None,
-            )
+            except Exception:
+                with suppress(*RECOVERABLE_ERRORS):
+                    self.client.terminal_kill(created_addr)
+                with suppress(*RECOVERABLE_ERRORS):
+                    self.client.terminal_rm(created_addr)
+                raise
             if new_win is not None:
                 if hide_hub or tm is not hub_tm:
                     self.boss.set_active_window(
