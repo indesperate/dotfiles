@@ -407,41 +407,31 @@ def _render_left_row(
         if counts:
             counts.append(T.Seg(" ", "", bg))
         cw = T.segs_width(counts)
+        machine, short = split_session_display(e.session)
+        host_icon = f"{T.ICON_REMOTE if machine else T.ICON_LOCAL} "
+        host_col = (T.MAUVE if machine else T.CYAN) if is_open else T.OV0
         prefix = [
             T.Seg(" ", "", bg),
             *gutter,
             T.Seg(" ", "", bg),
             T.Seg("● " if is_open else "○ ", T.GREEN if is_open else T.SURFACE2, bg),
+            T.Seg(host_icon, host_col, bg),
         ]
-        machine, short = split_session_display(e.session)
         budget = max(2, width - T.segs_width(prefix) - cw - 1)
-        name: list[T.Seg] = []
-        if machine:
-            suf = f"@{machine}"
-            rem_icon = f"{T.ICON_REMOTE} "
-            rem_w, suf_w = T.wcswidth(rem_icon), T.wcswidth(suf)
-            show_suf = rem_w + 1 + suf_w <= budget
-            short_budget = max(1, budget - rem_w - (suf_w if show_suf else 0))
-            name.append(T.Seg(rem_icon, T.OV1 if is_open else T.OV0, bg))
-            name.append(
-                T.Seg(
-                    T.truncate(short, short_budget),
-                    T.TEXT if is_open else T.OV1,
-                    bg,
-                    bold=is_open,
-                )
+        suf = f"@{machine}" if machine else ""
+        suf_w = T.wcswidth(suf)
+        show_suf = bool(suf) and 1 + suf_w <= budget
+        short_budget = max(1, budget - (suf_w if show_suf else 0))
+        name = [
+            T.Seg(
+                T.truncate(short, short_budget),
+                T.TEXT if is_open else T.OV1,
+                bg,
+                bold=is_open,
             )
-            if show_suf:
-                name.append(T.Seg(suf, T.OV0, bg))
-        else:
-            name.append(
-                T.Seg(
-                    T.truncate(short, budget),
-                    T.TEXT if is_open else T.OV1,
-                    bg,
-                    bold=is_open,
-                )
-            )
+        ]
+        if show_suf:
+            name.append(T.Seg(suf, T.OV0, bg))
         left = [*prefix, *name]
         return T.fit_segs(
             [
