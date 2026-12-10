@@ -26,17 +26,21 @@ from ..common import (
     normalize_hub_view,
     random_session_name,
     split_session_display,
+    validate_machine_name,
     validate_session_name,
 )
 from .render import (
+    MACHINE_LOCAL,
     ConfirmState,
     HitMap,
     LeftRow,
+    MachineItem,
     Mode,
     PromptState,
     ViewState,
     actions_for,
     build_left_rows,
+    build_machine_items,
     has_animated_entries,
     render_frame,
     render_loading_frame,
@@ -120,17 +124,23 @@ class _StatusHandler(Handler):
         self._focused_pane = normalize_hub_view(view)
         self._pane_last_key: dict[str, str] = {}
         self.snapshot = StatusSnapshot(entries=[], session_panes={})
+        self._machines: list[MachineItem] = []
+        self.active_machine = MACHINE_LOCAL
+        self.rail_focus = False
         self.rows: list[LeftRow] = []
         self.selected_key = ""
         self.detail_focus = False
         self.detail_sel_idx = 0
         self.nav_x = 0.0
-        self._tree_scroll = self._agent_scroll = 0
+        self._rail_scroll = self._tree_scroll = self._agent_scroll = 0
+        self._hover_rail: str | None = None
         self._hover_left = self._hover_detail = self._hover_btn = ""
         self._last_hover_cell: tuple[int, int] | None = None
         self._hit_map = HitMap()
         self._pending_tile_key = ""
         self._pending_select_key = ""
+        self._pending_machine = ""
+        self._return_from_peek = False
 
         self.mode = Mode.NORMAL
         self.prompt: PromptState | None = None
@@ -168,18 +178,67 @@ class _StatusHandler(Handler):
             self._emit_action({"action": "set_view", "view": self._focused_pane})
 
     def _clear_hover(self, *, reset_cell: bool = True) -> None:
+        self._hover_rail = None
         self._hover_left = self._hover_detail = self._hover_btn = ""
         if reset_cell:
             self._last_hover_cell = None
 
-    def _select_row(self, row: LeftRow) -> None:
-        changed = self.selected_key != row.key or self.detail_focus
-        self.selected_key, self.detail_focus, self.detail_sel_idx, self.nav_x = (
-            row.key,
-            False,
-            0,
-            0.0,
+    def _exit_rail(self) -> None:
+        if not self.rail_focus:
+            return
+        self.rail_focus = False
+        self._hover_btn = self.status_note = ""
+        self._sync_focused_pane()
+        self._draw()
+
+    def _select_machine(
+        self, machine_key: str, *, keep_rail_focus: bool = False
+    ) -> None:
+        if not any(m.key == machine_key for m in self._machines):
+            return
+        changed = (
+            self.active_machine != machine_key
+            or self.rail_focus != keep_rail_focus
+            or self.detail_focus
         )
+        self.active_machine = machine_key
+        self.rail_focus = keep_rail_focus
+        self.detail_focus, self.detail_sel_idx, self.nav_x = False, 0, 0.0
+        self._tree_scroll = self._agent_scroll = 0
+        self._hover_left = self._hover_detail = self._hover_btn = self.status_note = ""
+        self.rows = build_left_rows(self.snapshot, machine=self.active_machine)
+        chosen = self._default_row(self._focused_pane)
+        self.selected_key = chosen.key if chosen is not None else ""
+        if not keep_rail_focus:
+            self._sync_focused_pane()
+        if changed:
+            self._draw()
+
+    def _move_machine(
+        self, delta: int, *, keep_rail_focus: bool = True, wrap: bool = False
+    ) -> None:
+        if len(self._machines) <= 1:
+            return
+        idx = next(
+            (i for i, m in enumerate(self._machines) if m.key == self.active_machine),
+            0,
+        )
+        nxt = (
+            (idx + delta) % len(self._machines)
+            if wrap
+            else max(0, min(len(self._machines) - 1, idx + delta))
+        )
+        if nxt != idx or self.rail_focus != keep_rail_focus:
+            self._select_machine(
+                self._machines[nxt].key, keep_rail_focus=keep_rail_focus
+            )
+
+    def _select_row(self, row: LeftRow) -> None:
+        changed = self.selected_key != row.key or self.detail_focus or self.rail_focus
+        self.selected_key = row.key
+        self.rail_focus = self.detail_focus = False
+        self.detail_sel_idx, self.nav_x = 0, 0.0
+        self._hover_rail = None
         self._hover_detail = self._hover_btn = self.status_note = ""
         self._sync_focused_pane()
         if changed:
@@ -189,9 +248,11 @@ class _StatusHandler(Handler):
         tiles = self._hit_map.tiles
         if not (0 <= idx < len(tiles)):
             return
+        self.rail_focus = False
         self.detail_focus, self.detail_sel_idx = True, idx
         if update_nav_x:
             self.nav_x = (tiles[idx].x0 + tiles[idx].x1) / 2.0
+        self._hover_rail = None
         self._hover_btn = self.status_note = ""
         self._draw()
 
@@ -199,8 +260,8 @@ class _StatusHandler(Handler):
         norm = normalize_hub_view(target_pane)
         pane_rows = [r for r in self.rows if r.pane == norm]
         if not pane_rows:
-            if self.detail_focus:
-                self.detail_focus = False
+            if self.detail_focus or self.rail_focus:
+                self.detail_focus = self.rail_focus = False
                 self._draw()
             return
         saved = self._pane_last_key.get(norm, "")
@@ -212,21 +273,67 @@ class _StatusHandler(Handler):
             self.rows[0] if self.rows else None,
         )
 
-    def _rebuild_rows(self, *, shown: bool, pane_changed: bool) -> None:
+    def _rebuild_rows(
+        self, *, shown: bool, pane_changed: bool, returning_peek: bool = False
+    ) -> None:
         prev_key = self.selected_key
         prev_tile = (
             self._hit_map.tiles[self.detail_sel_idx].key
             if self._current_tile() is not None
             else ""
         )
-        self.rows = build_left_rows(self.snapshot)
+        self._machines = build_machine_items(self.snapshot)
+        valid_machines = {m.key for m in self._machines}
+
+        if shown and not returning_peek:
+            self.rail_focus = False
+            self.detail_focus, self.detail_sel_idx, self.nav_x = False, 0, 0.0
+            if cur_sess := self.snapshot.current_session:
+                cur_m = split_session_display(cur_sess)[0] or MACHINE_LOCAL
+                self.active_machine = (
+                    cur_m if cur_m in valid_machines else MACHINE_LOCAL
+                )
+            elif self.active_machine not in valid_machines:
+                self.active_machine = MACHINE_LOCAL
+        elif self._pending_machine and self._pending_machine in valid_machines:
+            self.active_machine = self._pending_machine
+            self._pending_machine = ""
+        elif self.active_machine not in valid_machines:
+            self.active_machine = MACHINE_LOCAL
+
+        self.rows = build_left_rows(self.snapshot, machine=self.active_machine)
         if not self.rows:
             self.selected_key, self.detail_focus, self.detail_sel_idx = "", False, 0
             return
+
         if shown or pane_changed:
             self.detail_focus, self.detail_sel_idx, self.nav_x = False, 0, 0.0
-            keep = (
-                next(
+            chosen: LeftRow | None = None
+            if (
+                shown
+                and not returning_peek
+                and (cur_sess := self.snapshot.current_session)
+            ):
+                if self._focused_pane == HUB_VIEW_TREE:
+                    chosen = next(
+                        (
+                            r
+                            for r in self.rows
+                            if r.kind == "session" and r.entry.session == cur_sess
+                        ),
+                        None,
+                    )
+                else:
+                    chosen = next(
+                        (
+                            r
+                            for r in self.rows
+                            if r.pane == HUB_VIEW_INBOX and r.entry.session == cur_sess
+                        ),
+                        None,
+                    )
+            if chosen is None and not pane_changed and prev_key:
+                chosen = next(
                     (
                         r
                         for r in self.rows
@@ -234,24 +341,25 @@ class _StatusHandler(Handler):
                     ),
                     None,
                 )
-                if not pane_changed and prev_key
-                else None
-            )
-            chosen = keep or self._default_row(self._focused_pane)
+            if chosen is None:
+                chosen = self._default_row(self._focused_pane)
             self.selected_key = chosen.key if chosen is not None else ""
             self._sync_focused_pane()
             return
+
         if self._pending_select_key and any(
             r.key == self._pending_select_key for r in self.rows
         ):
             self.selected_key = self._pending_select_key
             self._pending_select_key = ""
+            self.rail_focus = False
             self.detail_focus, self.detail_sel_idx = False, 0
         elif not any(r.key == prev_key for r in self.rows):
             chosen = self._default_row(self._focused_pane)
             self.selected_key = chosen.key if chosen is not None else ""
             self.detail_focus, self.detail_sel_idx = False, 0
-        self._sync_focused_pane()
+        if not self.rail_focus:
+            self._sync_focused_pane()
         if self.detail_focus and prev_tile:
             self._pending_tile_key = prev_tile
 
@@ -326,6 +434,7 @@ class _StatusHandler(Handler):
             self._apply_snapshot(snap, shown=shown, view=view)
         elif kind == "reply":
             err = str(response["error"]) if response.get("error") else None
+            added_m = str(response.get("machine") or "")
             if (
                 self._pending_action is not None
                 and response.get("id") == self._pending_action[0]
@@ -334,12 +443,25 @@ class _StatusHandler(Handler):
                 self._pending_action = None
                 if err:
                     self._pending_select_key = ""
+                    self._pending_machine = ""
+                elif added_m:
+                    self._pending_machine = added_m
+                    if ok_note.startswith("added "):
+                        ok_note = f"added {added_m}"
                 if not self._closing:
+                    if (
+                        not err
+                        and added_m
+                        and any(m.key == added_m for m in self._machines)
+                    ):
+                        self._pending_machine = ""
+                        self._select_machine(added_m, keep_rail_focus=self.rail_focus)
                     self.status_note = err or ok_note
                     if not self._hiding:
                         self._draw()
             elif err and not self._closing:
                 self._pending_select_key = ""
+                self._pending_machine = ""
                 self.status_note = err
                 if not self._hiding:
                     self._draw()
@@ -359,10 +481,17 @@ class _StatusHandler(Handler):
             target = normalize_hub_view(view)
             pane_changed = target != self._focused_pane
             self._focused_pane = target
+        returning_peek = False
         if shown or pane_changed:
+            if shown:
+                returning_peek = self._return_from_peek
+                self._return_from_peek = False
             self._hiding = False
             self._pending_select_key = ""
-            self._anim_frame = self._tree_scroll = self._agent_scroll = 0
+            self._pending_machine = ""
+            self._anim_frame = self._rail_scroll = self._tree_scroll = (
+                self._agent_scroll
+            ) = 0
             self.mode, self.prompt, self.confirm, self.status_note = (
                 Mode.NORMAL,
                 None,
@@ -370,7 +499,9 @@ class _StatusHandler(Handler):
                 "",
             )
             self._clear_hover()
-        self._rebuild_rows(shown=shown, pane_changed=pane_changed)
+        self._rebuild_rows(
+            shown=shown, pane_changed=pane_changed, returning_peek=returning_peek
+        )
         if not self._hiding:
             self._draw()
 
@@ -458,45 +589,71 @@ class _StatusHandler(Handler):
             None,
         )
 
-    def _set_prompt_machine(self, machine: str | None) -> None:
-        if (pr := self.prompt) is None or pr.kind != "new":
-            return
-        state = self._machine_state(machine)
-        if machine is not None and state is not None and state != "connected":
-            pr.error = f"{machine} is offline"
-            self._draw()
-            return
-        pr.machine = machine
-        pr.error = ""
-        self._draw()
-
-    def _cycle_prompt_machine(self, delta: int = 1) -> None:
-        if (pr := self.prompt) is None or pr.kind != "new":
-            return
-        connected: list[str | None] = [
-            None,
-            *(name for name, st in self.snapshot.machines if st == "connected"),
-        ]
-        if len(connected) <= 1:
-            return
-        idx = connected.index(pr.machine) if pr.machine in connected else 0
-        self._set_prompt_machine(connected[(idx + delta) % len(connected)])
-
     def _submit_prompt(self) -> None:
         if (pr := self.prompt) is None:
             return
         raw = str(self._prompt_edit.current_input).strip()
         pr.text = str(self._prompt_edit.current_input)
+        if pr.kind == "add_machine":
+            parts = raw.split()
+            if not parts:
+                pr.error = "SSH target required"
+                self._draw()
+                return
+            if len(parts) > 2:
+                pr.error = "Use: <ssh-target> [name]"
+                self._draw()
+                return
+            target = parts[0]
+            name: str | None = None
+            if len(parts) == 2:
+                try:
+                    name = validate_machine_name(parts[1])
+                except ValueError:
+                    pr.error = "Invalid machine name"
+                    self._draw()
+                    return
+                if any(m.key == name for m in self._machines):
+                    pr.error = f"{name} already exists"
+                    self._draw()
+                    return
+            self.mode, self.prompt = Mode.NORMAL, None
+            self._pending_machine = name or ""
+            self.status_note = f"adding {name or target}…"
+            payload: dict[str, Any] = {"action": "add_machine", "target": target}
+            if name:
+                payload["name"] = name
+            self.run_action(payload, ok_note=f"added {name or target}")
+            self._draw()
+            return
+
+        if pr.kind == "rename_machine":
+            old_m = pr.machine or ""
+            try:
+                new_m = validate_machine_name(raw)
+            except ValueError:
+                pr.error = "Invalid machine name"
+                self._draw()
+                return
+            if new_m == old_m:
+                self._cancel_mode()
+                return
+            if any(m.key == new_m for m in self._machines):
+                pr.error = f"{new_m} already exists"
+                self._draw()
+                return
+            self.mode, self.prompt = Mode.NORMAL, None
+            self._pending_machine = new_m
+            self.run_action(
+                {"action": "rename_machine", "machine": old_m, "new_name": new_m},
+                ok_note=f"renamed to {new_m}",
+            )
+            self._draw()
+            return
+
         if pr.kind == "new":
             machine = pr.machine
-            if not raw:
-                short = self._unique_random_name(machine)
-            elif ":" in raw:
-                m_part, _, s_part = raw.partition(":")
-                machine = m_part.strip() or None
-                short = s_part.strip() or self._unique_random_name(machine)
-            else:
-                short = raw
+            short = raw or self._unique_random_name(machine)
             if (
                 machine is not None
                 and (m_state := self._machine_state(machine)) is not None
@@ -560,6 +717,7 @@ class _StatusHandler(Handler):
     def _peek_entry(self, e: StatusEntry, *, session: str = "") -> None:
         if not e.hc_id:
             return
+        self._return_from_peek = True
         sess = session or e.session
         label = e.title if e.section == "task" else (e.app or e.title or e.hc_id)
         self.run_action(
@@ -598,22 +756,49 @@ class _StatusHandler(Handler):
         if key != "↵" and not any(
             a.key == key
             for a in actions_for(
-                row, detail_focus=self.detail_focus, snapshot=self.snapshot
+                row,
+                detail_focus=self.detail_focus,
+                snapshot=self.snapshot,
+                rail_focus=self.rail_focus,
+                active_machine=self.active_machine,
             )
         ):
             return
+        if self.rail_focus:
+            if key == "↵":
+                self._exit_rail()
+            elif key == "a":
+                self._open_prompt(PromptState("add_machine", None))
+            elif key == "r" and self.active_machine != MACHINE_LOCAL:
+                self._open_prompt(
+                    PromptState(
+                        "rename_machine",
+                        self.active_machine,
+                        text=self.active_machine,
+                    )
+                )
+            elif key == "x" and self.active_machine != MACHINE_LOCAL:
+                m = self.active_machine
+                self._open_confirm(
+                    ConfirmState(
+                        "machine",
+                        "delete",
+                        m,
+                        {"action": "rm_machine", "machine": m},
+                        f"removed {m}",
+                    )
+                )
+            return
         if key == "a":
-            machine = (
-                split_session_display(row.entry.session)[0]
-                if (row and row.kind == "session")
-                else None
-            )
+            machine = self.active_machine or None
             if (
                 machine is not None
                 and (m_state := self._machine_state(machine)) is not None
                 and m_state != "connected"
             ):
-                machine = None
+                self.status_note = f"{machine} is offline"
+                self._draw()
+                return
             self._open_prompt(PromptState("new", machine))
             return
         if row is None:
@@ -633,7 +818,7 @@ class _StatusHandler(Handler):
             elif row.pane == HUB_VIEW_INBOX:
                 self._peek_entry(row.entry)
         elif key in ("t", "|", "-") and tile is not None:
-            payload: dict[str, Any] = {
+            payload = {
                 "action": "new_pane",
                 "session": tile.session,
                 "location": {"t": "tab", "|": "vsplit", "-": "hsplit"}[key],
@@ -647,8 +832,10 @@ class _StatusHandler(Handler):
             self.run_action(payload, ok_note=note)
         elif key == "r":
             if row.kind == "session":
-                m, short = split_session_display(row.entry.session)
-                self._open_prompt(PromptState("rename", m, row.entry.session, short))
+                sess_machine, short = split_session_display(row.entry.session)
+                self._open_prompt(
+                    PromptState("rename", sess_machine, row.entry.session, short)
+                )
             elif row.kind == "task" and row.entry.state != "running":
                 e = row.entry
                 self.run_action(
@@ -724,13 +911,6 @@ class _StatusHandler(Handler):
         if ev.matches("enter"):
             self._submit_prompt()
             return
-        if self.prompt is not None and self.prompt.kind == "new":
-            if ev.matches("shift+tab"):
-                self._cycle_prompt_machine(-1)
-                return
-            if ev.matches("tab"):
-                self._cycle_prompt_machine(1)
-                return
         changed = False
         if ev.matches("ctrl+u"):
             self._prompt_edit.clear()
@@ -769,6 +949,9 @@ class _StatusHandler(Handler):
         return True
 
     def _toggle_section(self) -> None:
+        if self.rail_focus:
+            self._exit_rail()
+            return
         self._focus_section(
             HUB_VIEW_INBOX if self._focused_pane == HUB_VIEW_TREE else HUB_VIEW_TREE
         )
@@ -783,6 +966,30 @@ class _StatusHandler(Handler):
             self.run_action({"action": "back"})
             return
         if not self._has_snapshot:
+            return
+        if ch == "[":
+            self._move_machine(-1, keep_rail_focus=self.rail_focus, wrap=True)
+            return
+        if ch == "]":
+            self._move_machine(1, keep_rail_focus=self.rail_focus, wrap=True)
+            return
+
+        if self.rail_focus:
+            if ch == "j":
+                self._move_machine(1, keep_rail_focus=True)
+            elif ch == "k":
+                self._move_machine(-1, keep_rail_focus=True)
+            elif ch == "l":
+                self._exit_rail()
+            elif ch in "123456789":
+                if (mi := int(ch) - 1) < len(self._machines):
+                    target = self._machines[mi].key
+                    if target == self.active_machine:
+                        self._exit_rail()
+                    else:
+                        self._select_machine(target, keep_rail_focus=True)
+            elif ch in ("a", "r", "x"):
+                self._trigger_action(ch)
             return
 
         if self.detail_focus:
@@ -803,7 +1010,11 @@ class _StatusHandler(Handler):
                 self._trigger_action(ch)
             return
 
-        if ch == "l":
+        if ch == "h":
+            if self._hit_map.rail_x1 > self._hit_map.rail_x0:
+                self.rail_focus, self._hover_btn = True, ""
+                self._draw()
+        elif ch == "l":
             if tiles := self._hit_map.tiles:
                 cur = self._current_row()
                 own = next(
@@ -847,17 +1058,6 @@ class _StatusHandler(Handler):
             if not in_bracketed_paste and "\x1b" in text:
                 self._cancel_mode()
                 return
-            if (
-                not in_bracketed_paste
-                and "\t" in text
-                and self.prompt is not None
-                and self.prompt.kind == "new"
-            ):
-                for _ in range(text.count("\t")):
-                    self._cycle_prompt_machine(1)
-                text = text.replace("\t", "")
-                if not text:
-                    return
             submit = not in_bracketed_paste and ("\r" in text or "\n" in text)
             clean = _printable(text)
             if clean and self.prompt is not None:
@@ -867,17 +1067,29 @@ class _StatusHandler(Handler):
                 self._submit_prompt()
             return
 
-        for ch in text:
+        i = 0
+        while i < len(text):
             if self._closing or self._hiding:
                 break
+            ch = text[i]
+            if (
+                self.mode == Mode.NORMAL
+                and self._has_snapshot
+                and not self.detail_focus
+                and not self.rail_focus
+                and ch in ("j", "k")
+            ):
+                j = i + 1
+                while j < len(text) and text[j] == ch:
+                    j += 1
+                self._move_left((j - i) if ch == "j" else -(j - i))
+                i = j
+                continue
+            i += 1
             if self.mode == Mode.PROMPT:
                 if _printable(ch) and self.prompt is not None:
                     self._prompt_edit.add_text(ch)
                     self._prompt_edited()
-                elif (
-                    ch == "\t" and self.prompt is not None and self.prompt.kind == "new"
-                ):
-                    self._cycle_prompt_machine(1)
                 elif ch in ("\r", "\n"):
                     self._submit_prompt()
                 elif ch == "\x1b":
@@ -952,7 +1164,10 @@ class _StatusHandler(Handler):
             and mouse_event.buttons in (MouseButton.WHEEL_UP, MouseButton.WHEEL_DOWN)
         ):
             up = mouse_event.buttons == MouseButton.WHEEL_UP
-            if self.detail_focus:
+            cx = int(mouse_event.cell_x)
+            if self.rail_focus or (self._hit_map.rail_x0 <= cx < self._hit_map.rail_x1):
+                self._move_machine(-1 if up else 1, keep_rail_focus=self.rail_focus)
+            elif self.detail_focus:
                 self._move_tile("up" if up else "down")
             else:
                 self._move_left(-1 if up else 1)
@@ -966,21 +1181,29 @@ class _StatusHandler(Handler):
         if (cx, cy) == self._last_hover_cell:
             return
         self._last_hover_cell = (cx, cy)
+        n_rail: str | None = None
         n_left = n_detail = ""
         n_btn = self._hit_button(cx, cy)
         if self.mode == Mode.NORMAL and not n_btn:
             if (
+                self._hit_map.rail_x0 <= cx < self._hit_map.rail_x1
+                and (mkey := self._hit_map.rail_rows.get(cy)) is not None
+            ):
+                n_rail = mkey
+            elif (
                 self._hit_map.left_x0 <= cx < self._hit_map.left_x1
                 and (ri := self._hit_map.left_rows.get(cy)) is not None
             ):
                 n_left = self.rows[ri].key
             elif (ti := self._hit_tile(cx, cy)) >= 0:
                 n_detail = self._hit_map.tiles[ti].key
-        if (n_left, n_detail, n_btn) != (
+        if (n_rail, n_left, n_detail, n_btn) != (
+            self._hover_rail,
             self._hover_left,
             self._hover_detail,
             self._hover_btn,
         ):
+            self._hover_rail = n_rail
             self._hover_left, self._hover_detail, self._hover_btn = (
                 n_left,
                 n_detail,
@@ -1000,10 +1223,6 @@ class _StatusHandler(Handler):
                     self._submit_prompt()
                 elif btn == "esc":
                     self._cancel_mode()
-                elif btn == "host:cycle":
-                    self._cycle_prompt_machine(1)
-                elif btn.startswith("host:"):
-                    self._set_prompt_machine(btn[5:] or None)
             return
         if self.mode == Mode.CONFIRM_RM:
             if not right:
@@ -1016,6 +1235,13 @@ class _StatusHandler(Handler):
                     return
         if not right and (btn := self._hit_button(cx, cy)):
             self._trigger_action(btn)
+            return
+        if (
+            not right
+            and self._hit_map.rail_x0 <= cx < self._hit_map.rail_x1
+            and (mkey := self._hit_map.rail_rows.get(cy)) is not None
+        ):
+            self._select_machine(mkey, keep_rail_focus=True)
             return
         if (
             not right
@@ -1043,7 +1269,11 @@ class _StatusHandler(Handler):
             if right:
                 if row.entry.hc_id:
                     self._peek_entry(row.entry)
-            elif self.selected_key == row.key and not self.detail_focus:
+            elif (
+                self.selected_key == row.key
+                and not self.detail_focus
+                and not self.rail_focus
+            ):
                 self._trigger_action("↵")
             else:
                 self._select_row(row)
@@ -1081,6 +1311,10 @@ class _StatusHandler(Handler):
                 self.confirm,
                 self.status_note,
                 self._anim_frame,
+                self.active_machine,
+                self.rail_focus,
+                self._hover_rail,
+                self._rail_scroll,
             ),
             cols,
             term_rows,
@@ -1095,6 +1329,9 @@ class _StatusHandler(Handler):
             )
         else:
             rendered = self._render(cols, term_rows)
+            if self.rail_focus and rendered.hit_map.rail_x1 <= rendered.hit_map.rail_x0:
+                self.rail_focus = False
+                rendered = self._render(cols, term_rows)
             if self._pending_tile_key:
                 key, self._pending_tile_key = self._pending_tile_key, ""
                 tiles = rendered.hit_map.tiles
@@ -1118,6 +1355,7 @@ class _StatusHandler(Handler):
                 rendered = self._render(cols, term_rows)
 
         self._hit_map = rendered.hit_map
+        self._rail_scroll = rendered.rail_scroll
         self._tree_scroll, self._agent_scroll = (
             rendered.tree_scroll,
             rendered.agent_scroll,

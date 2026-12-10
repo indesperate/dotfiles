@@ -4,6 +4,7 @@ import base64
 import importlib
 import json
 import os
+import re
 import secrets
 import subprocess
 from contextlib import suppress
@@ -152,6 +153,7 @@ class StatusSnapshot:
     session_tabs: dict[str, list[TabInfo]] = field(default_factory=dict)
     machines: tuple[tuple[str, str], ...] = ()
     error: str = ""
+    current_session: str = ""
 
 
 def random_session_name() -> str:
@@ -163,6 +165,18 @@ def validate_session_name(raw: str) -> str:
     if not name or ":" in name or "\n" in name or "\r" in name:
         raise ValueError(
             f"Invalid session name {raw!r}: cannot be empty or contain ':'."
+        )
+    return name
+
+
+_MACHINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+
+
+def validate_machine_name(raw: str) -> str:
+    name = raw.strip()
+    if not name or not _MACHINE_NAME_RE.match(name) or name == "local":
+        raise ValueError(
+            f"Invalid machine name {raw!r}: use 1-32 of a-z, 0-9, '.', '_', '-'."
         )
     return name
 
@@ -617,6 +631,7 @@ def encode_hub_snapshot_dcs(
     *,
     shown: bool = False,
     view: str | None = None,
+    current_session: str | None = None,
 ) -> bytes:
     # NamedTuple._asdict() is JSON-ready: nested tuples serialize as lists.
     payload: dict[str, Any] = {
@@ -636,6 +651,9 @@ def encode_hub_snapshot_dcs(
     }
     if view is not None:
         payload["view"] = normalize_hub_view(view)
+    cur_sess = snapshot.current_session if current_session is None else current_session
+    if cur_sess:
+        payload["current_session"] = cur_sess
     return encode_hub_dcs(payload)
 
 
@@ -643,10 +661,14 @@ def encode_hub_hidden_dcs() -> bytes:
     return encode_hub_dcs({"herdr": "hidden"})
 
 
-def encode_hub_reply_dcs(req_id: int, *, error: str | None = None) -> bytes:
+def encode_hub_reply_dcs(
+    req_id: int, *, error: str | None = None, machine: str | None = None
+) -> bytes:
     payload: dict[str, Any] = {"herdr": "reply", "id": req_id}
     if error is not None:
         payload["error"] = error
+    if machine:
+        payload["machine"] = machine
     return encode_hub_dcs(payload)
 
 
@@ -669,6 +691,7 @@ def decode_hub_snapshot(
             if len(pair) >= 2 and pair[0]
         ),
         error=str(data.get("error") or ""),
+        current_session=str(data.get("current_session") or ""),
     )
     raw_view = data.get("view")
     view = normalize_hub_view(str(raw_view)) if raw_view is not None else None

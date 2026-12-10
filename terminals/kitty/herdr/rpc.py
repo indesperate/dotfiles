@@ -331,6 +331,24 @@ class HerdrClient:
             {"name": name, "value": value, "version": version, "on": on},
         )
 
+    def machine_add(
+        self,
+        target: str,
+        *,
+        name: str | None = None,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"target": target}
+        if name:
+            params["name"] = name
+        return self.call("machine.add", params, timeout=timeout)
+
+    def machine_rename(self, machine: str, new_name: str) -> dict[str, Any]:
+        return self.call("machine.rename", {"machine": machine, "new_name": new_name})
+
+    def machine_rm(self, machine: str) -> dict[str, Any]:
+        return self.call("machine.rm", {"machine": machine})
+
 
 class HcEventSubscriber:
     def __init__(

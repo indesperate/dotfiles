@@ -42,6 +42,7 @@ from .common import (
     term_label_session,
     term_session_name,
     term_window_titles,
+    validate_machine_name,
     validate_session_name,
 )
 from .hub import HubWindowManager
@@ -1575,6 +1576,58 @@ class HerdrEngine:
             self.forget_os_window(int(open_tm.os_window_id))
             self.boss.mark_os_window_for_close(open_tm.os_window_id)
         return migrated
+
+    def add_machine(self, target: str, *, name: str | None = None) -> dict[str, Any]:
+        clean_target = target.strip()
+        if not clean_target:
+            raise ValueError("SSH target cannot be empty.")
+        clean_name = validate_machine_name(name) if name else None
+        res = self.client.machine_add(clean_target, name=clean_name)
+        added = str((res or {}).get("name") or clean_name or "")
+        if added:
+            self._hub_bridge.invalidate_detached_cache(added)
+        return res or {"name": added}
+
+    def rename_machine(self, old_name: str, new_name: str) -> dict[str, Any]:
+        old = old_name.strip()
+        new = validate_machine_name(new_name)
+        if not old or old == new:
+            return {"name": old}
+        res = self.client.machine_rename(old, new)
+        actual = str((res or {}).get("name") or new)
+        self._hub_bridge.invalidate_detached_cache(old)
+        self._hub_bridge.invalidate_detached_cache(actual)
+        old_sess_prefix = f"{old}:"
+        old_hc_prefix = f"{old}/"
+        for tm in list(self.boss.all_tab_managers):
+            changed = False
+            for w in iter_tm_windows(tm):
+                sess = str(w.user_vars.get(USER_VAR_HC_SESSION) or "")
+                if sess.startswith(old_sess_prefix):
+                    w.set_user_var(
+                        USER_VAR_HC_SESSION,
+                        f"{actual}:{sess[len(old_sess_prefix) :]}",
+                    )
+                    changed = True
+                hc_id = str(w.user_vars.get(USER_VAR_HC_ID) or "")
+                if hc_id.startswith(old_hc_prefix):
+                    w.set_user_var(
+                        USER_VAR_HC_ID,
+                        f"{actual}/{hc_id[len(old_hc_prefix) :]}",
+                    )
+                    changed = True
+            if changed:
+                with suppress(AttributeError, RuntimeError):
+                    tm.mark_tab_bar_dirty()
+        return res or {"name": actual}
+
+    def remove_machine(self, machine: str) -> dict[str, Any]:
+        name = machine.strip()
+        if not name:
+            raise ValueError("Machine name cannot be empty.")
+        res = self.client.machine_rm(name)
+        self._hub_bridge.invalidate_detached_cache(name)
+        return res or {"removed": name}
 
     def run_task(self, target_window_id: int, argv: list[str]) -> None:
         location = "tab"

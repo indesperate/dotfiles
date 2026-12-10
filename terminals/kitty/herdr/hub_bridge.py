@@ -94,12 +94,30 @@ class HubBridge:
                 self._ready_hub_wids.discard(wid)
         return ok
 
+    def _hub_session_for_wid(self, hub_wid: int | None) -> str:
+        if hub_wid is None:
+            return ""
+        eng = self._engine
+        win = eng.boss.window_id_map.get(hub_wid)
+        tm = eng._window_tm(win) if win is not None else None
+        key = eng.tm_session_key(tm) if tm is not None else None
+        return key.display if key is not None else ""
+
+    def _collect_hub_sessions(self) -> dict[int, str]:
+        with self._hub_state_lock:
+            wids = list(self._ready_hub_wids)
+        return {wid: sess for wid in wids if (sess := self._hub_session_for_wid(wid))}
+
     def _send_shown(
         self, hub_wid: int, cached: StatusSnapshot | None, view: str
     ) -> None:
         # Replay the cached snapshot instantly; fall back to a fresh shown push.
+        cur_sess = self._hub_session_for_wid(hub_wid)
         if cached is not None and self._write_to_hub_window(
-            hub_wid, encode_hub_snapshot_dcs(cached, shown=True, view=view)
+            hub_wid,
+            encode_hub_snapshot_dcs(
+                cached, shown=True, view=view, current_session=cur_sess
+            ),
         ):
             self.push_hub_snapshot()
         else:
@@ -290,6 +308,19 @@ class HubBridge:
             key = parse_session_spec(str(payload["session"]))
             self.invalidate_detached_cache(key.machine)
             migrated = eng.delete_session(key, hub_window_id=hub_wid)
+        elif action == "add_machine" and payload.get("target"):
+            eng.add_machine(
+                str(payload["target"]),
+                name=str(payload.get("name") or "") or None,
+            )
+        elif (
+            action == "rename_machine"
+            and payload.get("machine")
+            and payload.get("new_name")
+        ):
+            eng.rename_machine(str(payload["machine"]), str(payload["new_name"]))
+        elif action == "rm_machine" and payload.get("machine"):
+            eng.remove_machine(str(payload["machine"]))
         else:
             raise ValueError(f"Unsupported hub-action: {action!r}")
 
@@ -418,19 +449,23 @@ class HubBridge:
         shown: bool = False,
         view: str | None = None,
         target_wid: int | None = None,
+        hub_sessions: dict[int, str] | None = None,
     ) -> None:
         with self._hub_state_lock:
             self._hub_last_snapshot = snapshot
             targets = list(self._ready_hub_wids)
         if not targets:
             return
-        shown_frame = (
-            encode_hub_snapshot_dcs(snapshot, shown=True, view=view) if shown else None
-        )
         plain_frame: bytes | None = None
         for wid in targets:
-            if shown_frame is not None and (target_wid is None or wid == target_wid):
-                self._write_to_hub_window(wid, shown_frame)
+            if shown and (target_wid is None or wid == target_wid):
+                cur_sess = (hub_sessions or {}).get(wid, "")
+                self._write_to_hub_window(
+                    wid,
+                    encode_hub_snapshot_dcs(
+                        snapshot, shown=True, view=view, current_session=cur_sess
+                    ),
+                )
             else:
                 if plain_frame is None:
                     plain_frame = encode_hub_snapshot_dcs(snapshot, shown=False)
@@ -445,11 +480,48 @@ class HubBridge:
         self._send_shown(hub_wid, cached, view)
 
     def _reply_hub_action(
-        self, hub_wid: int, req_id: int | None, error: str | None
+        self,
+        hub_wid: int,
+        req_id: int | None,
+        error: str | None,
+        *,
+        machine: str | None = None,
     ) -> None:
         if req_id is None or self._engine._shutting_down:
             return
-        self._write_to_hub_window(hub_wid, encode_hub_reply_dcs(req_id, error=error))
+        self._write_to_hub_window(
+            hub_wid, encode_hub_reply_dcs(req_id, error=error, machine=machine)
+        )
+
+    def _start_add_machine(
+        self,
+        hub_wid: int,
+        req_id: int | None,
+        target: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        eng = self._engine
+
+        def _worker() -> None:
+            err: str | None = None
+            added_name: str | None = None
+            try:
+                res = eng.add_machine(target, name=name)
+                added_name = str((res or {}).get("name") or name or "") or None
+            except RECOVERABLE_ERRORS as exc:
+                err = str(exc)
+            except Exception as exc:
+                log_kitty_error(f"herdr hub action 'add_machine' failed: {exc!r}")
+                err = str(exc) or type(exc).__name__
+            self._reply_hub_action(hub_wid, req_id, err, machine=added_name)
+            if err is None and not eng._shutting_down:
+                with self._hub_push_lock:
+                    self._hub_immediate_push = True
+                eng.subscriber.wake()
+
+        threading.Thread(target=_worker, name="herdr-machine-add", daemon=True).start()
+        eng._kick_gil_pump()
 
     def handle_hub_osc(self, hub_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
@@ -464,6 +536,14 @@ class HubBridge:
             return
         raw_id = payload.get("id")
         req_id = int(raw_id) if raw_id is not None else None
+        if action == "add_machine" and payload.get("target"):
+            self._start_add_machine(
+                hub_wid,
+                req_id,
+                str(payload["target"]),
+                name=str(payload.get("name") or "") or None,
+            )
+            return
         err: str | None = None
         try:
             self.handle_hub_action({**payload, "hub_window_id": hub_wid})
@@ -499,6 +579,7 @@ class HubBridge:
             return
         self._last_hub_push_at = time.monotonic()
         open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
+        hub_sessions = self._collect_hub_sessions()
         if sync:
             self._fetch_and_broadcast(
                 open_sessions,
@@ -507,6 +588,7 @@ class HubBridge:
                 shown=shown,
                 view=view,
                 target_wid=target_wid,
+                hub_sessions=hub_sessions,
             )
             return
 
@@ -537,6 +619,7 @@ class HubBridge:
             use_shown,
             use_view,
             use_target_wid,
+            hub_sessions,
         )
         eng._kick_gil_pump()
 
@@ -549,6 +632,7 @@ class HubBridge:
         shown: bool,
         view: str | None = None,
         target_wid: int | None = None,
+        hub_sessions: dict[int, str] | None = None,
     ) -> None:
         hc_listing: dict[str, Any] | None = None
         err = ""
@@ -563,7 +647,13 @@ class HubBridge:
             open_snaps=open_snaps,
             error=err,
         )
-        self.broadcast_snapshot(snap, shown=shown, view=view, target_wid=target_wid)
+        self.broadcast_snapshot(
+            snap,
+            shown=shown,
+            view=view,
+            target_wid=target_wid,
+            hub_sessions=hub_sessions,
+        )
 
     def _hub_push_worker(
         self,
@@ -573,6 +663,7 @@ class HubBridge:
         shown: bool,
         view: str | None,
         target_wid: int | None,
+        hub_sessions: dict[int, str] | None = None,
     ) -> None:
         try:
             self._fetch_and_broadcast(
@@ -582,6 +673,7 @@ class HubBridge:
                 shown=shown,
                 view=view,
                 target_wid=target_wid,
+                hub_sessions=hub_sessions,
             )
         finally:
             retrigger = False

@@ -41,10 +41,16 @@ SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇",
 
 # Every PUA Nerd Font icon (ord >= 0xE000) carries a trailing ASCII space so
 # Kitty allocates 2 cells and never clips the right half of the glyph.
-ICON_BOLT, ICON_SESSIONS, ICON_PROGRAMS = "\uf0e7 ", "\uf0e8 ", "\U000f06a9 "
-ICON_LOCAL, ICON_REMOTE, ICON_TAB, ICON_FOLDER = (
+ICON_BOLT, ICON_SESSIONS, ICON_PROGRAMS, ICON_BELL = (
+    "\uf0e7 ",
+    "\uf0e8 ",
+    "\U000f06a9 ",
+    "\U000f009e ",
+)
+ICON_LOCAL, ICON_REMOTE, ICON_OFFLINE, ICON_TAB, ICON_FOLDER = (
     "\U000f0322 ",
     "\U000f048b ",
+    "\U000f0319 ",
     "\U000f04e9 ",
     "\U000f0256 ",
 )
