@@ -100,6 +100,8 @@ def _layout_tree(
     x1: int,
     y1: int,
     out: list[tuple[str, int, int, int, int]],
+    *,
+    use_half: bool = False,
 ) -> None:
     if isinstance(node, str):
         if x1 > x0 and y1 > y0:
@@ -113,33 +115,36 @@ def _layout_tree(
         if total_w < 2 * _MIN_TILE_W + 1:
             if y1 - y0 >= 2:
                 mid_y = y0 + (y1 - y0) // 2
-                _layout_tree(one, x0, y0, x1, mid_y, out)
-                _layout_tree(two, x0, mid_y, x1, y1, out)
+                _layout_tree(one, x0, y0, x1, mid_y, out, use_half=use_half)
+                _layout_tree(two, x0, mid_y, x1, y1, out, use_half=use_half)
             else:
-                _layout_tree(one, x0, y0, x1, y1, out)
+                _layout_tree(one, x0, y0, x1, y1, out, use_half=use_half)
             return
         bias = max(0.25, min(0.75, float(node.get("bias", 0.5))))
         usable = total_w - 1
         w1 = max(_MIN_TILE_W, min(usable - _MIN_TILE_W, round(usable * bias)))
-        _layout_tree(one, x0, y0, x0 + w1, y1, out)
-        _layout_tree(two, x0 + w1 + 1, y0, x1, y1, out)
+        _layout_tree(one, x0, y0, x0 + w1, y1, out, use_half=use_half)
+        _layout_tree(two, x0 + w1 + 1, y0, x1, y1, out, use_half=use_half)
         return
 
     total_h = y1 - y0
     if total_h <= 1:
-        _layout_tree(one, x0, y0, x1, y1, out)
+        _layout_tree(one, x0, y0, x1, y1, out, use_half=use_half)
         return
-    gap = 1 if total_h >= 3 else 0
-    usable = total_h - gap
     u1, u2 = _height_units(one), _height_units(two)
+    half_fit = use_half and total_h >= 3 * (u1 + u2)
+    gap = 0 if half_fit else (1 if total_h >= 3 else 0)
+    usable = total_h - gap
     ratio = (
         max(0.25, min(0.75, float(node.get("bias", 0.5))))
         if u1 == u2
         else u1 / (u1 + u2)
     )
-    h1 = max(1, min(usable - 1, round(usable * ratio)))
-    _layout_tree(one, x0, y0, x1, y0 + h1, out)
-    _layout_tree(two, x0, y0 + h1 + gap, x1, y1, out)
+    min1 = (3 * u1) if half_fit else 1
+    min2 = (3 * u2) if half_fit else 1
+    h1 = max(min1, min(usable - min2, round(usable * ratio)))
+    _layout_tree(one, x0, y0, x1, y0 + h1, out, use_half=use_half)
+    _layout_tree(two, x0, y0 + h1 + gap, x1, y1, out, use_half=use_half)
 
 
 def _render_tab_header(tab: TabInfo, tab_idx: int, width: int) -> str:
@@ -187,13 +192,19 @@ def _tile_slice(
             else (T.TILE_ACTIVE_BG if emph else T.TILE_BG)
         )
     )
+    if th >= 3:
+        if local_y == 0:
+            return T.style("▄" * tw, fg=bg)
+        if local_y == th - 1:
+            return T.style("▀" * tw, fg=bg)
     st_col = T.state_color(tile.entry.state)
     edge = (
         T.Seg("▎", T.blend_hex(st_col, 0.72), bg)
         if (is_current and not is_focused)
         else T.Seg(" ", "", bg)
     )
-    if local_y != (1 if th >= 3 else 0):
+    content_y = ((th - 1) // 2) if th >= 3 else 0
+    if local_y != content_y:
         return T.fit_segs([edge], tw, fill_bg=bg)
 
     num = (
@@ -259,13 +270,17 @@ def render_tabs_tiles(
 
     unit_h = 1
     for cand in (3, 2, 1):
-        need = sum(
-            (1 if i else 0) + 1 + u * cand + ((u - 1) if cand >= 2 else 0)
-            for i, (_, _, _, u) in enumerate(prepared)
-        )
+        if cand == 3:
+            need = sum(1 + u * 3 for _, _, _, u in prepared)
+        else:
+            need = sum(
+                (1 if i else 0) + 1 + u * cand + ((u - 1) if cand >= 2 else 0)
+                for i, (_, _, _, u) in enumerate(prepared)
+            )
         if need <= avail_height:
             unit_h = cand
             break
+    use_half = unit_h == 3
 
     lines: list[str] = []
     tiles: list[Tile] = []
@@ -273,7 +288,7 @@ def render_tabs_tiles(
     for idx, (tab_idx, tab, tree, units) in enumerate(prepared):
         if cur_y >= avail_height:
             break
-        if idx > 0 and cur_y + 2 <= avail_height:
+        if idx > 0 and not use_half and cur_y + 2 <= avail_height:
             lines.append(" " * width)
             cur_y += 1
         if cur_y + 2 > avail_height:
@@ -281,11 +296,15 @@ def render_tabs_tiles(
         lines.append(_render_tab_header(tab, tab_idx, width))
         cur_y += 1
 
-        want_h = units * unit_h + ((units - 1) if unit_h >= 2 else 0)
+        want_h = (
+            (units * 3)
+            if use_half
+            else (units * unit_h + ((units - 1) if unit_h >= 2 else 0))
+        )
         max_h = max(1, avail_height - cur_y - (len(prepared) - idx - 1) * 2)
         block_h = max(1, min(want_h, max_h))
         rects: list[tuple[str, int, int, int, int]] = []
-        _layout_tree(tree, 0, 0, width, block_h, rects)
+        _layout_tree(tree, 0, 0, width, block_h, rects, use_half=use_half)
 
         block_tiles: list[tuple[int, Tile]] = []
         for hc_id, rx0, ry0, rx1, ry1 in rects:
