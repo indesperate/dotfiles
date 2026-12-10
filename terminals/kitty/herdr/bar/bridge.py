@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -97,33 +96,23 @@ class BarBridge:
 
     def __init__(self, engine: HerdrEngine) -> None:
         self._engine = engine
-        self._lock = threading.Lock()
         self._ready_wids: set[int] = set()
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._dirty_from_counts = False
         self._debounce_timer: int | None = None
         self._pending_os_wids: set[int] = set()
         self._pending_all = False
 
     def has_live_bars(self) -> bool:
-        # Read-only check safe to call from the herdr-events background thread.
-        with self._lock:
-            return bool(self._ready_wids)
+        return bool(self._ready_wids)
 
     def discard_ready_wid(self, wid: int) -> None:
-        with self._lock:
-            self._ready_wids.discard(wid)
+        self._ready_wids.discard(wid)
 
     def on_snapshot_counts(self, counts: tuple[int, int, int, int]) -> None:
-        # Called from the herdr-hub background thread after each snapshot build.
-        with self._lock:
-            changed = counts != self._global_counts
-            self._global_counts = counts
-            should_wake = changed and bool(self._ready_wids)
-            if should_wake:
-                self._dirty_from_counts = True
-        if should_wake and not self._engine._shutting_down:
-            self._engine.subscriber.wake()
+        changed = counts != self._global_counts
+        self._global_counts = counts
+        if changed and self._ready_wids and not self._engine._shutting_down:
+            self.push_all()
 
     def _write_to_bar(self, wid: int, data: bytes) -> bool:
         ok = bool(self._engine.boss.child_monitor.needs_write(wid, data))
@@ -156,8 +145,7 @@ class BarBridge:
                     "needs_attention": bool(getattr(tab, "needs_attention", False)),
                 }
             )
-        with self._lock:
-            errors, blocked, working, done = self._global_counts
+        errors, blocked, working, done = self._global_counts
         hub_win = eng.hub.find_float_in_tm(tm)
         hub_open = hub_win is not None and eng.hub.is_float_visible(hub_win)
         return {
@@ -177,9 +165,8 @@ class BarBridge:
         if bar_win is None:
             return
         bar_wid = int(bar_win.id)
-        with self._lock:
-            if bar_wid not in self._ready_wids:
-                return
+        if bar_wid not in self._ready_wids:
+            return
         self._write_to_bar(bar_wid, encode_bar_state_dcs(self.build_payload_for_tm(tm)))
 
     def push_all(self) -> None:
@@ -216,18 +203,10 @@ class BarBridge:
 
         self._debounce_timer = eng._schedule_timer(_BAR_DEBOUNCE_SECONDS, _fire)
 
-    def flush_updates(self) -> None:
-        with self._lock:
-            dirty = self._dirty_from_counts
-            self._dirty_from_counts = False
-        if dirty:
-            self.push_all()
-
     def on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
         self._engine.hub.note_bar_ready(int(bar_win.os_window_id))
-        with self._lock:
-            self._ready_wids.add(bar_wid)
+        self._ready_wids.add(bar_wid)
         if (tm := self._engine._window_tm(bar_win)) is not None:
             self.push_for_tm(tm)
 
@@ -319,6 +298,4 @@ class BarBridge:
         self._debounce_timer = None
         self._pending_os_wids.clear()
         self._pending_all = False
-        with self._lock:
-            self._ready_wids.clear()
-            self._dirty_from_counts = False
+        self._ready_wids.clear()

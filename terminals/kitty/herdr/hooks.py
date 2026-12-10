@@ -15,7 +15,6 @@ from .common import (
     WRAPPER_BIN_NAMES,
     SessionKey,
     kitty_fdt,
-    log_kitty_error,
     make_attach_exec_prefix,
     parse_session_spec,
     term_window_titles,
@@ -140,13 +139,6 @@ def handle_result(
     cmd = cmd_args[0] if cmd_args else ""
     engine = get_engine(boss)
 
-    if cmd == "engine-tick":
-        try:
-            engine.engine_tick()
-        except RECOVERABLE_ERRORS as exc:
-            log_kitty_error(f"herdr engine-tick failed: {exc}")
-        return
-
     try:
         if cmd == "hub":
             engine.toggle_hub(
@@ -165,7 +157,7 @@ def handle_result(
         else:
             boss.show_error(
                 "launch_wrapper.py",
-                "Expected command: hub, hub-toggle, run, or engine-tick.",
+                "Expected command: hub, hub-toggle, or run.",
             )
     except RECOVERABLE_ERRORS as exc:
         boss.show_error(f"herdr-core ({cmd})", str(exc))

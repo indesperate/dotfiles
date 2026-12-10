@@ -16,6 +16,7 @@ from .common import (
     validate_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
+from .transport import Rpc, RpcFlow
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,26 +44,34 @@ class WorkspaceStore:
     def __init__(self, client: HerdrClient | None = None) -> None:
         self.client = client or HerdrClient()
 
-    def _read_sessions_map(
+    def _read_sessions_map_flow(
         self, *, on: str | None = None
-    ) -> tuple[dict[str, SessionSnapshot], int]:
-        cur = self.client.doc_get(SESSIONS_DOC, on=on)
-        val = cur.get("value")
+    ) -> RpcFlow[tuple[dict[str, SessionSnapshot], int]]:
+        cur = yield Rpc("doc.get", {"name": SESSIONS_DOC, "on": on})
+        val = cur.get("value") if isinstance(cur, dict) else None
         sessions: dict[str, SessionSnapshot] = val if isinstance(val, dict) else {}
         return sessions, int(cur["version"])
 
-    def _mutate_sessions_map(
+    def _mutate_sessions_map_flow(
         self,
         mutator: Callable[[dict[str, SessionSnapshot]], bool],
         *,
         on: str | None = None,
-    ) -> tuple[dict[str, SessionSnapshot], bool]:
+    ) -> RpcFlow[tuple[dict[str, SessionSnapshot], bool]]:
         for attempt in range(_CAS_RETRIES):
-            sessions, version = self._read_sessions_map(on=on)
+            sessions, version = yield from self._read_sessions_map_flow(on=on)
             if not mutator(sessions):
                 return sessions, False
             try:
-                self.client.doc_set(SESSIONS_DOC, sessions or None, version, on=on)
+                yield Rpc(
+                    "doc.set",
+                    {
+                        "name": SESSIONS_DOC,
+                        "value": sessions or None,
+                        "version": version,
+                        "on": on,
+                    },
+                )
             except HerdrRPCError as err:
                 if err.kind == "conflict" and attempt + 1 < _CAS_RETRIES:
                     continue
@@ -74,27 +83,32 @@ class WorkspaceStore:
         )
 
     def get_snapshot(self, key: SessionKey) -> SessionSnapshot | None:
-        sessions, _ = self._read_sessions_map(on=key.machine)
+        sessions, _ = self.client.run_sync(self._read_sessions_map_flow(on=key.machine))
         snap = sessions.get(key.name)
         if snap is None:
             return None
         return _rewrite_snapshot_addresses(snap, key.machine, qualify_address)
 
-    def get_all_snapshots(self, *, on: str | None = None) -> dict[str, SessionSnapshot]:
-        sessions, _ = self._read_sessions_map(on=on)
+    def get_all_snapshots_flow(
+        self, *, on: str | None = None
+    ) -> RpcFlow[dict[str, SessionSnapshot]]:
+        sessions, _ = yield from self._read_sessions_map_flow(on=on)
         return {
             name: _rewrite_snapshot_addresses(snap, on, qualify_address)
             for name, snap in sessions.items()
             if isinstance(snap, dict) and "tabs" in snap
         }
 
-    def save_snapshot(
+    def get_all_snapshots(self, *, on: str | None = None) -> dict[str, SessionSnapshot]:
+        return self.client.run_sync(self.get_all_snapshots_flow(on=on))
+
+    def save_snapshot_flow(
         self,
         key: SessionKey,
         snapshot: SessionSnapshot,
         *,
         touch: bool = False,
-    ) -> bool:
+    ) -> RpcFlow[bool]:
         portable = _rewrite_snapshot_addresses(
             snapshot, key.machine, strip_machine_prefix
         )
@@ -111,8 +125,17 @@ class WorkspaceStore:
             sessions[key.name] = portable
             return True
 
-        _, written = self._mutate_sessions_map(_put, on=key.machine)
+        _, written = yield from self._mutate_sessions_map_flow(_put, on=key.machine)
         return written
+
+    def save_snapshot(
+        self,
+        key: SessionKey,
+        snapshot: SessionSnapshot,
+        *,
+        touch: bool = False,
+    ) -> bool:
+        return self.client.run_sync(self.save_snapshot_flow(key, snapshot, touch=touch))
 
     def drop_snapshot(self, key: SessionKey) -> None:
         def _drop(sessions: dict[str, SessionSnapshot]) -> bool:
@@ -121,7 +144,7 @@ class WorkspaceStore:
                 return True
             return False
 
-        self._mutate_sessions_map(_drop, on=key.machine)
+        self.client.run_sync(self._mutate_sessions_map_flow(_drop, on=key.machine))
 
     def _session_addresses(
         self,
@@ -159,7 +182,7 @@ class WorkspaceStore:
             sessions[new_key.name] = sessions.pop(old_key.name)
             return True
 
-        self._mutate_sessions_map(_move, on=old_key.machine)
+        self.client.run_sync(self._mutate_sessions_map_flow(_move, on=old_key.machine))
 
         for addr in self._session_addresses(old_key, all_terms):
             self.client.terminal_label(addr, {LABEL_KITTY_SESSION: new_key.name})

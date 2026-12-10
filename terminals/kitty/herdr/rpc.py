@@ -1,16 +1,8 @@
 from __future__ import annotations
 
-import importlib
-import json
-import os
-import selectors
-import shutil
-import subprocess
-import threading
 import time
-from collections import deque
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from .common import (
     LABEL_KITTY_SESSION,
@@ -24,116 +16,35 @@ from .common import (
     term_label_session,
     term_root_state,
 )
+from .transport import (
+    FlowHandle,
+    FramedTransport,
+    HerdrRPCError,
+    Rpc,
+    RpcFlow,
+    find_hc_binary,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+__all__ = [
+    "HcEventSubscriber",
+    "HerdrClient",
+    "HerdrRPCError",
+    "find_hc_binary",
+]
+
+_T = TypeVar("_T")
 
 _READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
 _BAR_STATUS_EVENTS = frozenset({"created", "status", "finished", "removed", "labels"})
 _MACHINE_ADD_TIMEOUT = 20.0
 _RECENT_RESTART_TTL_SECONDS = 5.0
-_BACKOFF_INITIAL_SECONDS = 0.5
-_BACKOFF_MAX_SECONDS = 5.0
 
 
-class HerdrRPCError(RuntimeError):
-    def __init__(self, kind: str, message: str, hint: str = "") -> None:
-        self.kind = kind
-        super().__init__(f"{message} ({hint})" if hint else message)
-
-
-def find_hc_binary() -> str:
-    which_fn: Callable[[str], str | None] | None = None
-    with suppress(ImportError):
-        which_fn = importlib.import_module("kitty.utils").which
-    for name in ("hc", "herdr-core"):
-        if which_fn is not None and (found := which_fn(name)):
-            return str(found)
-        if found := shutil.which(name):
-            return str(found)
-        local = os.path.expanduser(f"~/.local/bin/{name}")
-        if os.path.isfile(local) and os.access(local, os.X_OK):
-            return local
-    raise FileNotFoundError(
-        "Could not find `hc` or `herdr-core` in PATH or ~/.local/bin"
-    )
-
-
-def _spawn_hc_connect(
-    hc_bin: str | None, env: dict[str, str] | None
-) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(
-        [hc_bin or find_hc_binary(), "connect"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-        env=env,
-    )
-
-
-def _encode_rpc_request(
-    req_id: int, method: str, params: dict[str, Any] | None = None
-) -> bytes:
-    return (
-        json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params or {},
-            },
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode("utf-8")
-
-
-def _drain_stderr(proc: subprocess.Popen[bytes]) -> str:
-    if proc.stderr is None:
-        return ""
-    try:
-        fd = proc.stderr.fileno()
-        os.set_blocking(fd, False)
-        chunks: list[bytes] = []
-        while True:
-            try:
-                data = os.read(fd, 4096)
-            except BlockingIOError:
-                break
-            if not data:
-                break
-            chunks.append(data)
-        return b"".join(chunks).decode("utf-8", "replace").strip()
-    except OSError:
-        return ""
-
-
-def _reap_process(proc: subprocess.Popen[bytes] | None) -> str:
-    if proc is None:
-        return ""
-    with suppress(OSError):
-        if proc.stdin is not None:
-            proc.stdin.close()
-    err = _drain_stderr(proc)
-    if proc.poll() is None:
-        with suppress(OSError):
-            proc.terminate()
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            with suppress(OSError):
-                proc.kill()
-            with suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=0.5)
-    err = err or _drain_stderr(proc)
-    with suppress(OSError):
-        if proc.stdout is not None:
-            proc.stdout.close()
-    with suppress(OSError):
-        if proc.stderr is not None:
-            proc.stderr.close()
-    return err
+def _ignore_error(_exc: Exception) -> None:
+    return None
 
 
 class HerdrClient:
@@ -142,64 +53,15 @@ class HerdrClient:
 
     def __init__(
         self,
+        transport: FramedTransport | None = None,
         *,
         hc_bin: str | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
-        self._hc_bin = hc_bin
-        self._env = env
-        self._lock = threading.Lock()
-        self._in_flight_lock = threading.Lock()
-        self._in_flight = 0
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._rx_buf = bytearray()
-        self._next_id = 0
-
-    @property
-    def in_flight(self) -> int:
-        with self._in_flight_lock:
-            return self._in_flight
-
-    def _ensure_connected_locked(self) -> subprocess.Popen[bytes]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        self._close_locked()
-        self._proc = _spawn_hc_connect(self._hc_bin, self._env)
-        self._rx_buf.clear()
-        return self._proc
-
-    def _close_locked(self) -> str:
-        proc = self._proc
-        self._proc = None
-        self._rx_buf.clear()
-        return _reap_process(proc)
+        self.transport = transport or FramedTransport(hc_bin=hc_bin, env=env)
 
     def close(self) -> None:
-        with self._lock:
-            self._close_locked()
-
-    def _read_line_locked(self, proc: subprocess.Popen[bytes], timeout: float) -> bytes:
-        if (nl := self._rx_buf.find(b"\n")) >= 0:
-            line = bytes(self._rx_buf[:nl])
-            del self._rx_buf[: nl + 1]
-            return line
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-        deadline = time.monotonic() + timeout
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not sel.select(remaining):
-                    raise TimeoutError(f"hc connect timed out after {timeout:.1f}s")
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    raise EOFError("hc connect closed stdout")
-                self._rx_buf.extend(chunk)
-                if (nl := self._rx_buf.find(b"\n")) >= 0:
-                    line = bytes(self._rx_buf[:nl])
-                    del self._rx_buf[: nl + 1]
-                    return line
+        self.transport.close()
 
     def call(
         self,
@@ -210,56 +72,57 @@ class HerdrClient:
     ) -> Any:
         eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
         attempts = 2 if method in _READ_ONLY_METHODS else 1
-        with self._in_flight_lock:
-            self._in_flight += 1
-        try:
-            with self._lock:
-                for attempt in range(attempts):
-                    proc = self._ensure_connected_locked()
-                    assert proc.stdin is not None
-                    self._next_id += 1
-                    req_id = self._next_id
-                    payload = _encode_rpc_request(req_id, method, params)
-                    try:
-                        proc.stdin.write(payload)
-                        proc.stdin.flush()
-                        deadline = time.monotonic() + eff_timeout
-                        while True:
-                            remaining = max(0.0, deadline - time.monotonic())
-                            raw_line = self._read_line_locked(proc, remaining)
-                            if not raw_line:
-                                continue
-                            resp = json.loads(raw_line.decode("utf-8"))
-                            if resp.get("id") == req_id:
-                                break
-                    except TimeoutError:
-                        self._close_locked()
-                        raise
-                    except (EOFError, OSError) as exc:
-                        stderr_text = self._close_locked()
-                        if attempt + 1 < attempts:
-                            continue
-                        detail = stderr_text or str(exc)
-                        raise RuntimeError(
-                            f"hc connect failed for {method}: {detail}"
-                        ) from exc
+        for attempt in range(attempts):
+            try:
+                return self.transport.call_sync(method, params, timeout=eff_timeout)
+            except ConnectionError:
+                if attempt + 1 < attempts:
+                    continue
+                raise
+        raise RuntimeError(f"herdr RPC failed for {method}")
 
-                    if "error" in resp:
-                        err = resp["error"]
-                        data = err.get("data") or {}
-                        raise HerdrRPCError(
-                            kind=str(data.get("kind", "")),
-                            message=str(err.get("message", "unknown RPC error")),
-                            hint=str(data.get("hint", "")),
-                        )
-                    return resp.get("result")
-            raise RuntimeError(f"hc connect failed for {method}")
-        finally:
-            with self._in_flight_lock:
-                self._in_flight -= 1
+    def call_async(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        eff_timeout = self.DEFAULT_TIMEOUT if timeout is None else timeout
+        return self.transport.call_async(
+            method,
+            params,
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=eff_timeout,
+        )
+
+    def spawn(
+        self,
+        gen: RpcFlow[_T],
+        *,
+        on_done: Callable[[_T], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> FlowHandle[_T]:
+        return self.transport.spawn(gen, on_done=on_done, on_error=on_error)
+
+    def run_sync(self, gen: RpcFlow[_T], *, timeout: float | None = None) -> _T:
+        return self.transport.run_sync(gen, timeout=timeout, call_fn=self.call)
+
+    def _call_dict(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        res = self.call(method, params, timeout=timeout)
+        return res if isinstance(res, dict) else {}
 
     def terminal_list(self) -> dict[str, Any]:
-        return self.call("terminal.list", {"all": True})
+        return self._call_dict("terminal.list", {"all": True})
 
     def terminals_by_addr(self) -> dict[str, dict[str, Any]]:
         return listing_terms_by_addr(self.terminal_list())
@@ -267,10 +130,29 @@ class HerdrClient:
     def terminal_get(
         self, terminal: str, *, timeout: float | None = None
     ) -> dict[str, Any]:
-        return self.call("terminal.get", {"terminal": terminal}, timeout=timeout)
+        return self._call_dict("terminal.get", {"terminal": terminal}, timeout=timeout)
 
     def terminal_label(self, terminal: str, labels: dict[str, str]) -> dict[str, Any]:
-        return self.call("terminal.label", {"terminal": terminal, "labels": labels})
+        return self._call_dict(
+            "terminal.label", {"terminal": terminal, "labels": labels}
+        )
+
+    def terminal_label_async(
+        self,
+        terminal: str,
+        labels: dict[str, str],
+        *,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float | None = None,
+    ) -> int:
+        return self.call_async(
+            "terminal.label",
+            {"terminal": terminal, "labels": labels},
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=timeout,
+        )
 
     def terminal_run(
         self,
@@ -284,7 +166,7 @@ class HerdrClient:
         keep: bool = False,
         rm: bool = False,
     ) -> dict[str, Any]:
-        return self.call(
+        return self._call_dict(
             "terminal.run",
             {
                 "no_parent": True,
@@ -300,164 +182,114 @@ class HerdrClient:
             },
         )
 
-    def terminal_kill(self, terminal: str) -> None:
+    def _terminal_rm_flow(self, terminal: str) -> RpcFlow[None]:
         try:
-            res = self.call("terminal.kill", {"terminal": terminal})
-        except HerdrRPCError as err:
-            if err.kind == "not_found":
-                return
-            if err.kind == "finished":
-                self.terminal_rm(terminal)
-                return
-            raise
-        if (res or {}).get("state") == "finished":
-            self.terminal_rm(terminal)
-
-    def terminal_rm(self, terminal: str) -> None:
-        try:
-            self.call("terminal.rm", {"terminal": terminal})
+            yield Rpc("terminal.rm", {"terminal": terminal})
         except HerdrRPCError as err:
             if err.kind not in ("not_found", "live"):
                 raise
 
-    def doc_get(self, name: str, *, on: str | None = None) -> dict[str, Any]:
-        return self.call("doc.get", {"name": name, "on": on})
+    def _terminal_kill_flow(self, terminal: str) -> RpcFlow[None]:
+        try:
+            res = yield Rpc("terminal.kill", {"terminal": terminal})
+        except HerdrRPCError as err:
+            if err.kind == "not_found":
+                return
+            if err.kind == "finished":
+                yield from self._terminal_rm_flow(terminal)
+                return
+            raise
+        if (res or {}).get("state") == "finished":
+            yield from self._terminal_rm_flow(terminal)
 
-    def doc_set(
-        self, name: str, value: Any, version: int, *, on: str | None = None
-    ) -> dict[str, Any]:
-        return self.call(
-            "doc.set",
-            {"name": name, "value": value, "version": version, "on": on},
-        )
+    def terminal_kill(self, terminal: str) -> None:
+        self.run_sync(self._terminal_kill_flow(terminal))
 
-    def machine_add(self, target: str, *, name: str | None = None) -> dict[str, Any]:
+    def terminal_kill_async(
+        self,
+        terminal: str,
+        *,
+        on_error: Callable[[Exception], None] | None = None,
+    ) -> FlowHandle[None]:
+        return self.spawn(self._terminal_kill_flow(terminal), on_error=on_error)
+
+    def terminal_rm(self, terminal: str) -> None:
+        self.run_sync(self._terminal_rm_flow(terminal))
+
+    def machine_add_async(
+        self,
+        target: str,
+        *,
+        name: str | None = None,
+        on_reply: Callable[[Any], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        timeout: float = _MACHINE_ADD_TIMEOUT,
+    ) -> int:
         params: dict[str, Any] = {"target": target}
         if name:
             params["name"] = name
-        return self.call("machine.add", params, timeout=_MACHINE_ADD_TIMEOUT)
+        return self.call_async(
+            "machine.add",
+            params,
+            on_reply=on_reply,
+            on_error=on_error,
+            timeout=timeout,
+        )
 
     def machine_rename(self, machine: str, new_name: str) -> dict[str, Any]:
-        return self.call("machine.rename", {"machine": machine, "new_name": new_name})
+        return self._call_dict(
+            "machine.rename", {"machine": machine, "new_name": new_name}
+        )
 
     def machine_rm(self, machine: str) -> dict[str, Any]:
-        return self.call("machine.rm", {"machine": machine})
+        return self._call_dict("machine.rm", {"machine": machine})
 
 
 class HcEventSubscriber:
+    """Tracks herdr-core terminal/doc events and invokes main-thread callbacks directly."""
+
     def __init__(
         self,
         client: HerdrClient,
         *,
-        on_wake: Callable[[], None] | None = None,
-        is_hub_visible: Callable[[], bool] | None = None,
-        has_live_bars: Callable[[], bool] | None = None,
         has_pending_recovery: Callable[[], bool] | None = None,
-        hc_bin: str | None = None,
-        env: dict[str, str] | None = None,
+        on_bell: Callable[[str], None] | None = None,
+        on_restarted: Callable[[str], None] | None = None,
+        on_resync: Callable[[], None] | None = None,
+        on_ui_dirty: Callable[[bool], None] | None = None,
+        on_doc_changed: Callable[[str, str | None], None] | None = None,
+        on_docs_missed: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
-        self._on_wake = on_wake or (lambda: None)
-        self._is_hub_visible = is_hub_visible or (lambda: False)
-        self._has_live_bars = has_live_bars or (lambda: False)
         self._has_pending_recovery = has_pending_recovery or (lambda: False)
-        self._hc_bin = hc_bin
-        self._env = env
+        self._on_bell = on_bell
+        self._on_restarted = on_restarted
+        self._on_resync = on_resync
+        self._on_ui_dirty = on_ui_dirty
+        self._on_doc_changed = on_doc_changed
+        self._on_docs_missed = on_docs_missed
 
-        self._lock = threading.Lock()
         self.task_addrs: set[str] = set()
         self.session_by_addr: dict[str, str] = {}
         self.last_urgent: dict[str, str] = {}
         self.lost_at: dict[str, float] = {}
-        self.restarted_addrs: deque[str] = deque()
-        self.bell_addrs: deque[str] = deque()
         self._recently_restarted: dict[str, float] = {}
-        self._missed_resync = False
-        self._hub_dirty = False
-
-        self._stop_event = threading.Event()
-        self._stop_r = -1
-        self._stop_w = -1
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._thread: threading.Thread | None = None
-
-    def wake(self) -> None:
-        with suppress(*RECOVERABLE_ERRORS):
-            self._on_wake()
-
-    def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._stop_r, self._stop_w = os.pipe()
-        os.set_blocking(self._stop_r, False)
-        self._thread = threading.Thread(
-            target=self._run_loop, name="herdr-events", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._stop_w >= 0:
-            with suppress(OSError):
-                os.write(self._stop_w, b"x")
-        proc = self._proc
-        if proc is not None:
-            with suppress(OSError):
-                proc.terminate()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
-        self._thread = None
-        for fd_attr in ("_stop_r", "_stop_w"):
-            fd = getattr(self, fd_attr)
-            if fd >= 0:
-                with suppress(OSError):
-                    os.close(fd)
-                setattr(self, fd_attr, -1)
-
-    def drain_bells(self) -> list[str]:
-        with self._lock:
-            out = list(self.bell_addrs)
-            self.bell_addrs.clear()
-            return out
-
-    def drain_restarted(self) -> list[str]:
-        with self._lock:
-            out = list(self.restarted_addrs)
-            self.restarted_addrs.clear()
-            return out
-
-    def consume_missed_resync(self) -> bool:
-        with self._lock:
-            val = self._missed_resync
-            self._missed_resync = False
-            return val
-
-    def consume_hub_dirty(self) -> bool:
-        with self._lock:
-            val = self._hub_dirty
-            self._hub_dirty = False
-            return val
 
     def is_lost_or_restarted(self, addr: str) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            if addr in self.lost_at or addr in self.restarted_addrs:
-                return True
-            ts = self._recently_restarted.get(addr)
-            if ts is None:
-                return False
-            if now - ts <= _RECENT_RESTART_TTL_SECONDS:
-                return True
-            self._recently_restarted.pop(addr, None)
+        if addr in self.lost_at:
+            return True
+        ts = self._recently_restarted.get(addr)
+        if ts is None:
             return False
+        if time.monotonic() - ts <= _RECENT_RESTART_TTL_SECONDS:
+            return True
+        self._recently_restarted.pop(addr, None)
+        return False
 
     def session_for_addr(self, addr: str) -> str | None:
-        with self._lock:
-            return self.session_by_addr.get(addr)
+        return self.session_by_addr.get(addr)
 
-    def _forget_addr_locked(self, addr: str, *, include_recent: bool = False) -> None:
+    def _forget_addr(self, addr: str, *, include_recent: bool = False) -> None:
         self.task_addrs.discard(addr)
         self.session_by_addr.pop(addr, None)
         self.last_urgent.pop(addr, None)
@@ -465,27 +297,27 @@ class HcEventSubscriber:
         if include_recent:
             self._recently_restarted.pop(addr, None)
 
-    def _queue_restart_locked(self, addr: str, now: float | None = None) -> None:
+    def _note_restart(self, addr: str, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
         for old_addr, old_ts in list(self._recently_restarted.items()):
             if ts - old_ts > _RECENT_RESTART_TTL_SECONDS:
                 self._recently_restarted.pop(old_addr, None)
         self.lost_at.pop(addr, None)
-        self.restarted_addrs.append(addr)
         self._recently_restarted[addr] = ts
+        if self._on_restarted is not None:
+            self._on_restarted(addr)
 
-    def _record_urgent_locked(self, addr: str, data: dict[str, Any]) -> bool:
+    def _check_urgent(self, addr: str, data: dict[str, Any]) -> None:
         state = term_root_state(data)
         if state in OSC_URGENT_STATES:
             if self.last_urgent.get(addr) != state:
                 self.last_urgent[addr] = state
-                self.bell_addrs.append(addr)
-                return True
-            return False
+                if self._on_bell is not None:
+                    self._on_bell(addr)
+            return
         self.last_urgent.pop(addr, None)
-        return False
 
-    def _seed_terminal_locked(
+    def _seed_terminal(
         self, term: dict[str, Any], *, track_urgent: bool = True
     ) -> None:
         addr = str(term.get("address") or "")
@@ -506,25 +338,24 @@ class HcEventSubscriber:
             else:
                 self.last_urgent.pop(addr, None)
 
-    def _seed_snapshot_locked(
+    def _seed_snapshot(
         self, terminals: list[dict[str, Any]], *, is_resync: bool
-    ) -> bool:
+    ) -> None:
         now = time.monotonic()
         live_addrs: set[str] = set()
         present_addrs: set[str] = set()
-        queued_recovery = False
+        restarted: list[str] = []
         for term in terminals:
             if not isinstance(term, dict) or not (
                 addr := str(term.get("address") or "")
             ):
                 continue
             present_addrs.add(addr)
-            self._seed_terminal_locked(term, track_urgent=True)
+            self._seed_terminal(term, track_urgent=True)
             if term.get("state") == "live":
                 live_addrs.add(addr)
                 if term.get("pid") is not None and addr in self.lost_at:
-                    self._queue_restart_locked(addr, now)
-                    queued_recovery = True
+                    restarted.append(addr)
         tracked = (
             set(self.session_by_addr)
             | self.task_addrs
@@ -532,159 +363,102 @@ class HcEventSubscriber:
             | set(self.lost_at)
         )
         for stale in tracked - present_addrs:
-            self._forget_addr_locked(stale)
-        if is_resync and live_addrs:
-            self._missed_resync = True
-            self._hub_dirty = True
-            return queued_recovery or self._has_pending_recovery()
-        return queued_recovery
+            self._forget_addr(stale)
+        for addr in restarted:
+            self._note_restart(addr, now)
+        if is_resync and live_addrs and self._on_resync is not None:
+            self._on_resync()
 
-    def handle_message(
-        self, msg: dict[str, Any], *, is_reconnect: bool = False
-    ) -> bool:
+    def handle_message(self, msg: dict[str, Any], is_reconnect: bool = False) -> None:
         if "result" in msg and msg.get("id") == 1:
             terms = (msg.get("result") or {}).get("terminals") or []
-            dirty_ui = is_reconnect and (
-                self._is_hub_visible() or self._has_live_bars()
-            )
-            with self._lock:
-                should_wake = self._seed_snapshot_locked(terms, is_resync=is_reconnect)
-                if dirty_ui:
-                    self._hub_dirty = True
-            return should_wake or dirty_ui
+            if is_reconnect and self._on_docs_missed is not None:
+                self._on_docs_missed()
+            self._seed_snapshot(terms, is_resync=is_reconnect)
+            if is_reconnect and self._on_ui_dirty is not None:
+                self._on_ui_dirty(True)
+            return
 
         method = msg.get("method")
         params = msg.get("params") or {}
         if method == "missed":
             terms = params.get("terminals") or []
-            with self._lock:
-                should_wake = self._seed_snapshot_locked(terms, is_resync=True)
-                self._hub_dirty = True
-            return should_wake or self._is_hub_visible() or self._has_live_bars()
+            if self._on_docs_missed is not None:
+                self._on_docs_missed()
+            self._seed_snapshot(terms, is_resync=True)
+            if self._on_ui_dirty is not None:
+                self._on_ui_dirty(True)
+            return
 
         if method != "event":
-            return False
+            return
 
         etype = str(params.get("type") or "")
         addr = str(params.get("terminal") or "")
         raw_data = params.get("data")
         data = raw_data if isinstance(raw_data, dict) else {}
 
-        inherit_label: tuple[str, str] | None = None
-        bell_queued = False
-        recovery_queued = False
-
-        with self._lock:
-            self._hub_dirty = True
-            if etype == "created":
-                self._seed_terminal_locked(data, track_urgent=False)
-                if not term_label_session(data) and (raw_parent := data.get("parent")):
-                    parent_addr = qualify_address(str(raw_parent), addr_machine(addr))
-                    if parent_sess := self.session_by_addr.get(parent_addr):
-                        self.session_by_addr[addr] = parent_sess
-                        inherit_label = (addr, parent_sess)
-                bell_queued = self._record_urgent_locked(addr, data)
-                if (
-                    addr_machine(addr) is not None
-                    and self._has_pending_recovery()
-                    and term_is_live_with_pid(data)
-                ):
-                    self._queue_restart_locked(addr)
-                    recovery_queued = True
-            elif etype == "labels":
-                if sess := term_label_session(data):
-                    self.session_by_addr[addr] = sess
-                else:
-                    self.session_by_addr.pop(addr, None)
-            elif etype == "status":
-                bell_queued = self._record_urgent_locked(addr, data)
-            elif etype == "lost":
-                self.lost_at[addr] = time.monotonic()
-            elif etype == "restarted":
-                self._seed_terminal_locked(data, track_urgent=False)
-                self._queue_restart_locked(addr)
-                recovery_queued = True
-            elif etype == "finished":
-                was_task = addr in self.task_addrs
-                self.lost_at.pop(addr, None)
-                self.last_urgent.pop(addr, None)
-                if was_task and data.get("exit_code") not in (None, 0):
-                    self.bell_addrs.append(addr)
-                    bell_queued = True
-            elif etype == "removed":
-                self._forget_addr_locked(addr, include_recent=True)
-
+        recovered = False
+        if etype == "doc":
+            doc_name = str(data.get("name") or "")
+            raw_machine = params.get("machine")
+            machine = str(raw_machine) if raw_machine else None
+            if doc_name and self._on_doc_changed is not None:
+                self._on_doc_changed(doc_name, machine)
+        elif etype == "created":
+            self._seed_terminal(data, track_urgent=False)
+            if not term_label_session(data) and (raw_parent := data.get("parent")):
+                parent_addr = qualify_address(str(raw_parent), addr_machine(addr))
+                if parent_sess := self.session_by_addr.get(parent_addr):
+                    self.session_by_addr[addr] = parent_sess
+                    with suppress(*RECOVERABLE_ERRORS):
+                        self._client.terminal_label_async(
+                            addr,
+                            {LABEL_KITTY_SESSION: parent_sess},
+                            on_error=_ignore_error,
+                        )
+            self._check_urgent(addr, data)
             if (
-                not recovery_queued
-                and addr_machine(addr) is not None
-                and etype in ("foreground", "status", "title", "size")
+                addr_machine(addr) is not None
                 and self._has_pending_recovery()
+                and term_is_live_with_pid(data)
             ):
-                self._missed_resync = True
-                recovery_queued = True
+                self._note_restart(addr)
+                recovered = True
+        elif etype == "labels":
+            if sess := term_label_session(data):
+                self.session_by_addr[addr] = sess
+            else:
+                self.session_by_addr.pop(addr, None)
+        elif etype == "status":
+            self._check_urgent(addr, data)
+        elif etype == "lost":
+            self.lost_at[addr] = time.monotonic()
+        elif etype == "restarted":
+            self._seed_terminal(data, track_urgent=False)
+            self._note_restart(addr)
+            recovered = True
+        elif etype == "finished":
+            was_task = addr in self.task_addrs
+            self.lost_at.pop(addr, None)
+            self.last_urgent.pop(addr, None)
+            if (
+                was_task
+                and data.get("exit_code") not in (None, 0)
+                and self._on_bell is not None
+            ):
+                self._on_bell(addr)
+        elif etype == "removed":
+            self._forget_addr(addr, include_recent=True)
 
-        if inherit_label is not None:
-            child_addr, parent_sess = inherit_label
-            with suppress(*RECOVERABLE_ERRORS):
-                self._client.terminal_label(
-                    child_addr, {LABEL_KITTY_SESSION: parent_sess}
-                )
+        if (
+            not recovered
+            and addr_machine(addr) is not None
+            and etype in ("foreground", "status", "title", "size")
+            and self._has_pending_recovery()
+            and self._on_resync is not None
+        ):
+            self._on_resync()
 
-        bar_wake = etype in _BAR_STATUS_EVENTS and self._has_live_bars()
-        return bell_queued or recovery_queued or self._is_hub_visible() or bar_wake
-
-    def _run_loop(self) -> None:
-        backoff = _BACKOFF_INITIAL_SECONDS
-        has_connected_once = False
-        while not self._stop_event.is_set():
-            proc: subprocess.Popen[bytes] | None = None
-            try:
-                proc = _spawn_hc_connect(self._hc_bin, self._env)
-                self._proc = proc
-                if proc.stdin is None or proc.stdout is None:
-                    raise RuntimeError("hc connect missing stdio pipes")
-                proc.stdin.write(_encode_rpc_request(1, "events.subscribe"))
-                proc.stdin.flush()
-
-                fd = proc.stdout.fileno()
-                buf = bytearray()
-                with selectors.DefaultSelector() as sel:
-                    sel.register(fd, selectors.EVENT_READ, data="stdout")
-                    if self._stop_r >= 0:
-                        sel.register(self._stop_r, selectors.EVENT_READ, data="stop")
-                    while not self._stop_event.is_set():
-                        for key, _ in sel.select():
-                            if key.data == "stop":
-                                break
-                            chunk = os.read(fd, 65536)
-                            if not chunk:
-                                raise EOFError("hc events stream ended")
-                            buf.extend(chunk)
-                            while (nl := buf.find(b"\n")) >= 0:
-                                raw_line = bytes(buf[:nl])
-                                del buf[: nl + 1]
-                                if not raw_line:
-                                    continue
-                                msg = json.loads(raw_line.decode("utf-8"))
-                                is_init = "result" in msg and msg.get("id") == 1
-                                if is_init:
-                                    backoff = _BACKOFF_INITIAL_SECONDS
-                                should_wake = self.handle_message(
-                                    msg, is_reconnect=has_connected_once
-                                )
-                                if is_init:
-                                    has_connected_once = True
-                                if should_wake:
-                                    self.wake()
-                        else:
-                            continue
-                        break
-            except (*RECOVERABLE_ERRORS, EOFError):
-                pass
-            finally:
-                self._proc = None
-                _reap_process(proc)
-
-            if self._stop_event.wait(backoff):
-                break
-            backoff = min(_BACKOFF_MAX_SECONDS, backoff * 2.0)
+        if self._on_ui_dirty is not None:
+            self._on_ui_dirty(etype in _BAR_STATUS_EVENTS)

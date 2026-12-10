@@ -3,12 +3,12 @@ from __future__ import annotations
 import importlib
 import os
 import secrets
-import threading
 import time
 import weakref
 from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any
 
+from .bar import BarBridge
 from .common import (
     HOME,
     LABEL_KITTY_SESSION,
@@ -23,7 +23,6 @@ from .common import (
     WindowSnap,
     addr_machine,
     decode_hub_osc_value,
-    encode_kitty_cmd,
     iter_tm_windows,
     kitty_fdt,
     listing_machine_states,
@@ -46,16 +45,15 @@ from .common import (
     validate_machine_name,
     validate_session_name,
 )
-from .bar import BarBridge
 from .hub import HubWindowManager
 from .hub_bridge import HubBridge
 from .layout import build_or_create_session
 from .recovery import RecoveryManager
 from .rpc import HcEventSubscriber, HerdrClient, find_hc_binary
 from .store import WorkspaceStore
+from .transport import FramedTransport
 
 if TYPE_CHECKING:
-    import socket
     from collections.abc import Callable, Iterable, Iterator, Sequence
 
 __all__ = ["HerdrEngine", "get_engine"]
@@ -63,12 +61,6 @@ __all__ = ["HerdrEngine", "get_engine"]
 _HUB_FOCUS_REFRESH_MIN_INTERVAL_SECONDS = 0.25
 _HUB_CLOSE_PIN_TTL_SECONDS = 0.35
 _HUB_POST_CLOSE_GRACE_SECONDS = 0.15
-_GIL_PUMP_KICK_SECONDS = 0.005
-_GIL_PUMP_FAST_INTERVAL_SECONDS = 0.02
-_GIL_PUMP_IDLE_INTERVAL_SECONDS = 0.25
-_GIL_PUMP_FAST_YIELD_SECONDS = 0.002
-_GIL_PUMP_IDLE_YIELD_SECONDS = 0.001
-_GIL_PUMP_BURST_SECONDS = 0.3
 
 _engines: weakref.WeakKeyDictionary[Any, HerdrEngine] = weakref.WeakKeyDictionary()
 
@@ -80,13 +72,17 @@ class HerdrEngine:
         self,
         boss: Any,
         *,
+        transport: FramedTransport | None = None,
         client: HerdrClient | None = None,
         store: WorkspaceStore | None = None,
         subscriber: HcEventSubscriber | None = None,
         hub: HubWindowManager | None = None,
     ) -> None:
         self.boss = boss
-        self.client = client or HerdrClient()
+        self.transport = transport or (
+            client.transport if client is not None else FramedTransport()
+        )
+        self.client = client or HerdrClient(self.transport)
         self.store = store or WorkspaceStore(self.client)
         self.hub = hub or HubWindowManager(boss, on_hidden=self._notify_hub_hidden)
         self._recovery = RecoveryManager(self)
@@ -94,10 +90,13 @@ class HerdrEngine:
         self._bar_bridge = BarBridge(self)
         self.subscriber = subscriber or HcEventSubscriber(
             self.client,
-            on_wake=self._wake_main_loop,
-            is_hub_visible=self.hub.is_any_hub_visible,
-            has_live_bars=self._bar_bridge.has_live_bars,
             has_pending_recovery=self._recovery.has_pending_recovery,
+            on_bell=self._on_urgent_bell,
+            on_restarted=self._recovery.on_terminal_restarted,
+            on_resync=self._recovery.on_missed_resync,
+            on_ui_dirty=self._on_ui_dirty,
+            on_doc_changed=self._hub_bridge.on_doc_changed,
+            on_docs_missed=self._hub_bridge.invalidate_all_detached_caches,
         )
 
         self._started = False
@@ -113,107 +112,7 @@ class HerdrEngine:
         self._hub_keep_open_depth = 0
         self._hub_close_pins: dict[int, tuple[int, set[int], float]] = {}
 
-        self._wake_lock = threading.Lock()
-        self._wake_sock: socket.socket | None = None
-        self._wake_frame = encode_kitty_cmd(
-            "action", {"action": "kitten launch_wrapper.py engine-tick"}
-        )
-
-        self._gil_pump_timer: int | None = None
-        self._gil_pump_delay = float("inf")
-        self._gil_burst_until = 0.0
-
-    # --- Wake peer & GIL pump ---
-
-    def _start_wake_peer(self) -> None:
-        if self._wake_sock is not None:
-            return
-        try:
-            sock = self.boss.add_fd_based_remote_control()
-            os.set_inheritable(sock.fileno(), False)
-        except RECOVERABLE_ERRORS as exc:
-            log_kitty_error(f"herdr wake peer init failed: {exc}")
-            return
-        self._wake_sock = sock
-
-    def _stop_wake_peer(self) -> None:
-        with self._wake_lock:
-            sock = self._wake_sock
-            self._wake_sock = None
-        if sock is not None:
-            with suppress(OSError):
-                sock.close()
-
-    def _wake_main_loop(self) -> None:
-        if self._shutting_down:
-            return
-        with self._wake_lock:
-            sock = self._wake_sock
-            if sock is None:
-                return
-            try:
-                sock.sendall(self._wake_frame)
-            except OSError as exc:
-                log_kitty_error(f"herdr wake failed: {exc}")
-
-    def _needs_fast_gil_pump(self) -> bool:
-        if self._shutting_down:
-            return False
-        if (
-            self.client.in_flight > 0
-            or self._hub_bridge.is_busy()
-            or self._recovery.is_busy()
-            or self.hub.is_any_hub_visible()
-            or self._recovery.has_pending_recovery()
-        ):
-            return True
-        return time.monotonic() < self._gil_burst_until
-
-    def _kick_gil_pump(self) -> None:
-        if self._shutting_down:
-            return
-        self._gil_burst_until = max(
-            self._gil_burst_until, time.monotonic() + _GIL_PUMP_BURST_SECONDS
-        )
-        if (
-            self._gil_pump_timer is not None
-            and self._gil_pump_delay <= _GIL_PUMP_KICK_SECONDS
-        ):
-            return
-        self._schedule_gil_pump(_GIL_PUMP_KICK_SECONDS)
-
-    def _schedule_gil_pump(self, delay: float) -> None:
-        if self._shutting_down:
-            return
-        with suppress(ImportError, RuntimeError):
-            fdt = kitty_fdt()
-            self._cancel_timer(self._gil_pump_timer)
-            self._gil_pump_delay = delay
-            self._gil_pump_timer = int(
-                fdt.add_timer(self._on_gil_pump_tick, delay, False)
-            )
-
-    def _on_gil_pump_tick(self, _timer_id: int | None = None) -> None:
-        self._gil_pump_timer = None
-        self._gil_pump_delay = float("inf")
-        if self._shutting_down:
-            return
-        fast_before = self._needs_fast_gil_pump()
-        # Kitty's C main loop holds the Python GIL while blocked in poll(), so
-        # briefly releasing it lets hc event, autosave, and worker threads run.
-        time.sleep(
-            _GIL_PUMP_FAST_YIELD_SECONDS
-            if fast_before
-            else _GIL_PUMP_IDLE_YIELD_SECONDS
-        )
-        if self._shutting_down:
-            return
-        next_delay = (
-            _GIL_PUMP_FAST_INTERVAL_SECONDS
-            if self._needs_fast_gil_pump()
-            else _GIL_PUMP_IDLE_INTERVAL_SECONDS
-        )
-        self._schedule_gil_pump(next_delay)
+    # --- Timer helpers ---
 
     def _schedule_timer(
         self, interval: float, callback: Callable[[int | None], None]
@@ -231,12 +130,30 @@ class HerdrEngine:
 
     # --- Boot & watcher hooks ---
 
+    def _on_urgent_bell(self, addr: str) -> None:
+        if not self._shutting_down:
+            self.flush_pending_tags()
+            self._trigger_urgent_bell(addr)
+
+    def _on_ui_dirty(self, bar_event: bool) -> None:
+        if self._shutting_down:
+            return
+        if self.hub.is_any_hub_visible() or (
+            bar_event and self._bar_bridge.has_live_bars()
+        ):
+            self._hub_bridge.schedule_hub_push()
+
     def on_load(self, _data: dict[str, Any]) -> None:
         if not self._started:
             self._started = True
-            self._start_wake_peer()
-            self.subscriber.start()
-            self._kick_gil_pump()
+            self.transport.subscribe(self.subscriber.handle_message)
+            with suppress(ImportError, RuntimeError):
+                fdt = kitty_fdt()
+                self.transport.start(
+                    fdt.add_timer,
+                    remove_timer=fdt.remove_timer,
+                    is_busy_ui=self.hub.is_any_hub_visible,
+                )
             self._schedule_timer(0.0, self._on_initial_boot)
 
     def _has_live_ui(self) -> bool:
@@ -391,10 +308,13 @@ class HerdrEngine:
                 return
 
             if cause == "closed":
-                try:
-                    self.client.terminal_kill(hc_id)
-                except RECOVERABLE_ERRORS as exc:
-                    log_kitty_error(f"herdr on_close kill failed for {hc_id}: {exc}")
+                with suppress(*RECOVERABLE_ERRORS):
+                    self.client.terminal_kill_async(
+                        hc_id,
+                        on_error=lambda exc: log_kitty_error(
+                            f"herdr on_close kill failed for {hc_id}: {exc}"
+                        ),
+                    )
                 self._recovery.discard_dropped_pane(key, hc_id)
 
             if other_hc_windows:
@@ -433,34 +353,16 @@ class HerdrEngine:
                 self._recovery.save_snapshot_sync(tm, key, updated_ms=base_ms + idx)
         self.shutdown()
 
-    def engine_tick(self) -> None:
-        self.flush_pending_tags()
-        for addr in self.subscriber.drain_bells():
-            self._trigger_urgent_bell(addr)
-        self._recovery.process_recovery()
-        self._bar_bridge.flush_updates()
-        hub_dirty = self.subscriber.consume_hub_dirty()
-        if self._hub_bridge.consume_immediate_push():
-            self._hub_bridge.push_hub_snapshot()
-        elif hub_dirty and self._has_live_ui():
-            self._hub_bridge.schedule_hub_push()
-        self._kick_gil_pump()
-
     def shutdown(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
         self._cancel_timer(self._pending_flush_timer)
         self._pending_flush_timer = None
-        self._cancel_timer(self._gil_pump_timer)
-        self._gil_pump_timer = None
-        self._gil_pump_delay = float("inf")
-        self._stop_wake_peer()
-        self.subscriber.stop()
         self._recovery.shutdown()
         self._bar_bridge.shutdown()
         self._hub_bridge.shutdown()
-        self.client.close()
+        self.transport.close()
 
     # --- Window binding & Kitty helpers ---
 
@@ -809,7 +711,7 @@ class HerdrEngine:
                 ):
                     return hc_cwd
                 if (child_cwd := window.cwd_of_child) and os.path.isdir(child_cwd):
-                    return child_cwd
+                    return str(child_cwd)
             if fallback_cwd and os.path.isdir(fallback_cwd):
                 return fallback_cwd
             return HOME
@@ -1155,9 +1057,8 @@ class HerdrEngine:
         )
         addr = str(created["address"])
         snap = make_initial_snapshot(addr, updated_ms=int(time.time() * 1000))
-        self._recovery.run_store_sync(
-            (key,), lambda: self.store.save_snapshot(key, snap, touch=True)
-        )
+        self._recovery.cancel_pending_saves((key,))
+        self.store.save_snapshot(key, snap, touch=True)
         self._hub_bridge.invalidate_detached_cache(key.machine)
         return addr
 
@@ -1223,7 +1124,11 @@ class HerdrEngine:
         else:
             key = self._pick_session_for_machine(addr_machine(hc_id))
             with suppress(*RECOVERABLE_ERRORS):
-                self.client.terminal_label(hc_id, {LABEL_KITTY_SESSION: key.name})
+                self.client.terminal_label_async(
+                    hc_id,
+                    {LABEL_KITTY_SESSION: key.name},
+                    on_error=lambda _exc: None,
+                )
 
         tm = self._ensure_open_session_tm(key)
         if tm is None:
@@ -1284,9 +1189,8 @@ class HerdrEngine:
             "tabs": tabs,
             "updated_ms": int(time.time() * 1000),
         }
-        self._recovery.run_store_sync(
-            (key,), lambda: self.store.save_snapshot(key, updated, touch=True)
-        )
+        self._recovery.cancel_pending_saves((key,))
+        self.store.save_snapshot(key, updated, touch=True)
         self._hub_bridge.invalidate_detached_cache(key.machine)
         return addr
 
@@ -1502,10 +1406,8 @@ class HerdrEngine:
         if open_tm is not None:
             self._recovery.cancel_autosave_timer(open_tm)
         open_keys = self._open_session_keys()
-        self._recovery.run_store_sync(
-            (old_key, new_key),
-            lambda: self.store.rename(old_key, new_key.name, open_sessions=open_keys),
-        )
+        self._recovery.cancel_pending_saves((old_key, new_key))
+        self.store.rename(old_key, new_key.name, open_sessions=open_keys)
         self._recovery.clear_session_recovery(old_key)
         self._recovery.invalidate_saved_layout(old_key)
         self._hub_bridge.invalidate_detached_cache(old_key.machine)
@@ -1538,7 +1440,8 @@ class HerdrEngine:
         self._recovery.invalidate_saved_layout(key)
         self._hub_bridge.invalidate_detached_cache(key.machine)
         try:
-            self._recovery.run_store_sync((key,), lambda: self.store.delete(key))
+            self._recovery.cancel_pending_saves((key,))
+            self.store.delete(key)
         except BaseException:
             if open_tm is not None:
                 self._detaching_tms.discard(open_tm)
@@ -1552,17 +1455,6 @@ class HerdrEngine:
             self.forget_os_window(int(open_tm.os_window_id))
             self.boss.mark_os_window_for_close(open_tm.os_window_id)
         return migrated
-
-    def add_machine(self, target: str, *, name: str | None = None) -> str:
-        clean_target = target.strip()
-        if not clean_target:
-            raise ValueError("SSH target cannot be empty.")
-        clean_name = validate_machine_name(name) if name else None
-        res = self.client.machine_add(clean_target, name=clean_name)
-        added = str((res or {}).get("name") or clean_name or "")
-        if added:
-            self._hub_bridge.invalidate_detached_cache(added)
-        return added
 
     def rename_machine(self, old_name: str, new_name: str) -> None:
         old = old_name.strip()

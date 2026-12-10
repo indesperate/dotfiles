@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from .common import (
     RECOVERABLE_ERRORS,
@@ -21,16 +19,16 @@ from .common import (
     term_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
+from .transport import FlowHandle, Rpc, RpcFlow
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
 
     from .engine import HerdrEngine
 
-_T = TypeVar("_T")
-
 _AUTOSAVE_DEBOUNCE_SECONDS = 1.0
 _DROPPED_SESSION_TTL_SECONDS = 60.0
+_SHUTDOWN_SAVE_TIMEOUT_SECONDS = 2.0
 
 
 class RecoveryManager:
@@ -38,29 +36,21 @@ class RecoveryManager:
 
     def __init__(self, engine: HerdrEngine) -> None:
         self._engine = engine
-        self._save_lock = threading.Lock()
-        self._save_in_flight = False
+        self._active_save_handles: dict[SessionKey, FlowHandle[bool]] = {}
         self._pending_saves: dict[SessionKey, SessionSnapshot] = {}
         self._last_saved_layout: dict[SessionKey, dict[str, Any]] = {}
         self._autosave_timers: dict[int, int] = {}
-        self._save_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="herdr-save"
-        )
         self._dropped_panes: dict[SessionKey, set[str]] = {}
         self._recently_dropped_sessions: dict[SessionKey, float] = {}
-
-    def is_busy(self) -> bool:
-        with self._save_lock:
-            return self._save_in_flight or bool(self._pending_saves)
+        self._resync_handle: FlowHandle[None] | None = None
+        self._resync_pending = False
 
     def invalidate_saved_layout(self, key: SessionKey) -> None:
-        with self._save_lock:
-            self._last_saved_layout.pop(key, None)
+        self._last_saved_layout.pop(key, None)
 
     def clear_machine_state(self, machine: str) -> None:
-        with self._save_lock:
-            for key in [k for k in self._last_saved_layout if k.machine == machine]:
-                self._last_saved_layout.pop(key, None)
+        for key in [k for k in self._last_saved_layout if k.machine == machine]:
+            self._last_saved_layout.pop(key, None)
         for key in [k for k in self._dropped_panes if k.machine == machine]:
             self._dropped_panes.pop(key, None)
         for key in [k for k in self._recently_dropped_sessions if k.machine == machine]:
@@ -111,46 +101,58 @@ class RecoveryManager:
             if not snap["tabs"]:
                 return
             layout_payload = snapshot_layout_payload(snap)
+            if self._last_saved_layout.get(key) == layout_payload:
+                return
             full_snap: SessionSnapshot = {
                 **snap,
                 "updated_ms": int(time.time() * 1000),
             }
-            with self._save_lock:
-                if self._last_saved_layout.get(key) == layout_payload:
-                    return
-                self._last_saved_layout[key] = layout_payload
-                self._pending_saves[key] = full_snap
-            self._save_executor.submit(self._flush_saves)
-            eng._kick_gil_pump()
+            self._last_saved_layout[key] = layout_payload
+            self._pending_saves[key] = full_snap
+            self._kick_save(key)
 
         tid = eng._schedule_timer(_AUTOSAVE_DEBOUNCE_SECONDS, _fire)
         if tid is not None:
             self._autosave_timers[os_wid] = tid
 
-    def _flush_saves(self) -> None:
-        with self._save_lock:
-            self._save_in_flight = True
-        try:
-            while True:
-                with self._save_lock:
-                    if not self._pending_saves:
-                        return
-                    key, snap = self._pending_saves.popitem()
-                try:
-                    self._engine.store.save_snapshot(key, snap)
-                except RECOVERABLE_ERRORS as exc:
-                    with self._save_lock:
-                        self._last_saved_layout.pop(key, None)
-                    log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
-        finally:
-            with self._save_lock:
-                self._save_in_flight = False
+    def _kick_save(self, key: SessionKey) -> None:
+        if key in self._active_save_handles or self._engine._shutting_down:
+            return
+        snap = self._pending_saves.pop(key, None)
+        if snap is None:
+            return
 
-    def run_store_sync(self, keys: Iterable[SessionKey], fn: Callable[[], _T]) -> _T:
-        with self._save_lock:
-            for key in keys:
-                self._pending_saves.pop(key, None)
-        return self._save_executor.submit(fn).result()
+        def _on_done(_written: bool) -> None:
+            self._active_save_handles.pop(key, None)
+            if key in self._pending_saves and not self._engine._shutting_down:
+                self._kick_save(key)
+
+        def _on_error(exc: Exception) -> None:
+            self._active_save_handles.pop(key, None)
+            if key not in self._pending_saves:
+                self._last_saved_layout.pop(key, None)
+            log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
+            if key in self._pending_saves and not self._engine._shutting_down:
+                self._kick_save(key)
+
+        try:
+            handle = self._engine.client.spawn(
+                self._engine.store.save_snapshot_flow(key, snap),
+                on_done=_on_done,
+                on_error=_on_error,
+            )
+        except RECOVERABLE_ERRORS as exc:
+            self._last_saved_layout.pop(key, None)
+            log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
+            return
+        if not handle.done:
+            self._active_save_handles[key] = handle
+
+    def cancel_pending_saves(self, keys: Iterable[SessionKey]) -> None:
+        for key in keys:
+            self._pending_saves.pop(key, None)
+            if (handle := self._active_save_handles.pop(key, None)) is not None:
+                handle.cancel()
 
     def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
@@ -164,18 +166,16 @@ class RecoveryManager:
             **snap,
             "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
         }
-        self.run_store_sync(
-            (key,), lambda: self._engine.store.save_snapshot(key, full_snap, touch=True)
-        )
-        with self._save_lock:
-            self._last_saved_layout[key] = layout_payload
+        self.cancel_pending_saves((key,))
+        self._engine.store.save_snapshot(key, full_snap, touch=True)
+        self._last_saved_layout[key] = layout_payload
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
         self.invalidate_saved_layout(key)
-        self.run_store_sync((key,), lambda: self._engine.store.drop_snapshot(key))
+        self.cancel_pending_saves((key,))
+        self._engine.store.drop_snapshot(key)
 
     def has_pending_recovery(self) -> bool:
-        # Read-only check safe to call from the herdr-events background thread.
         now = time.monotonic()
         recent = list(self._recently_dropped_sessions.items())
         if any(now - ts <= _DROPPED_SESSION_TTL_SECONDS for _, ts in recent):
@@ -273,68 +273,114 @@ class RecoveryManager:
             term=term,
         )
 
-    def process_recovery(self) -> None:
+    def on_terminal_restarted(self, addr: str) -> None:
         eng = self._engine
+        if eng._shutting_down:
+            return
+        eng.flush_pending_tags()
         self._prune_dropped_sessions()
-        restarted = eng.subscriber.drain_restarted()
-        missed_resync = eng.subscriber.consume_missed_resync()
+        key = self._recovery_key_for_addr(addr)
+        if key is None:
+            return
+        tm = eng._find_open_session_tm(key)
+        if tm is not None:
+            self.discard_dropped_pane(key, addr)
+            if eng._find_window_by_hc_id(addr) is None:
+                self.reattach_pane_in_tm(tm, key, addr)
+        elif key in self._recently_dropped_sessions:
+            self.clear_session_recovery(key)
+            eng.open_session(key, hide_hub=False)
 
-        for addr in restarted:
-            key = self._recovery_key_for_addr(addr)
-            if key is None:
+    def on_missed_resync(self) -> None:
+        eng = self._engine
+        if eng._shutting_down:
+            return
+        self._prune_dropped_sessions()
+        if not (self._dropped_panes or self._recently_dropped_sessions):
+            return
+        if self._resync_handle is not None:
+            self._resync_pending = True
+            return
+
+        def _finish() -> None:
+            self._resync_handle = None
+            if self._resync_pending and not eng._shutting_down:
+                self._resync_pending = False
+                self.on_missed_resync()
+
+        def _on_error(exc: Exception) -> None:
+            log_kitty_error(f"herdr recovery resync failed: {exc}")
+            _finish()
+
+        handle = eng.client.spawn(
+            self._resync_flow(),
+            on_done=lambda _res: _finish(),
+            on_error=_on_error,
+        )
+        if not handle.done:
+            self._resync_handle = handle
+
+    def _resync_flow(self) -> RpcFlow[None]:
+        eng = self._engine
+        try:
+            listing = yield Rpc("terminal.list", {"all": True})
+        except RECOVERABLE_ERRORS:
+            return
+        if eng._shutting_down:
+            return
+        eng.flush_pending_tags()
+        self._prune_dropped_sessions()
+        all_terms = listing_terms_by_addr(listing)
+        machines = listing_machine_states(listing)
+        for key, dropped_addrs in list(self._dropped_panes.items()):
+            if key.machine is not None and machines.get(key.machine) != "connected":
                 continue
             tm = eng._find_open_session_tm(key)
-            if tm is not None:
-                self.discard_dropped_pane(key, addr)
-                if eng._find_window_by_hc_id(addr) is None:
-                    self.reattach_pane_in_tm(tm, key, addr)
-            elif key in self._recently_dropped_sessions:
+            if tm is None:
+                continue
+            for addr in list(dropped_addrs):
+                info = all_terms.get(addr)
+                if info is not None and term_is_live_with_pid(info):
+                    dropped_addrs.discard(addr)
+                    if eng._find_window_by_hc_id(addr) is None:
+                        self.reattach_pane_in_tm(
+                            tm,
+                            key,
+                            addr,
+                            is_task=term_is_task(info),
+                            term=info,
+                        )
+            if not dropped_addrs:
+                self._dropped_panes.pop(key, None)
+
+        for key in list(self._recently_dropped_sessions):
+            if key.machine is not None and machines.get(key.machine) != "connected":
+                continue
+            has_live = any(
+                addr_machine(addr) == key.machine
+                and term_session_name(addr, all_terms) == key.name
+                and term_is_live_with_pid(info)
+                for addr, info in all_terms.items()
+            )
+            if has_live:
                 self.clear_session_recovery(key)
                 eng.open_session(key, hide_hub=False)
-
-        if missed_resync and (self._dropped_panes or self._recently_dropped_sessions):
-            try:
-                listing = eng.client.terminal_list()
-            except RECOVERABLE_ERRORS:
-                return
-            all_terms = listing_terms_by_addr(listing)
-            machines = listing_machine_states(listing)
-            for key, dropped_addrs in list(self._dropped_panes.items()):
-                if key.machine is not None and machines.get(key.machine) != "connected":
-                    continue
-                tm = eng._find_open_session_tm(key)
-                if tm is None:
-                    continue
-                for addr in list(dropped_addrs):
-                    info = all_terms.get(addr)
-                    if info is not None and term_is_live_with_pid(info):
-                        dropped_addrs.discard(addr)
-                        if eng._find_window_by_hc_id(addr) is None:
-                            self.reattach_pane_in_tm(
-                                tm,
-                                key,
-                                addr,
-                                is_task=term_is_task(info),
-                                term=info,
-                            )
-                if not dropped_addrs:
-                    self._dropped_panes.pop(key, None)
-
-            for key in list(self._recently_dropped_sessions):
-                if key.machine is not None and machines.get(key.machine) != "connected":
-                    continue
-                has_live = any(
-                    addr_machine(addr) == key.machine
-                    and term_session_name(addr, all_terms) == key.name
-                    and term_is_live_with_pid(info)
-                    for addr, info in all_terms.items()
-                )
-                if has_live:
-                    self.clear_session_recovery(key)
-                    eng.open_session(key, hide_hub=False)
 
     def shutdown(self) -> None:
         for tid in list(self._autosave_timers.values()):
             self._engine._cancel_timer(tid)
         self._autosave_timers.clear()
-        self._save_executor.shutdown(wait=True)
+        if self._resync_handle is not None:
+            self._resync_handle.cancel()
+            self._resync_handle = None
+        self._resync_pending = False
+        for handle in list(self._active_save_handles.values()):
+            handle.cancel()
+        self._active_save_handles.clear()
+        while self._pending_saves:
+            key, snap = self._pending_saves.popitem()
+            with suppress(*RECOVERABLE_ERRORS):
+                self._engine.client.run_sync(
+                    self._engine.store.save_snapshot_flow(key, snap),
+                    timeout=_SHUTDOWN_SAVE_TIMEOUT_SECONDS,
+                )
