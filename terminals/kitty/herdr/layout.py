@@ -5,10 +5,14 @@ from typing import TYPE_CHECKING, Any
 
 from .common import (
     LABEL_KITTY_SESSION,
+    RECOVERABLE_ERRORS,
     SessionKey,
     SessionSnapshot,
     WindowSnap,
+    addr_machine,
     kitty_fdt,
+    listing_machine_states,
+    listing_terms_by_addr,
     make_initial_snapshot,
     make_pane_cmd,
     pane_launch_args,
@@ -16,6 +20,7 @@ from .common import (
     term_cwd,
     term_is_restorable,
     term_is_task,
+    term_session_name,
     term_window_titles,
 )
 from .rpc import find_hc_binary
@@ -157,3 +162,75 @@ def build_or_create_session(
             pane_titles=pane_titles,
         )
     return session
+
+
+def pick_recent_detached_session(
+    store: WorkspaceStore,
+) -> tuple[SessionKey, SessionSnapshot | None, dict[str, dict[str, Any]]] | None:
+    try:
+        listing = store.client.terminal_list()
+    except RECOVERABLE_ERRORS:
+        return None
+
+    machine_states = listing_machine_states(listing)
+    terms_by_addr = listing_terms_by_addr(listing)
+
+    candidates: dict[SessionKey, int] = {}
+    for addr, term in terms_by_addr.items():
+        machine = addr_machine(addr)
+        if (
+            machine is not None
+            and machine_states.get(machine, "connected") != "connected"
+        ):
+            continue
+        if not term_is_restorable(term):
+            continue
+        if not (sess_name := term_session_name(addr, terms_by_addr)):
+            continue
+        key = SessionKey(machine, sess_name)
+        fallback_ms = candidates.get(key, 0)
+        for ts_key in ("status_ms", "finished_ms", "created_ms"):
+            raw_ts = term.get(ts_key)
+            if isinstance(raw_ts, (int, float)):
+                fallback_ms = max(fallback_ms, int(raw_ts))
+        candidates[key] = fallback_ms
+
+    if not candidates:
+        return None
+
+    snaps_by_machine: dict[str | None, dict[str, SessionSnapshot]] = {}
+    for machine in {k.machine for k in candidates}:
+        try:
+            snaps_by_machine[machine] = store.get_all_snapshots(on=machine)
+        except RECOVERABLE_ERRORS:
+            snaps_by_machine[machine] = {}
+
+    def _rank(key: SessionKey) -> tuple[int, int, str]:
+        snap = snaps_by_machine.get(key.machine, {}).get(key.name)
+        updated_ms = int(snap.get("updated_ms") or 0) if snap is not None else 0
+        return (updated_ms, candidates[key], key.display)
+
+    best = max(candidates, key=_rank)
+    return (
+        best,
+        snaps_by_machine.get(best.machine, {}).get(best.name),
+        terms_by_addr,
+    )
+
+
+def single_shell_pane_for_session(
+    key: SessionKey,
+    snapshot: SessionSnapshot | None,
+    terms_by_addr: dict[str, dict[str, Any]],
+) -> tuple[str, dict[str, Any]] | None:
+    session_terms = session_restorable_terms(key, terms_by_addr)
+    if len(session_terms) != 1:
+        return None
+    addr, term = session_terms[0]
+    if term_is_task(term):
+        return None
+    if snapshot is not None:
+        for tab in snapshot["tabs"]:
+            if any(w["hc_id"] == addr for w in tab["windows"]) and tab["title"]:
+                return None
+    return addr, term

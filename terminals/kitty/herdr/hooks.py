@@ -65,7 +65,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     if boss is None:
         return None
     engine = get_engine(boss)
-    src_win, tm = engine.resolve_source(ctx.source_window_id)
+    src_win, tm = engine.windows.resolve_source(ctx.source_window_id)
 
     is_os_window = ctx.launch_type == "os-window"
     if not is_os_window and engine.hub.is_float_window(src_win):
@@ -76,16 +76,18 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         and ctx.is_default_shell
         and not ctx.user_vars.get(USER_VAR_HC_SESSION)
     ):
-        startup_prefix = engine.claim_startup_attach(int(ctx.window_id or 0))
+        startup_prefix = engine.sessions.claim_startup_attach(int(ctx.window_id or 0))
         if startup_prefix is not None:
             return startup_prefix
 
     if raw_sess := ctx.user_vars.get(USER_VAR_HC_SESSION):
         key: SessionKey | None = parse_session_spec(str(raw_sess))
     else:
-        src_key = engine.window_session_key(src_win) or engine.tm_session_key(tm)
+        src_key = engine.windows.session_key(src_win) or engine.windows.tm_session_key(
+            tm
+        )
         key = (
-            engine.pick_new_session_key(
+            engine.sessions.pick_new_session_key(
                 src_key.machine if src_key is not None else None
             )
             if is_os_window
@@ -96,7 +98,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         return None
 
     hc_bin = find_hc_binary()
-    real_cwd = engine.resolve_window_cwd(
+    real_cwd = engine.windows.resolve_cwd(
         src_win,
         target_machine=key.machine,
         fallback_cwd=ctx.cwd,
@@ -108,7 +110,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         argv=run_argv,
         cwd=real_cwd,
         labels={LABEL_KITTY_SESSION: key.name},
-        size=engine.window_screen_size(src_win),
+        size=engine.windows.screen_size(src_win),
         keep=run_argv is None,
         rm=True,
     )
@@ -116,7 +118,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     default_title, initial_title = term_window_titles(
         created, fallback_argv=ctx.argv or (), fallback=key.display
     )
-    engine.register_pending_tag(
+    engine.windows.register_pending_tag(
         int(ctx.window_id or 0),
         key,
         address,
@@ -153,7 +155,7 @@ def handle_result(
                 source_window_id=target_window_id,
             )
         elif cmd == "run":
-            engine.run_task(target_window_id, cmd_args[1:])
+            engine.sessions.run_task(target_window_id, cmd_args[1:])
         else:
             boss.show_error(
                 "launch_wrapper.py",

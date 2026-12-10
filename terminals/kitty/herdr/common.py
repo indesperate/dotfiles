@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 HOME = os.path.expanduser("~")
 SESSIONS_DOC = "kitty-sessions"
@@ -313,6 +313,22 @@ def log_kitty_error(msg: str) -> None:
 
 def kitty_fdt() -> Any:
     return importlib.import_module("kitty.fast_data_types")
+
+
+def schedule_kitty_timer(
+    interval: float, callback: Callable[[int | None], None]
+) -> int | None:
+    try:
+        return int(kitty_fdt().add_timer(callback, interval, False))
+    except (ImportError, RuntimeError):
+        callback(None)
+        return None
+
+
+def cancel_kitty_timer(timer_id: int | None) -> None:
+    if timer_id is not None:
+        with suppress(ImportError, RuntimeError):
+            kitty_fdt().remove_timer(timer_id)
 
 
 def iter_tm_windows(tm: Any) -> Iterator[Any]:

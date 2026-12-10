@@ -1,17 +1,34 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
-from ..common import RECOVERABLE_ERRORS, encode_bar_state_dcs
+from ..common import (
+    RECOVERABLE_ERRORS,
+    cancel_kitty_timer,
+    encode_bar_state_dcs,
+    schedule_kitty_timer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from ..engine import HerdrEngine
+    from ..hub import HubWindowManager
+    from ..sessions import SessionManager
+    from ..windows import WindowRegistry
 
 _BAR_DEBOUNCE_SECONDS = 0.02
 _BAR_STATUS_STATES = frozenset({"blocked", "error", "done", "working"})
+
+
+class _ToggleHubFn(Protocol):
+    def __call__(
+        self,
+        *,
+        toggle: bool = False,
+        view: str | None = None,
+        source_window_id: int | None = None,
+    ) -> None: ...
 
 
 def _progress_status(win: Any) -> tuple[str, str] | None:
@@ -94,8 +111,20 @@ def _tab_display_title(tab: Any, is_float: Callable[[Any], bool]) -> str:
 class BarBridge:
     """Coordinates Boss-side state pushes and OSC actions for top os-window-dock bars."""
 
-    def __init__(self, engine: HerdrEngine) -> None:
-        self._engine = engine
+    def __init__(
+        self,
+        windows: WindowRegistry,
+        hub: HubWindowManager,
+        sessions: SessionManager,
+        *,
+        toggle_hub: _ToggleHubFn,
+        is_shutting_down: Callable[[], bool],
+    ) -> None:
+        self._windows = windows
+        self._hub = hub
+        self._sessions = sessions
+        self._toggle_hub = toggle_hub
+        self._is_shutting_down = is_shutting_down
         self._ready_wids: set[int] = set()
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._debounce_timer: int | None = None
@@ -111,23 +140,22 @@ class BarBridge:
     def on_snapshot_counts(self, counts: tuple[int, int, int, int]) -> None:
         changed = counts != self._global_counts
         self._global_counts = counts
-        if changed and self._ready_wids and not self._engine._shutting_down:
+        if changed and self._ready_wids and not self._is_shutting_down():
             self.push_all()
 
     def _write_to_bar(self, wid: int, data: bytes) -> bool:
-        ok = bool(self._engine.boss.child_monitor.needs_write(wid, data))
+        ok = bool(self._windows.boss.child_monitor.needs_write(wid, data))
         if not ok:
             self.discard_ready_wid(wid)
         return ok
 
     def build_payload_for_tm(self, tm: Any) -> dict[str, Any]:
-        eng = self._engine
-        is_float = eng.hub.is_float_window
-        key = eng.tm_session_key(tm)
+        is_float = self._hub.is_float_window
+        key = self._windows.tm_session_key(tm)
         active_tab = getattr(tm, "active_tab", None)
         tabs: list[dict[str, Any]] = []
         for tab in tm.tabs:
-            status, status_text = _tab_status_info(tab, eng.boss, is_float)
+            status, status_text = _tab_status_info(tab, self._windows.boss, is_float)
             layout = getattr(tab, "current_layout", None)
             layout_name = str(
                 getattr(tab, "_current_layout_name", "")
@@ -146,8 +174,8 @@ class BarBridge:
                 }
             )
         errors, blocked, working, done = self._global_counts
-        hub_win = eng.hub.find_float_in_tm(tm)
-        hub_open = hub_win is not None and eng.hub.is_float_visible(hub_win)
+        hub_win = self._hub.find_float_in_tm(tm)
+        hub_open = hub_win is not None and self._hub.is_float_visible(hub_win)
         return {
             "session": key.display if key is not None else "",
             "tabs": tabs,
@@ -159,9 +187,9 @@ class BarBridge:
         }
 
     def push_for_tm(self, tm: Any) -> None:
-        if self._engine._shutting_down or tm is None:
+        if self._is_shutting_down() or tm is None:
             return
-        bar_win = self._engine.hub.find_bar_in_tm(tm)
+        bar_win = self._hub.find_bar_in_tm(tm)
         if bar_win is None:
             return
         bar_wid = int(bar_win.id)
@@ -170,14 +198,13 @@ class BarBridge:
         self._write_to_bar(bar_wid, encode_bar_state_dcs(self.build_payload_for_tm(tm)))
 
     def push_all(self) -> None:
-        if self._engine._shutting_down:
+        if self._is_shutting_down():
             return
-        for tm in list(self._engine.boss.all_tab_managers):
+        for tm in list(self._windows.boss.all_tab_managers):
             self.push_for_tm(tm)
 
     def schedule_push(self, tm: Any = None) -> None:
-        eng = self._engine
-        if eng._shutting_down:
+        if self._is_shutting_down():
             return
         if tm is None:
             self._pending_all = True
@@ -192,42 +219,42 @@ class BarBridge:
             os_wids = list(self._pending_os_wids)
             self._pending_all = False
             self._pending_os_wids.clear()
-            if eng._shutting_down:
+            if self._is_shutting_down():
                 return
             if push_all:
                 self.push_all()
                 return
             for os_wid in os_wids:
-                if (target := eng.boss.os_window_map.get(os_wid)) is not None:
+                if (target := self._windows.boss.os_window_map.get(os_wid)) is not None:
                     self.push_for_tm(target)
 
-        self._debounce_timer = eng._schedule_timer(_BAR_DEBOUNCE_SECONDS, _fire)
+        self._debounce_timer = schedule_kitty_timer(_BAR_DEBOUNCE_SECONDS, _fire)
 
     def on_ready(self, bar_win: Any) -> None:
         bar_wid = int(bar_win.id)
-        self._engine.hub.note_bar_ready(int(bar_win.os_window_id))
+        self._hub.note_bar_ready(int(bar_win.os_window_id))
         self._ready_wids.add(bar_wid)
-        if (tm := self._engine._window_tm(bar_win)) is not None:
+        if (tm := self._windows.window_tm(bar_win)) is not None:
             self.push_for_tm(tm)
 
     def _dismiss_overlays(self) -> None:
-        self._engine.hub.hide_all_floats()
-        self._engine.hub.close_all_peeks()
+        self._hub.hide_all_floats()
+        self._hub.close_all_peeks()
 
     def handle_osc(self, bar_win: Any, payload: dict[str, Any]) -> None:
         action = payload.get("action")
         if action == "bar_ready":
             self.on_ready(bar_win)
             return
-        eng = self._engine
-        tm = eng._window_tm(bar_win)
+        tm = self._windows.window_tm(bar_win)
         if tm is None:
             return
+        boss = self._windows.boss
         os_wid = int(tm.os_window_id)
 
         if action == "toggle_hub":
             raw_view = payload.get("view")
-            eng.toggle_hub(
+            self._toggle_hub(
                 toggle=True,
                 view=str(raw_view) if raw_view else None,
                 source_window_id=int(bar_win.id),
@@ -240,7 +267,7 @@ class BarBridge:
             if target is not None:
                 self._dismiss_overlays()
                 tm.set_active_tab(target)
-                eng.boss.focus_os_window(os_wid)
+                boss.focus_os_window(os_wid)
                 self.schedule_push(tm)
             return
 
@@ -251,25 +278,25 @@ class BarBridge:
                 cur_idx = next((i for i, t in enumerate(tabs) if t is tm.active_tab), 0)
                 self._dismiss_overlays()
                 tm.set_active_tab(tabs[(cur_idx + delta) % len(tabs)])
-                eng.boss.focus_os_window(os_wid)
+                boss.focus_os_window(os_wid)
                 self.schedule_push(tm)
             return
 
         if action == "new_tab":
             self._dismiss_overlays()
-            key = eng.tm_session_key(tm)
+            key = self._windows.tm_session_key(tm)
             if key is not None:
                 try:
-                    new_win = eng._spawn_in_session(key, location="tab")
+                    new_win = self._sessions.spawn_in_session(key, location="tab")
                 except RECOVERABLE_ERRORS as exc:
-                    eng.boss.show_error("herdr-core (new_tab)", str(exc))
+                    boss.show_error("herdr-core (new_tab)", str(exc))
                     return
                 if new_win is not None:
-                    eng.boss.focus_os_window(os_wid)
+                    boss.focus_os_window(os_wid)
             else:
-                eng.boss.focus_os_window(os_wid)
+                boss.focus_os_window(os_wid)
                 with suppress(AttributeError, RuntimeError):
-                    eng.boss.new_tab()
+                    boss.new_tab()
             self.schedule_push(tm)
             return
 
@@ -281,20 +308,21 @@ class BarBridge:
                 hc_ids = [
                     hc_id
                     for w in list(target)
-                    if not eng.hub.is_float_window(w) and (hc_id := eng.window_hc_id(w))
+                    if not self._hub.is_float_window(w)
+                    and (hc_id := self._windows.hc_id(w))
                 ]
                 if hc_ids:
                     try:
-                        eng.remove_terminals(hc_ids)
+                        self._sessions.remove_terminals(hc_ids)
                     except RECOVERABLE_ERRORS as exc:
-                        eng.boss.show_error("herdr-core (close_tab)", str(exc))
+                        boss.show_error("herdr-core (close_tab)", str(exc))
                 else:
-                    eng.boss.close_tab(target)
+                    boss.close_tab(target)
                 self.schedule_push(tm)
             return
 
     def shutdown(self) -> None:
-        self._engine._cancel_timer(self._debounce_timer)
+        cancel_kitty_timer(self._debounce_timer)
         self._debounce_timer = None
         self._pending_os_wids.clear()
         self._pending_all = False
