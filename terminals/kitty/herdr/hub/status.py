@@ -1228,10 +1228,19 @@ class _StatusHandler(Handler):
             if not right:
                 self._confirm_delete(self._hit_button(cx, cy) == "y")
             return
-        if cy == 0 and not right:
-            for x0, x1, v in self._hit_map.top_tabs:
-                if x0 <= cx < x1:
-                    self._focus_section(v)
+        if not right:
+            for ty, x0, x1, target in self._hit_map.top_tabs:
+                if cy == ty and x0 <= cx < x1:
+                    if target == "rail":
+                        if (
+                            not self.rail_focus
+                            and self._hit_map.rail_x1 > self._hit_map.rail_x0
+                        ):
+                            self.rail_focus, self.detail_focus = True, False
+                            self._hover_btn = self.status_note = ""
+                            self._draw()
+                    else:
+                        self._focus_section(target)
                     return
         if not right and (btn := self._hit_button(cx, cy)):
             self._trigger_action(btn)
