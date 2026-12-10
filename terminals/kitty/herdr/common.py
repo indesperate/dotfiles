@@ -319,14 +319,10 @@ def encode_kitty_cmd(
     *,
     no_response: bool = True,
 ) -> bytes:
-    version: tuple[int, ...] = (0, 40, 0)
-    with suppress(ImportError, AttributeError):
-        raw_ver = getattr(importlib.import_module("kitty.constants"), "version", None)
-        if isinstance(raw_ver, (tuple, list)) and len(raw_ver) >= 2:
-            version = tuple(int(x) for x in raw_ver)
+    version = [int(x) for x in importlib.import_module("kitty.constants").version]
     cmd: dict[str, Any] = {
         "cmd": name,
-        "version": list(version),
+        "version": version,
         "no_response": no_response,
     }
     if payload is not None:

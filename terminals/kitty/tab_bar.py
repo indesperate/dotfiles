@@ -129,14 +129,13 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, str, int] | None:
         return None
 
     items = [
-        (rec, ps.rank(rec))
+        (rec, win.program_status.rank(rec))
         for win in tab
-        if (ps := getattr(win, "program_status", None))
-        and (rec := ps.most_urgent()) is not None
+        if (rec := win.program_status.most_urgent()) is not None
     ]
     if items:
         best = max(items, key=lambda item: item[1])[0]
-        state = str(getattr(best.state, "value", best.state))
+        state = str(best.state.value)
         if style := _STATUS_STYLE.get(state):
             icon, color = style
             count = sum(1 for rec, _ in items if rec.state == best.state)
@@ -145,22 +144,18 @@ def _status_badge(tab_data: TabBarData) -> tuple[str, str, int] | None:
                 extras.append(f"{best.progress}%")
             return state, (f"{icon} {' '.join(extras)}" if extras else icon), color
 
-    wid = (
-        getattr(tab, "last_focused_window_with_progress_id", 0)
-        or tab_data.last_focused_window_with_progress_id
-    )
+    wid = tab_data.last_focused_window_with_progress_id
     win = boss.window_id_map.get(wid) if wid and boss is not None else None
-    prog = getattr(win, "progress", None) if win is not None else None
-    if prog is not None:
-        pname = str(getattr(prog.state, "name", prog.state))
+    if win is not None:
+        pname = str(win.progress.state.name)
         if pname == "error":
             return "error", "\uea87 ", _RED
         if pname == "indeterminate":
             return "working", "\uf110 ", _CYAN
         if pname == "paused":
-            return "blocked", f"\uf04c  {prog.percent}%", _YELLOW
+            return "blocked", f"\uf04c  {win.progress.percent}%", _YELLOW
         if pname == "set":
-            return "working", f"\uf110  {prog.percent}%", _CYAN
+            return "working", f"\uf110  {win.progress.percent}%", _CYAN
     return None
 
 
@@ -224,10 +219,9 @@ def _draw_herdr_session(tb: Any, os_window_id: int) -> None:
 def _ensure_align_hook(os_window_id: int) -> None:
     boss = get_boss()
     tm = boss.os_window_map.get(os_window_id) if boss is not None else None
-    tb = getattr(tm, "tab_bar", None) if tm is not None else None
-    orig = getattr(tb, "align", None)
-    if tb is None or not callable(orig) or getattr(orig, _ALIGN_HOOK_ATTR, False):
+    if tm is None or getattr(tm.tab_bar.align, _ALIGN_HOOK_ATTR, False):
         return
+    orig = tm.tab_bar.align
 
     @wraps(orig)
     def _aligned() -> None:
@@ -236,11 +230,11 @@ def _ensure_align_hook(os_window_id: int) -> None:
         cur_tm = (
             cur_boss.os_window_map.get(os_window_id) if cur_boss is not None else None
         )
-        if (cur_tb := getattr(cur_tm, "tab_bar", None)) is not None:
-            _draw_herdr_session(cur_tb, os_window_id)
+        if cur_tm is not None:
+            _draw_herdr_session(cur_tm.tab_bar, os_window_id)
 
     setattr(_aligned, _ALIGN_HOOK_ATTR, True)
-    tb.align = _aligned
+    tm.tab_bar.align = _aligned
 
 
 def _fit_segments(

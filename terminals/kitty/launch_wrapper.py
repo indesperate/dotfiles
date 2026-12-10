@@ -15,9 +15,7 @@ def _herdr_enabled() -> bool:
         opts = importlib.import_module("kitty.fast_data_types").get_options()
     except (ImportError, RuntimeError, AttributeError):
         return False
-    return any(
-        "launch_wrapper.py" in str(w) for w in (getattr(opts, "watcher", ()) or ())
-    )
+    return any("launch_wrapper.py" in str(w) for w in (opts.watcher or ()))
 
 
 def _register_herdr_package() -> None:

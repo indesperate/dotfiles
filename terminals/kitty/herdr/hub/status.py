@@ -79,24 +79,22 @@ def _printable(text: str) -> str:
 
 
 def _is_key_release(ev: Any) -> bool:
-    ev_type = getattr(ev, "type", 1)
-    return getattr(ev_type, "name", None) == "RELEASE" or ev_type == 4
+    return bool(ev.type == 4)
 
 
 def _event_char(ev: Any) -> str:
     if ev.ctrl or ev.alt or ev.super:
         return ""
-    text = str(getattr(ev, "text", "") or "")
-    if len(text) == 1 and _printable(text):
-        return text
-    key = str(getattr(ev, "key", "") or "")
-    if not text and len(key) == 1 and _printable(key):
+    if len(ev.text) == 1 and _printable(ev.text):
+        return str(ev.text)
+    if not ev.text and len(ev.key) == 1 and _printable(ev.key):
         if ev.shift:
-            shifted = str(getattr(ev, "shifted_key", "") or "")
-            if len(shifted) == 1:
-                return shifted
-            return _SHIFT_ASCII.get(key, key.upper() if key.isalpha() else key)
-        return key
+            if len(ev.shifted_key) == 1:
+                return str(ev.shifted_key)
+            return _SHIFT_ASCII.get(
+                ev.key, ev.key.upper() if ev.key.isalpha() else str(ev.key)
+            )
+        return str(ev.key)
     return ""
 
 
@@ -741,10 +739,8 @@ class _StatusHandler(Handler):
             changed = _delete_word_backward(self._prompt_edit)
         elif self._prompt_edit.on_key(ev):
             changed = True
-        elif (raw := str(getattr(ev, "text", "") or "")) and not (
-            ev.ctrl or ev.alt or ev.super
-        ):
-            if clean := _printable(raw):
+        elif ev.text and not (ev.ctrl or ev.alt or ev.super):
+            if clean := _printable(str(ev.text)):
                 self._prompt_edit.add_text(clean)
                 changed = True
         elif ch := _event_char(ev):

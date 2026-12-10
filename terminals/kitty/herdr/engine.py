@@ -125,13 +125,9 @@ class HerdrEngine:
     def _start_wake_peer(self) -> None:
         if self._wake_sock is not None:
             return
-        add_fd_rc = getattr(self.boss, "add_fd_based_remote_control", None)
-        if not callable(add_fd_rc):
-            return
         try:
-            sock = add_fd_rc()
-            with suppress(OSError, AttributeError):
-                os.set_inheritable(sock.fileno(), False)
+            sock = self.boss.add_fd_based_remote_control()
+            os.set_inheritable(sock.fileno(), False)
         except RECOVERABLE_ERRORS as exc:
             log_kitty_error(f"herdr wake peer init failed: {exc}")
             return
@@ -276,7 +272,7 @@ class HerdrEngine:
             ):
                 self.push_hub_snapshot()
             return
-        if not focused or not bool(getattr(window, "is_focused", True)):
+        if not focused or not window.is_focused:
             return
         tm = self._window_tm(window)
         if tm is not None and tm.active_window is not window:
@@ -307,9 +303,7 @@ class HerdrEngine:
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")
         if key == USER_VAR_HC_SESSION and not self.is_hub_window(window):
-            if (tm := self._window_tm(window)) is not None and hasattr(
-                tm, "mark_tab_bar_dirty"
-            ):
+            if (tm := self._window_tm(window)) is not None:
                 tm.mark_tab_bar_dirty()
             return
         if key != USER_VAR_HC_ACTION or not self.is_hub_window(window):
@@ -457,21 +451,11 @@ class HerdrEngine:
         clean_initial = " ".join((initial_title or clean_default).split())
         if not clean_default and not clean_initial:
             return
-        if clean_default and getattr(window, "default_title", None) in (
-            None,
-            "",
-            *WRAPPER_TITLES,
-        ):
-            with suppress(AttributeError):
-                window.default_title = clean_default
-        if getattr(window, "override_title", None):
+        if clean_default and window.default_title in ("", *WRAPPER_TITLES):
+            window.default_title = clean_default
+        if window.override_title:
             return
-        cur_child = getattr(window, "child_title", None)
-        if (
-            (cur_child is None or cur_child in ("", *WRAPPER_TITLES))
-            and hasattr(window, "child_title")
-            and hasattr(window, "title_updated")
-        ):
+        if window.child_title in ("", *WRAPPER_TITLES):
             window.child_title = clean_initial
             window.title_updated()
 
@@ -697,13 +681,12 @@ class HerdrEngine:
                 and int(win.os_window_id) == int(tm.os_window_id)
             ):
                 return win
-        active_tab = getattr(tm, "active_tab", None)
-        if active_tab is not None:
-            main_win = getattr(
-                getattr(active_tab, "windows", None), "active_main_window", None
-            )
-            if main_win is not None and not self.is_float_window(main_win):
-                return main_win
+        if (
+            (active_tab := tm.active_tab) is not None
+            and (main_win := active_tab.windows.active_main_window) is not None
+            and not self.is_float_window(main_win)
+        ):
+            return main_win
         if (anchor := tm.active_window) is not None and not self.is_float_window(
             anchor
         ):
@@ -724,10 +707,7 @@ class HerdrEngine:
 
         for tab in tm.tabs:
             windows_data: list[WindowSnap] = []
-            tab_windows = getattr(tab, "windows", None)
-            active_window = (
-                getattr(tab_windows, "active_main_window", None) or tab.active_window
-            )
+            active_window = tab.windows.active_main_window or tab.active_window
             active_hc_id: str | None = None
 
             for w in tab:
@@ -1031,7 +1011,7 @@ class HerdrEngine:
         if (
             hub_win is not None
             and hub_tm is not None
-            and getattr(hub_tm, "active_window", None) is not hub_win
+            and hub_tm.active_window is not hub_win
             and self.hub.is_float_visible(hub_win)
         ):
             with self._keep_hub_open():
@@ -1328,11 +1308,7 @@ class HerdrEngine:
         hub_win, hub_tm = (
             (None, None) if hide_hub else self._resolve_visible_hub(hub_window_id)
         )
-        prev_tab = (
-            getattr(hub_tm, "active_tab", None)
-            if (hub_tm is not None and hub_tm is tm)
-            else None
-        )
+        prev_tab = hub_tm.active_tab if (hub_tm is not None and hub_tm is tm) else None
         src_win = self._anchor_window_in_tm(tm, window_id)
         eff_cwd = (
             self.resolve_window_cwd(
@@ -1381,13 +1357,11 @@ class HerdrEngine:
             if not hide_hub and hub_win is not None and hub_tm is not None:
                 if (
                     prev_tab is not None
-                    and prev_tab in getattr(hub_tm, "tabs", ())
-                    and getattr(hub_tm, "active_tab", None) is not prev_tab
-                    and hasattr(hub_tm, "set_active_tab")
+                    and prev_tab in hub_tm.tabs
+                    and hub_tm.active_tab is not prev_tab
                 ):
                     hub_tm.set_active_tab(prev_tab)
-                    if hasattr(hub_tm, "sync_os_window_docks"):
-                        hub_tm.sync_os_window_docks()
+                    hub_tm.sync_os_window_docks()
                 self.boss.set_active_window(
                     hub_win.id, switch_os_window_if_needed=False
                 )
@@ -1422,7 +1396,7 @@ class HerdrEngine:
     def _switch_away_from_dying_hub_tab(
         self, hub_tm: Any, hub_win: Any, closed_wids: set[int]
     ) -> None:
-        active_tab = getattr(hub_tm, "active_tab", None)
+        active_tab = hub_tm.active_tab
         if active_tab is None:
             return
         if any(
@@ -1435,7 +1409,7 @@ class HerdrEngine:
         surviving_tab = next(
             (
                 t
-                for t in getattr(hub_tm, "tabs", ())
+                for t in hub_tm.tabs
                 if t is not active_tab
                 and any(
                     not self.is_float_window(w)
@@ -1446,11 +1420,10 @@ class HerdrEngine:
             ),
             None,
         )
-        if surviving_tab is not None and hasattr(hub_tm, "set_active_tab"):
+        if surviving_tab is not None:
             with self._keep_hub_open():
                 hub_tm.set_active_tab(surviving_tab)
-                if hasattr(hub_tm, "sync_os_window_docks"):
-                    hub_tm.sync_os_window_docks()
+                hub_tm.sync_os_window_docks()
                 self.boss.set_active_window(
                     hub_win.id, switch_os_window_if_needed=False
                 )

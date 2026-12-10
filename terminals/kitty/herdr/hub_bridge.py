@@ -88,17 +88,7 @@ class HubBridge:
         return val
 
     def _write_to_hub_window(self, wid: int, data: bytes) -> bool:
-        boss = self._engine.boss
-        cm = getattr(boss, "child_monitor", None)
-        if cm is not None and hasattr(cm, "needs_write"):
-            ok = bool(cm.needs_write(wid, data))
-        else:
-            win = boss.window_id_map.get(wid)
-            if win is not None and hasattr(win, "write_to_child"):
-                win.write_to_child(data)
-                ok = True
-            else:
-                ok = False
+        ok = bool(self._engine.boss.child_monitor.needs_write(wid, data))
         if not ok:
             with self._hub_state_lock:
                 self._ready_hub_wids.discard(wid)

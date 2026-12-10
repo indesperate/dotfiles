@@ -67,7 +67,7 @@ class HubWindowManager:
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
             return
-        for grp in getattr(tm, "os_window_floats", ()) or ():
+        for grp in tm.os_window_floats:
             yield from grp
         yield from iter_tm_windows(tm)
 
@@ -90,15 +90,12 @@ class HubWindowManager:
         if win is None:
             return None, None
         tm = self.boss.os_window_map.get(win.os_window_id)
-        if tm is not None and hasattr(tm, "sync_os_window_docks"):
+        if tm is not None:
             tm.sync_os_window_docks()
         tab = win.tabref()
         if tab is None:
             return None, None
-        windows = getattr(tab, "windows", None)
-        if windows is None or not hasattr(windows, "float_for_window_id"):
-            return tab, None
-        return tab, windows.float_for_window_id(int(win.id))
+        return tab, tab.windows.float_for_window_id(int(win.id))
 
     def is_float_visible(self, win: Any) -> bool:
         _, grp = self._float_group(win)
