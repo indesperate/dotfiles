@@ -451,14 +451,22 @@ def term_session_name(
 
 def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    has_root = False
     root = term.get("status")
     if isinstance(root, dict) and root.get("state"):
         records.append({"id": "", **root})
+        has_root = True
     raw_sub = term.get("records")
     if isinstance(raw_sub, dict):
         for rid, rec in raw_sub.items():
-            if isinstance(rec, dict) and rec.get("state"):
-                records.append({"id": str(rid), **rec})
+            rid_s = str(rid)
+            if (
+                (not rid_s and has_root)
+                or not isinstance(rec, dict)
+                or not rec.get("state")
+            ):
+                continue
+            records.append({"id": rid_s, **rec})
     return records
 
 

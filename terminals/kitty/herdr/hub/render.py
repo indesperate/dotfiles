@@ -98,13 +98,25 @@ class RenderedFrame:
     cursor_xy: tuple[int, int] | None = None
 
 
+def _primary_inbox_entries(snapshot: StatusSnapshot) -> list[StatusEntry]:
+    seen_hc: set[str] = set()
+    progs: list[StatusEntry] = []
+    for e in snapshot.entries:
+        if e.section not in INBOX_SECTIONS:
+            continue
+        if e.hc_id:
+            if e.hc_id in seen_hc:
+                continue
+            seen_hc.add(e.hc_id)
+        elif e.section == "osc" and e.record_id:
+            continue
+        progs.append(e)
+    return progs
+
+
 def build_left_rows(snapshot: StatusSnapshot) -> list[LeftRow]:
     sess = [e for e in snapshot.entries if e.section == "session"]
-    progs = [
-        e
-        for e in snapshot.entries
-        if e.section in INBOX_SECTIONS and "/" not in e.record_id
-    ]
+    progs = _primary_inbox_entries(snapshot)
     return [
         *(
             LeftRow(e.key, HUB_VIEW_TREE, "session", e, i + 1 if i < 9 else None)
@@ -135,13 +147,22 @@ def find_session_entry(
 
 
 def sub_agents_for(entry: StatusEntry, snapshot: StatusSnapshot) -> list[StatusEntry]:
-    if entry.section != "osc" or not entry.hc_id or "/" in entry.record_id:
+    if entry.section != "osc" or not entry.hc_id:
         return []
-    return [
+    subs = [
         e
         for e in snapshot.entries
-        if e.section == "osc" and e.hc_id == entry.hc_id and "/" in e.record_id
+        if e.section == "osc" and e.hc_id == entry.hc_id and e.key != entry.key
     ]
+    if (
+        len(subs) == 1
+        and not entry.record_id
+        and "/" not in subs[0].record_id
+        and (subs[0].state, subs[0].kind, subs[0].progress, subs[0].title, subs[0].msg)
+        == (entry.state, entry.kind, entry.progress, entry.title, entry.msg)
+    ):
+        return []
+    return subs
 
 
 def tabs_and_panes_for_row(
@@ -247,14 +268,13 @@ _ANIMATED_STATES = frozenset({"working", "running", "blocked"})
 
 def snapshot_counts(snapshot: StatusSnapshot) -> tuple[int, int]:
     urgent = working = 0
-    for e in snapshot.entries:
-        if e.section in INBOX_SECTIONS and "/" not in e.record_id:
-            if e.state in OSC_URGENT_STATES or (
-                e.section == "task" and e.state == "failed"
-            ):
-                urgent += 1
-            elif e.state in ("working", "running"):
-                working += 1
+    for e in _primary_inbox_entries(snapshot):
+        if e.state in OSC_URGENT_STATES or (
+            e.section == "task" and e.state == "failed"
+        ):
+            urgent += 1
+        elif e.state in ("working", "running"):
+            working += 1
     return urgent, working
 
 
@@ -686,7 +706,11 @@ def _render_right_details(
             )
         top.append(T.fit_segs(st_segs, width))
 
-        if detail := (e.title if row.kind == "task" else e.msg):
+        if detail := (
+            e.title
+            if row.kind == "task"
+            else (e.msg or (e.title if e.title != e.app else ""))
+        ):
             top.append(blank)
             cbg = T.blend_hex(scol, 0.11)
             top.extend(
@@ -726,8 +750,24 @@ def _render_right_details(
             shown = subs[:4]
             for i, sub in enumerate(shown):
                 sg, _ = T.state_glyph(sub.state, st.frame)
+                raw_label = (
+                    sub.title or sub.record_id.rsplit("/", 1)[-1] or sub.app or "sub"
+                )
+                pct_v = (
+                    f"{sub.progress}%"
+                    if sub.progress is not None and sub.state in ("working", "blocked")
+                    else ""
+                )
+                pct_reserve = len(pct_v) + 2 if pct_v else 0
+                max_label = max(
+                    8,
+                    (min(24, inner_w - 16) if sub.msg else inner_w - 7) - pct_reserve,
+                )
                 chip = T.chip_segs(
-                    sg, sub.record_id.rsplit("/", 1)[-1], color=T.state_color(sub.state)
+                    sg,
+                    T.truncate(raw_label, max_label),
+                    color=T.state_color(sub.state),
+                    value=pct_v,
                 )
                 mb = max(0, inner_w - 4 - T.segs_width(chip))
                 segs = [

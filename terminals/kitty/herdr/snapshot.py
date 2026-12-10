@@ -103,12 +103,26 @@ def _build_osc_group(
     cwd: str,
     window_id: int | None,
     hc_id: str,
+    fallback_title: str = "",
 ) -> tuple[int, int, list[StatusEntry]]:
     urg = max(
         (_OSC_URGENCY.get(str(r.get("state") or "idle"), 0) for r in records),
         default=0,
     )
     bucket_ord = _osc_bucket(urg)
+    app_by_id = {
+        str(r.get("id") or ""): app for r in records if (app := str(r.get("app") or ""))
+    }
+
+    def _resolve_app(rid: str) -> str:
+        cur = rid
+        while True:
+            if app := app_by_id.get(cur):
+                return app
+            if not cur:
+                return ""
+            cur = cur.rpartition("/")[0]
+
     entries = [
         StatusEntry(
             key=f"osc:{key_prefix}:{rid}",
@@ -116,7 +130,7 @@ def _build_osc_group(
             state=str(rec.get("state") or "idle"),
             kind=str(rec["kind"]) if rec.get("kind") else None,
             progress=int(p) if (p := rec.get("progress")) is not None else None,
-            app=str(rec.get("app") or ""),
+            app=_resolve_app(rid),
             record_id=rid,
             title=str(rec.get("title") or ""),
             msg=str(rec.get("msg") or ""),
@@ -132,10 +146,25 @@ def _build_osc_group(
     entries.sort(
         key=lambda e: (
             bool(e.record_id),
-            e.record_id,
             -_OSC_URGENCY.get(e.state, 0),
+            e.record_id,
         )
     )
+    if entries and not entries[0].record_id and len(entries) > 1:
+        best_child = entries[1]
+        if _OSC_URGENCY.get(best_child.state, 0) > _OSC_URGENCY.get(
+            entries[0].state, 0
+        ):
+            entries[0] = entries[0]._replace(
+                state=best_child.state,
+                kind=(
+                    best_child.kind
+                    if best_child.state == "blocked"
+                    else entries[0].kind
+                ),
+            )
+    if fallback_title and entries and not entries[0].app and not entries[0].title:
+        entries[0] = entries[0]._replace(title=fallback_title)
     return bucket_ord, urg, entries
 
 
@@ -186,23 +215,12 @@ def build_status_snapshot(
         open_info = win_by_hc_id.get(addr)
         session = _resolve_term_session(addr, terms_by_addr, win_by_hc_id)
 
-        if session:
-            sc = sess_counts.setdefault(session, Counter())
-            if is_task:
-                sc[task_state] += 1
-            elif t_state == "live":
-                sc["live"] += 1
-
         tab_title = str(open_info["tab_title"]) if open_info else ""
         open_wid = int(open_info["window_id"]) if open_info else None
+        cmd = _format_cmd(term)
         hc_recs = hc_term_osc_records(term) if t_state == "live" else []
+        primary_osc: StatusEntry | None = None
         if hc_recs:
-            if session:
-                session_osc.setdefault(session, Counter()).update(
-                    st
-                    for r in hc_recs
-                    if (st := str(r.get("state") or "idle")) in _OSC_KNOWN_STATES
-                )
             b_ord, urg, grp = _build_osc_group(
                 hc_recs,
                 key_prefix=str(open_wid) if open_wid is not None else addr,
@@ -211,7 +229,11 @@ def build_status_snapshot(
                 cwd=cwd,
                 window_id=open_wid,
                 hc_id=addr,
+                fallback_title=cmd or tab_title,
             )
+            primary_osc = grp[0]
+            if session and primary_osc.state in _OSC_KNOWN_STATES:
+                session_osc.setdefault(session, Counter())[primary_osc.state] += 1
             inbox_groups.append(
                 (
                     b_ord,
@@ -223,40 +245,48 @@ def build_status_snapshot(
                 )
             )
 
-        cmd = _format_cmd(term)
+        if session:
+            sc = sess_counts.setdefault(session, Counter())
+            if is_task and primary_osc is None:
+                sc[task_state] += 1
+            elif t_state == "live":
+                sc["live"] += 1
+
         if is_task:
             title = cmd or tab_title or addr
-            b_ord, sub_ord = _task_bucket(task_state)
-            inbox_groups.append(
-                (
-                    b_ord,
-                    -sub_ord,
-                    _session_sort_key(session),
-                    0 if open_wid is not None else 1,
-                    f"task:{addr}",
-                    [
-                        StatusEntry(
-                            key=f"task:{addr}",
-                            section="task",
-                            state=task_state,
-                            title=title,
-                            session=session,
-                            tab_title=tab_title,
-                            cwd=cwd,
-                            window_id=open_wid,
-                            hc_id=addr,
-                            exit_code=exit_code,
-                        )
-                    ],
+            if primary_osc is None:
+                b_ord, sub_ord = _task_bucket(task_state)
+                inbox_groups.append(
+                    (
+                        b_ord,
+                        -sub_ord,
+                        _session_sort_key(session),
+                        0 if open_wid is not None else 1,
+                        f"task:{addr}",
+                        [
+                            StatusEntry(
+                                key=f"task:{addr}",
+                                section="task",
+                                state=task_state,
+                                title=title,
+                                session=session,
+                                tab_title=tab_title,
+                                cwd=cwd,
+                                window_id=open_wid,
+                                hc_id=addr,
+                                exit_code=exit_code,
+                            )
+                        ],
+                    )
                 )
-            )
             if session:
                 session_panes.setdefault(session, []).append(
                     StatusEntry(
                         key=f"pane:{addr}",
                         section="pane",
-                        state=task_state,
+                        state=(primary_osc.state if primary_osc else "") or task_state,
                         kind="task",
+                        app=primary_osc.app if primary_osc else "",
                         title=title,
                         session=session,
                         tab_title=tab_title,
@@ -267,15 +297,13 @@ def build_status_snapshot(
                     )
                 )
         elif t_state == "live" and session:
-            root_rec = next((r for r in hc_recs if not r.get("id")), None)
-            pane_osc_state = str(root_rec.get("state") or "") if root_rec else ""
             session_panes.setdefault(session, []).append(
                 StatusEntry(
                     key=f"pane:{addr}",
                     section="pane",
-                    state=pane_osc_state or "live",
+                    state=(primary_osc.state if primary_osc else "") or "live",
                     kind="terminal",
-                    app=str(root_rec.get("app") or "") if root_rec else "",
+                    app=primary_osc.app if primary_osc else "",
                     title=cmd
                     or (str(open_info["window_title"]) if open_info else "")
                     or addr,
