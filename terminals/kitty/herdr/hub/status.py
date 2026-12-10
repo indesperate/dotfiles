@@ -406,6 +406,12 @@ class _StatusHandler(Handler):
     def finalize(self) -> None:
         self._closing = True
         self._stop_anim()
+        # Drop any mid-frame bytes sliced across UTF-8 boundaries before Kitty's
+        # loop.py decodes remaining write_buf into TermManager.extra_finalize.
+        if isinstance(
+            buf := getattr(getattr(self, "_tui_loop", None), "write_buf", None), list
+        ):
+            buf.clear()
         self.write(POINTER_POP)
         self.cmd.set_cursor_visible(True)
         self.cmd.set_line_wrapping(True)
