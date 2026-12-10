@@ -22,7 +22,6 @@ from ..common import (
     StatusSnapshot,
     decode_hub_snapshot,
     encode_hub_osc,
-    encode_kitty_cmd,
     normalize_hub_view,
     random_session_name,
     split_session_display,
@@ -374,26 +373,15 @@ class _StatusHandler(Handler):
     def _emit_action(self, payload: dict[str, Any]) -> None:
         self.write(encode_hub_osc(payload))
 
-    def _emit_kitty_cmd(self, name: str, payload: dict[str, Any]) -> None:
-        self.write(encode_kitty_cmd(name, payload))
-
-    def _hide_float_locally(self) -> None:
+    def _begin_hide(self) -> None:
         self._hiding = True
         self._clear_hover()
         self._stop_anim()
-        self._emit_kitty_cmd(
-            "set-float-spec", {"match": "self", "settings": ["hidden=yes"]}
-        )
 
     def run_action(self, payload: dict[str, Any], *, ok_note: str = "") -> None:
         act = str(payload.get("action") or "")
         if act in ("back", "focus", "open", "attach"):
-            self._hide_float_locally()
-            if act == "focus" and payload.get("window_id") is not None:
-                self._emit_kitty_cmd(
-                    "focus-window", {"match": f"id:{int(payload['window_id'])}"}
-                )
-                return
+            self._begin_hide()
             self._emit_action(payload)
             return
         self._next_req_id += 1
@@ -476,9 +464,7 @@ class _StatusHandler(Handler):
                 if not self._hiding:
                     self._draw()
         elif kind == "hidden":
-            self._hiding = True
-            self._clear_hover()
-            self._stop_anim()
+            self._begin_hide()
 
     def _apply_snapshot(
         self, snap: StatusSnapshot, *, shown: bool = False, view: str | None = None

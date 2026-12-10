@@ -242,6 +242,9 @@ class HubBridge:
         if action == "back":
             self.focus_last_session_or_hide_hub(hub_window_id=hub_wid)
             return
+        if action == "focus" and payload.get("window_id") is not None:
+            sessions.focus_window(int(payload["window_id"]))
+            return
         if action == "peek_float" and payload.get("hc_id"):
             self.open_peek_float(
                 str(payload["hc_id"]),
@@ -253,9 +256,11 @@ class HubBridge:
             )
             return
         if action == "open" and payload.get("session"):
+            self._hub.hide_all_floats()
             sessions.open_session(parse_session_spec(str(payload["session"])))
             return
         if action == "attach" and payload.get("hc_id"):
+            self._hub.hide_all_floats()
             sessions.attach_hc(
                 str(payload["hc_id"]),
                 session=str(payload.get("session") or ""),
@@ -441,7 +446,12 @@ class HubBridge:
             return
         plain_frame: bytes | None = None
         for wid in targets:
-            if shown and (target_wid is None or wid == target_wid):
+            is_shown_target = shown and (target_wid is None or wid == target_wid)
+            if not is_shown_target:
+                win = self._windows.boss.window_id_map.get(wid)
+                if win is not None and not self._hub.is_float_visible(win):
+                    continue
+            if is_shown_target:
                 self._write_to_hub_window(
                     wid,
                     encode_hub_snapshot_dcs(
@@ -549,6 +559,10 @@ class HubBridge:
         except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
             log_kitty_error(f"herdr hub action {action!r} failed: {exc!r}")
             err = str(exc) or type(exc).__name__
+        if req_id is None:
+            if err is not None:
+                self._windows.boss.show_error(f"herdr-core ({action})", err)
+            return
         self._reply_hub_action(hub_wid, req_id, err)
 
     def schedule_hub_push(self) -> None:

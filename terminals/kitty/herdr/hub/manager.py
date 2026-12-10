@@ -188,7 +188,6 @@ class HubWindowManager:
         return self._group_is_visible(self._float_group_readonly(win))
 
     def is_any_hub_visible(self) -> bool:
-        # Read-only check safe to call from the herdr-events background thread.
         for tm in list(self.boss.all_tab_managers):
             for grp in list(tm.os_window_floats):
                 if self._group_is_visible(grp) and any(
@@ -255,7 +254,6 @@ class HubWindowManager:
                 f"--float-spec={_FLOAT_SPEC}",
                 f"--var={USER_VAR_HC_HUB}=1",
                 f"--cwd={HOME}",
-                "--allow-remote-control",
             ]
         )
         win = launch_mod.launch(

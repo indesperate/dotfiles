@@ -336,18 +336,6 @@ def iter_tm_windows(tm: Any) -> Iterator[Any]:
         yield from tab
 
 
-def encode_kitty_cmd(name: str, payload: dict[str, Any]) -> bytes:
-    version = [int(x) for x in importlib.import_module("kitty.constants").version]
-    return encode_hub_dcs(
-        {
-            "cmd": name,
-            "version": version,
-            "no_response": True,
-            "payload": payload,
-        }
-    )
-
-
 def encode_hub_dcs(msg: dict[str, Any]) -> bytes:
     body = (
         "@kitty-cmd" + json.dumps(msg, separators=(",", ":"), ensure_ascii=True)

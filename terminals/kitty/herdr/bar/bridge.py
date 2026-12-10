@@ -126,6 +126,7 @@ class BarBridge:
         self._toggle_hub = toggle_hub
         self._is_shutting_down = is_shutting_down
         self._ready_wids: set[int] = set()
+        self._last_sent: dict[int, bytes] = {}
         self._global_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._debounce_timer: int | None = None
         self._pending_os_wids: set[int] = set()
@@ -136,6 +137,7 @@ class BarBridge:
 
     def discard_ready_wid(self, wid: int) -> None:
         self._ready_wids.discard(wid)
+        self._last_sent.pop(wid, None)
 
     def on_snapshot_counts(self, counts: tuple[int, int, int, int]) -> None:
         changed = counts != self._global_counts
@@ -195,7 +197,11 @@ class BarBridge:
         bar_wid = int(bar_win.id)
         if bar_wid not in self._ready_wids:
             return
-        self._write_to_bar(bar_wid, encode_bar_state_dcs(self.build_payload_for_tm(tm)))
+        frame = encode_bar_state_dcs(self.build_payload_for_tm(tm))
+        if self._last_sent.get(bar_wid) == frame:
+            return
+        if self._write_to_bar(bar_wid, frame):
+            self._last_sent[bar_wid] = frame
 
     def push_all(self) -> None:
         if self._is_shutting_down():
@@ -234,6 +240,7 @@ class BarBridge:
         bar_wid = int(bar_win.id)
         self._hub.note_bar_ready(int(bar_win.os_window_id))
         self._ready_wids.add(bar_wid)
+        self._last_sent.pop(bar_wid, None)
         if (tm := self._windows.window_tm(bar_win)) is not None:
             self.push_for_tm(tm)
 
@@ -327,3 +334,4 @@ class BarBridge:
         self._pending_os_wids.clear()
         self._pending_all = False
         self._ready_wids.clear()
+        self._last_sent.clear()
