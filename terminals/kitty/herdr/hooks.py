@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from .common import (
     LABEL_KITTY_SESSION,
     RECOVERABLE_ERRORS,
+    USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_ID,
     USER_VAR_HC_PEEK,
@@ -55,6 +56,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
         ctx.user_vars.get(USER_VAR_HC_ID)
         or ctx.user_vars.get(USER_VAR_HC_HUB)
         or ctx.user_vars.get(USER_VAR_HC_PEEK)
+        or ctx.user_vars.get(USER_VAR_HC_BAR)
     ):
         return None
     if ctx.argv and os.path.basename(ctx.argv[0]) in _SKIP_LAUNCH_BINS:

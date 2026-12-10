@@ -12,6 +12,8 @@ from ..common import (
     HUB_WIDTH_PCT,
     PEEK_HEIGHT_PCT,
     PEEK_WIDTH_PCT,
+    RECOVERABLE_ERRORS,
+    USER_VAR_HC_BAR,
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
     addr_machine,
@@ -29,6 +31,7 @@ _FLOAT_SPEC = (
     "border-style=none border-radius=8pt "
     "shadow=24px shadow-color=#000000@0.6 shadow-offset=0,8 modal=no"
 )
+_BAR_DOCK_SPEC = "edge=top size=1 focusable=no"
 _PEEK_BORDER_COLORS: dict[str, str] = {
     "blocked": "#f9e2af",
     "error": "#f38ba8",
@@ -51,7 +54,7 @@ def _peek_float_spec(state: str = "") -> str:
 
 
 class HubWindowManager:
-    """Manages native Kitty float-os-window Hub and live Peek popups."""
+    """Manages native Kitty float-os-window Hub, live Peek popups, and top dock bars."""
 
     def __init__(
         self, boss: Any, *, on_hidden: Callable[[Any], None] | None = None
@@ -59,14 +62,21 @@ class HubWindowManager:
         self.boss = boss
         self._on_hidden = on_hidden
         self._os_window_views: dict[int, str] = {}
-        self._status_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "status.py"
-        )
+        self._launching_bar_os_wids: set[int] = set()
+        hub_dir = os.path.dirname(os.path.abspath(__file__))
+        self._status_path = os.path.join(hub_dir, "status.py")
+        self._bar_path = os.path.join(os.path.dirname(hub_dir), "bar", "app.py")
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
             return
         for grp in list(tm.os_window_floats):
+            yield from grp
+
+    def _iter_tm_docks(self, tm: Any) -> Iterator[Any]:
+        if tm is None:
+            return
+        for grp in list(getattr(tm, "os_window_docks", ())):
             yield from grp
 
     def is_hub_window(self, window: Any) -> bool:
@@ -75,14 +85,74 @@ class HubWindowManager:
     def is_peek_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_PEEK))
 
+    def is_bar_window(self, window: Any) -> bool:
+        return window is not None and bool(window.user_vars.get(USER_VAR_HC_BAR))
+
     def is_float_window(self, window: Any) -> bool:
-        return self.is_hub_window(window) or self.is_peek_window(window)
+        return (
+            self.is_hub_window(window)
+            or self.is_peek_window(window)
+            or self.is_bar_window(window)
+        )
 
     def find_float_in_tm(self, tm: Any) -> Any:
         return next(
             (w for w in self._iter_tm_floats(tm) if self.is_hub_window(w)),
             None,
         )
+
+    def find_bar_in_tm(self, tm: Any) -> Any:
+        return next(
+            (w for w in self._iter_tm_docks(tm) if self.is_bar_window(w)),
+            None,
+        )
+
+    def note_bar_ready(self, os_wid: int) -> None:
+        self._launching_bar_os_wids.discard(os_wid)
+
+    def note_bar_closed(self, os_wid: int) -> None:
+        self._launching_bar_os_wids.discard(os_wid)
+
+    def ensure_bar_in_tm(self, tm: Any) -> Any:
+        if tm is None:
+            return None
+        if (existing := self.find_bar_in_tm(tm)) is not None:
+            return existing
+        os_wid = int(tm.os_window_id)
+        if os_wid in self._launching_bar_os_wids:
+            return None
+        target_tab = tm.active_tab or (tm.tabs[0] if tm.tabs else None)
+        if target_tab is None:
+            return None
+        self._launching_bar_os_wids.add(os_wid)
+        try:
+            launch_mod = importlib.import_module("kitty.launch")
+            kitty_exe = importlib.import_module("kitty.constants").kitty_exe()
+            opts, _ = launch_mod.parse_launch_args(
+                [
+                    "--type=os-window-dock",
+                    f"--dock-spec={_BAR_DOCK_SPEC}",
+                    "--keep-focus",
+                    "--spacing=padding=0",
+                    "--spacing=margin=0",
+                    f"--var={USER_VAR_HC_BAR}=1",
+                    f"--cwd={HOME}",
+                ]
+            )
+            win = launch_mod.launch(
+                self.boss,
+                opts,
+                [kitty_exe, "+kitten", self._bar_path],
+                target_tab=target_tab,
+                force_target_tab=True,
+                use_launch_wrapper=False,
+            )
+        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit):
+            self._launching_bar_os_wids.discard(os_wid)
+            return None
+        if win is None:
+            self._launching_bar_os_wids.discard(os_wid)
+        return win
 
     def _float_group_readonly(self, win: Any) -> Any:
         if win is None:

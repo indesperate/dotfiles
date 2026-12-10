@@ -29,6 +29,7 @@ _DEFAULT_HISTORY_LINES = 2000
 USER_VAR_HC_ACTION = "hc_act"
 USER_VAR_HC_HUB = "hc_hub"
 USER_VAR_HC_PEEK = "hc_peek"
+USER_VAR_HC_BAR = "hc_bar"
 USER_VAR_HC_ID = "hc_id"
 USER_VAR_HC_SESSION = "hc_session"
 LABEL_KITTY_SESSION = "kitty_session"
@@ -666,6 +667,10 @@ def encode_hub_reply_dcs(
     if machine:
         payload["machine"] = machine
     return encode_hub_dcs(payload)
+
+
+def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
+    return encode_hub_dcs({"herdr": "bar", **payload})
 
 
 def decode_hub_snapshot(

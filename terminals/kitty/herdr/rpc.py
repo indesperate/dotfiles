@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
+_BAR_STATUS_EVENTS = frozenset({"created", "status", "finished", "removed", "labels"})
 _MACHINE_ADD_TIMEOUT = 20.0
 _RECENT_RESTART_TTL_SECONDS = 5.0
 _BACKOFF_INITIAL_SECONDS = 0.5
@@ -350,6 +351,7 @@ class HcEventSubscriber:
         *,
         on_wake: Callable[[], None] | None = None,
         is_hub_visible: Callable[[], bool] | None = None,
+        has_live_bars: Callable[[], bool] | None = None,
         has_pending_recovery: Callable[[], bool] | None = None,
         hc_bin: str | None = None,
         env: dict[str, str] | None = None,
@@ -357,6 +359,7 @@ class HcEventSubscriber:
         self._client = client
         self._on_wake = on_wake or (lambda: None)
         self._is_hub_visible = is_hub_visible or (lambda: False)
+        self._has_live_bars = has_live_bars or (lambda: False)
         self._has_pending_recovery = has_pending_recovery or (lambda: False)
         self._hc_bin = hc_bin
         self._env = env
@@ -541,12 +544,14 @@ class HcEventSubscriber:
     ) -> bool:
         if "result" in msg and msg.get("id") == 1:
             terms = (msg.get("result") or {}).get("terminals") or []
-            dirty_hub = is_reconnect and self._is_hub_visible()
+            dirty_ui = is_reconnect and (
+                self._is_hub_visible() or self._has_live_bars()
+            )
             with self._lock:
                 should_wake = self._seed_snapshot_locked(terms, is_resync=is_reconnect)
-                if dirty_hub:
+                if dirty_ui:
                     self._hub_dirty = True
-            return should_wake or dirty_hub
+            return should_wake or dirty_ui
 
         method = msg.get("method")
         params = msg.get("params") or {}
@@ -555,7 +560,7 @@ class HcEventSubscriber:
             with self._lock:
                 should_wake = self._seed_snapshot_locked(terms, is_resync=True)
                 self._hub_dirty = True
-            return should_wake or self._is_hub_visible()
+            return should_wake or self._is_hub_visible() or self._has_live_bars()
 
         if method != "event":
             return False
@@ -625,7 +630,8 @@ class HcEventSubscriber:
                     child_addr, {LABEL_KITTY_SESSION: parent_sess}
                 )
 
-        return bell_queued or recovery_queued or self._is_hub_visible()
+        bar_wake = etype in _BAR_STATUS_EVENTS and self._has_live_bars()
+        return bell_queued or recovery_queued or self._is_hub_visible() or bar_wake
 
     def _run_loop(self) -> None:
         backoff = _BACKOFF_INITIAL_SECONDS

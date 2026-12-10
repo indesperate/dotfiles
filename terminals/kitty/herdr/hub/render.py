@@ -15,11 +15,12 @@ from ..common import (
     short_cwd,
     split_session_display,
 )
+from ..snapshot import highest_status, primary_inbox_entries, snapshot_counts
 from . import theme as T
 from .tiles import Tile, render_tabs_tiles
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Sequence
 
 SPLIT_MIN_COLS = 64
 RAIL_MIN_COLS = 76
@@ -121,44 +122,9 @@ def entry_machine(entry: StatusEntry) -> str:
     return MACHINE_LOCAL
 
 
-def _primary_inbox_entries(snapshot: StatusSnapshot) -> list[StatusEntry]:
-    seen_hc: set[str] = set()
-    progs: list[StatusEntry] = []
-    for e in snapshot.entries:
-        if e.section not in INBOX_SECTIONS:
-            continue
-        if e.hc_id:
-            if e.hc_id in seen_hc:
-                continue
-            seen_hc.add(e.hc_id)
-        elif e.section == "osc" and e.record_id:
-            continue
-        progs.append(e)
-    return progs
-
-
-_SUMMARY_RANK: dict[str, tuple[int, str]] = {
-    "error": (4, "error"),
-    "failed": (4, "error"),
-    "blocked": (3, "blocked"),
-    "working": (2, "working"),
-    "running": (2, "working"),
-    "done": (1, "done"),
-    "finished": (1, "done"),
-}
-
-
-def _highest_status(states: Iterable[str]) -> str:
-    best_rank, best_state = 0, ""
-    for st in states:
-        if (spec := _SUMMARY_RANK.get(st)) is not None and spec[0] > best_rank:
-            best_rank, best_state = spec
-    return best_state
-
-
 def build_machine_items(snapshot: StatusSnapshot) -> list[MachineItem]:
     by_machine: dict[str, list[str]] = {}
-    for e in _primary_inbox_entries(snapshot):
+    for e in primary_inbox_entries(snapshot):
         by_machine.setdefault(entry_machine(e), []).append(e.state)
     remote_states: dict[str, str] = {
         name: state for name, state in snapshot.machines if name
@@ -171,7 +137,7 @@ def build_machine_items(snapshot: StatusSnapshot) -> list[MachineItem]:
             MACHINE_LOCAL,
             "local",
             "connected",
-            _highest_status(by_machine.get(MACHINE_LOCAL, ())),
+            highest_status(by_machine.get(MACHINE_LOCAL, ())),
         ),
         *(
             MachineItem(
@@ -180,7 +146,7 @@ def build_machine_items(snapshot: StatusSnapshot) -> list[MachineItem]:
                 state,
                 ""
                 if state not in ("connected", "connecting")
-                else _highest_status(by_machine.get(name, ())),
+                else highest_status(by_machine.get(name, ())),
             )
             for name, state in remote_states.items()
         ),
@@ -195,7 +161,7 @@ def build_left_rows(
         for e in snapshot.entries
         if e.section == "session" and entry_machine(e) == machine
     ]
-    progs = [e for e in _primary_inbox_entries(snapshot) if entry_machine(e) == machine]
+    progs = [e for e in primary_inbox_entries(snapshot) if entry_machine(e) == machine]
     return [
         *(
             LeftRow(e.key, HUB_VIEW_TREE, "session", e, i + 1 if i < 9 else None)
@@ -353,23 +319,6 @@ def actions_for(
 
 
 _ANIMATED_STATES = frozenset({"working", "running", "blocked"})
-
-
-def snapshot_counts(snapshot: StatusSnapshot) -> tuple[int, int, int, int]:
-    errors = blocked = working = done = 0
-    for e in _primary_inbox_entries(snapshot):
-        if (spec := _SUMMARY_RANK.get(e.state)) is None:
-            continue
-        state = spec[1]
-        if state == "error":
-            errors += 1
-        elif state == "blocked":
-            blocked += 1
-        elif state == "working":
-            working += 1
-        elif state == "done":
-            done += 1
-    return errors, blocked, working, done
 
 
 def has_animated_entries(snapshot: StatusSnapshot) -> bool:
@@ -817,7 +766,7 @@ def _render_left_card(
             bg=bg,
             seam=seam,
         )
-        sess_st = _highest_status(st for st, cnt in e.status_counts if cnt > 0)
+        sess_st = highest_status(st for st, cnt in e.status_counts if cnt > 0)
         badge_seg = _summary_icon_seg(sess_st, bg=bg, frame=frame, ul_color=seam)
         counts = (
             [badge_seg, T.Seg(" ", "", bg, ul_color=seam)]

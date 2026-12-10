@@ -25,7 +25,7 @@ from .common import (
     term_is_restorable,
     term_session_name,
 )
-from .snapshot import build_status_snapshot
+from .snapshot import build_status_snapshot, snapshot_counts
 
 if TYPE_CHECKING:
     from .engine import HerdrEngine
@@ -142,6 +142,8 @@ class HubBridge:
             is_ready = hub_wid in self._ready_hub_wids
         if is_ready:
             self._write_to_hub_window(hub_wid, encode_hub_hidden_dcs())
+        if (tm := self._engine._window_tm(hub_win)) is not None:
+            self._engine._bar_bridge.schedule_push(tm)
 
     def focus_last_session_or_hide_hub(
         self, *, hub_window_id: int | None = None
@@ -186,6 +188,7 @@ class HubBridge:
         win, needs_shown = eng.hub.show_in_tm(target_tm, view=target_view)
         if win is not None:
             self.notify_hub_shown(win, needs_shown=needs_shown, view=target_view)
+            eng._bar_bridge.schedule_push(target_tm)
 
     def open_peek_float(
         self,
@@ -414,6 +417,7 @@ class HubBridge:
         with self._hub_state_lock:
             self._hub_last_snapshot = snapshot
             targets = list(self._ready_hub_wids)
+        self._engine._bar_bridge.on_snapshot_counts(snapshot_counts(snapshot))
         if not targets:
             return
         plain_frame: bytes | None = None

@@ -51,6 +51,7 @@ ICON_PLUS, ICON_EDIT, ICON_TRASH, ICON_REFRESH = (
     "\uf021 ",
 )
 ICON_SPLIT_R, ICON_SPLIT_D, ICON_CLOSE = "\ueb56 ", "\ueb57 ", "\uf00d "
+ICON_HUB, ICON_ZOOM = "\uf0c9 ", "\U000f004c "
 
 _CMD_WRAPPERS = frozenset(
     {"env", "sudo", "doas", "time", "nice", "nohup", "exec", "command"}

@@ -5,6 +5,7 @@ from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from .common import (
+    INBOX_SECTIONS,
     SHELL_BIN_NAMES,
     SessionKey,
     StatusEntry,
@@ -22,7 +23,7 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 _OSC_URGENCY = {"blocked": 4, "error": 3, "done": 2, "working": 1, "idle": 0}
 _OSC_STATE_ORDER = ("blocked", "error", "done", "working", "idle")
@@ -387,3 +388,55 @@ def build_status_snapshot(
         machines=machines,
         error=error,
     )
+
+
+_SUMMARY_RANK: dict[str, tuple[int, str]] = {
+    "error": (4, "error"),
+    "failed": (4, "error"),
+    "blocked": (3, "blocked"),
+    "working": (2, "working"),
+    "running": (2, "working"),
+    "done": (1, "done"),
+    "finished": (1, "done"),
+}
+
+
+def primary_inbox_entries(snapshot: StatusSnapshot) -> list[StatusEntry]:
+    seen_hc: set[str] = set()
+    progs: list[StatusEntry] = []
+    for e in snapshot.entries:
+        if e.section not in INBOX_SECTIONS:
+            continue
+        if e.hc_id:
+            if e.hc_id in seen_hc:
+                continue
+            seen_hc.add(e.hc_id)
+        elif e.section == "osc" and e.record_id:
+            continue
+        progs.append(e)
+    return progs
+
+
+def highest_status(states: Iterable[str]) -> str:
+    best_rank, best_state = 0, ""
+    for st in states:
+        if (spec := _SUMMARY_RANK.get(st)) is not None and spec[0] > best_rank:
+            best_rank, best_state = spec
+    return best_state
+
+
+def snapshot_counts(snapshot: StatusSnapshot) -> tuple[int, int, int, int]:
+    errors = blocked = working = done = 0
+    for e in primary_inbox_entries(snapshot):
+        if (spec := _SUMMARY_RANK.get(e.state)) is None:
+            continue
+        state = spec[1]
+        if state == "error":
+            errors += 1
+        elif state == "blocked":
+            blocked += 1
+        elif state == "working":
+            working += 1
+        elif state == "done":
+            done += 1
+    return errors, blocked, working, done
