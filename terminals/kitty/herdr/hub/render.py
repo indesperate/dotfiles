@@ -1,378 +1,30 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING
 
-from ..common import (
-    HUB_VIEW_INBOX,
-    HUB_VIEW_TREE,
-    INBOX_SECTIONS,
-    StatusEntry,
-    StatusSnapshot,
-    TabInfo,
-    addr_machine,
-    short_cwd,
-    split_session_display,
-)
-from ..snapshot import highest_status, primary_inbox_entries, snapshot_counts
+from ..common import HUB_VIEW_INBOX, HUB_VIEW_TREE, split_session_display
+from ..snapshot import highest_status, snapshot_counts
 from . import theme as T
-from .tiles import Tile, render_tabs_tiles
+from .model import (
+    MACHINE_LOCAL,
+    RAIL_MIN_COLS,
+    SPLIT_MIN_COLS,
+    FocusCol,
+    FrameColors,
+    HitMap,
+    LeftRow,
+    MachineItem,
+    Mode,
+    RenderedFrame,
+    ViewState,
+    build_machine_items,
+    frame_colors,
+    host_visual,
+)
+from .panels import render_bottom_bar, render_right_details
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-SPLIT_MIN_COLS = 64
-RAIL_MIN_COLS = 76
-MACHINE_LOCAL = ""
-
-
-class Mode(StrEnum):
-    NORMAL = "normal"
-    PROMPT = "prompt"
-    CONFIRM_RM = "confirm_rm"
-
-
-class MachineItem(NamedTuple):
-    key: str  # "" = local, else remote machine name
-    label: str
-    state: str  # "connected" | "connecting" | "unreachable" | ...
-    status: str = ""  # "error" | "blocked" | "working" | "done" | ""
-
-
-class LeftRow(NamedTuple):
-    key: str
-    pane: str  # HUB_VIEW_TREE | HUB_VIEW_INBOX
-    kind: str  # "session" | "osc" | "task"
-    entry: StatusEntry
-    digit: int | None
-
-
-@dataclass
-class PromptState:
-    kind: Literal["new", "rename", "add_machine", "rename_machine"]
-    machine: str | None
-    session_key: str = ""
-    error: str = ""
-
-
-@dataclass
-class ConfirmState:
-    label: str
-    target_name: str
-    payload: dict[str, Any]
-    ok_note: str
-
-
-@dataclass
-class ViewState:
-    snapshot: StatusSnapshot
-    rows: Sequence[LeftRow]
-    selected_key: str
-    focused_pane: str
-    detail_focus: bool
-    detail_sel_idx: int
-    hover_left: str = ""
-    hover_detail: str = ""
-    hover_btn: str = ""
-    tree_scroll: int = 0
-    agent_scroll: int = 0
-    mode: Mode = Mode.NORMAL
-    prompt: PromptState | None = None
-    prompt_before: str = ""
-    prompt_after: str = ""
-    confirm: ConfirmState | None = None
-    status_note: str = ""
-    frame: int = 0
-    active_machine: str = MACHINE_LOCAL
-    rail_focus: bool = False
-    hover_rail: str | None = None
-    rail_scroll: int = 0
-
-
-@dataclass
-class HitMap:
-    top_tabs: list[tuple[int, int, int, str]] = field(default_factory=list)
-    rail_rows: dict[int, str] = field(default_factory=dict)
-    left_rows: dict[int, int] = field(default_factory=dict)
-    session_chip: tuple[int, int, int, str] | None = None
-    tiles: list[Tile] = field(default_factory=list)
-    buttons: list[tuple[int, int, int, str]] = field(default_factory=list)
-    rail_x0: int = 0
-    rail_x1: int = 0
-    left_x0: int = 1
-    left_x1: int = 1
-
-
-@dataclass
-class RenderedFrame:
-    lines: list[str]
-    hit_map: HitMap
-    tree_scroll: int
-    agent_scroll: int
-    cursor_xy: tuple[int, int] | None = None
-    rail_scroll: int = 0
-
-
-def entry_machine(entry: StatusEntry) -> str:
-    if entry.session:
-        return split_session_display(entry.session)[0] or MACHINE_LOCAL
-    if entry.hc_id:
-        return addr_machine(entry.hc_id) or MACHINE_LOCAL
-    return MACHINE_LOCAL
-
-
-def build_machine_items(snapshot: StatusSnapshot) -> list[MachineItem]:
-    by_machine: dict[str, list[str]] = {}
-    for e in primary_inbox_entries(snapshot):
-        by_machine.setdefault(entry_machine(e), []).append(e.state)
-    remote_states: dict[str, str] = {
-        name: state for name, state in snapshot.machines if name
-    }
-    for e in snapshot.entries:
-        if (m := entry_machine(e)) and m not in remote_states:
-            remote_states[m] = "connected"
-    return [
-        MachineItem(
-            MACHINE_LOCAL,
-            "local",
-            "connected",
-            highest_status(by_machine.get(MACHINE_LOCAL, ())),
-        ),
-        *(
-            MachineItem(
-                name,
-                name,
-                state,
-                ""
-                if state not in ("connected", "connecting")
-                else highest_status(by_machine.get(name, ())),
-            )
-            for name, state in remote_states.items()
-        ),
-    ]
-
-
-def build_left_rows(
-    snapshot: StatusSnapshot, *, machine: str = MACHINE_LOCAL
-) -> list[LeftRow]:
-    sess = [
-        e
-        for e in snapshot.entries
-        if e.section == "session" and entry_machine(e) == machine
-    ]
-    progs = [e for e in primary_inbox_entries(snapshot) if entry_machine(e) == machine]
-    return [
-        *(
-            LeftRow(e.key, HUB_VIEW_TREE, "session", e, i + 1 if i < 9 else None)
-            for i, e in enumerate(sess)
-        ),
-        *(
-            LeftRow(e.key, HUB_VIEW_INBOX, e.section, e, i + 1 if i < 9 else None)
-            for i, e in enumerate(progs)
-        ),
-    ]
-
-
-def find_session_entry(
-    row: LeftRow | None, snapshot: StatusSnapshot
-) -> StatusEntry | None:
-    if row is None:
-        return None
-    if row.kind == "session":
-        return row.entry
-    return next(
-        (
-            e
-            for e in snapshot.entries
-            if e.section == "session" and e.session == row.entry.session
-        ),
-        None,
-    )
-
-
-def sub_agents_for(entry: StatusEntry, snapshot: StatusSnapshot) -> list[StatusEntry]:
-    if entry.section != "osc" or not entry.hc_id:
-        return []
-    subs = [
-        e
-        for e in snapshot.entries
-        if e.section == "osc" and e.hc_id == entry.hc_id and e.key != entry.key
-    ]
-    if (
-        len(subs) == 1
-        and not entry.record_id
-        and "/" not in subs[0].record_id
-        and (subs[0].state, subs[0].kind, subs[0].progress, subs[0].title, subs[0].msg)
-        == (entry.state, entry.kind, entry.progress, entry.title, entry.msg)
-    ):
-        return []
-    return subs
-
-
-def tabs_and_panes_for_row(
-    row: LeftRow | None, snapshot: StatusSnapshot
-) -> tuple[list[TabInfo], dict[str, StatusEntry]]:
-    if row is None:
-        return [], {}
-    sname = row.entry.session
-    panes = list(snapshot.session_panes.get(sname) or ())
-    panes_by_hc = {p.hc_id: p for p in panes if p.hc_id}
-    raw_tabs = list(snapshot.session_tabs.get(sname) or ())
-
-    if row.kind == "session":
-        if not raw_tabs and panes_by_hc:
-            ids = tuple(panes_by_hc)
-            raw_tabs = [
-                TabInfo(
-                    panes[0].tab_title or "main",
-                    panes=ids,
-                    active_hc_id=ids[0],
-                )
-            ]
-        return raw_tabs, panes_by_hc
-
-    hc_id = row.entry.hc_id
-    if not hc_id:
-        return [], panes_by_hc
-    if hc_id not in panes_by_hc:
-        e = row.entry
-        panes_by_hc[hc_id] = StatusEntry(
-            f"pane:{hc_id}",
-            "pane",
-            e.state,
-            "task" if row.kind == "task" else "terminal",
-            app=e.app,
-            title=e.title or e.app or hc_id,
-            session=sname,
-            tab_title=e.tab_title,
-            cwd=e.cwd,
-            window_id=e.window_id,
-            hc_id=hc_id,
-            exit_code=e.exit_code,
-        )
-    matching = [tab for tab in raw_tabs if hc_id in tab.panes]
-    if not matching:
-        matching = [
-            TabInfo(
-                row.entry.tab_title or "main",
-                panes=(hc_id,),
-                active_hc_id=hc_id,
-                splits=hc_id,
-            )
-        ]
-    return matching, panes_by_hc
-
-
-def actions_for(
-    row: LeftRow | None,
-    *,
-    detail_focus: bool,
-    snapshot: StatusSnapshot,
-    rail_focus: bool = False,
-    active_machine: str = MACHINE_LOCAL,
-) -> list[T.ActionBtn]:
-    if rail_focus:
-        btns = [T.ActionBtn("a", T.ICON_PLUS, "add", T.GREEN, True)]
-        if active_machine != MACHINE_LOCAL:
-            btns.extend(
-                [
-                    T.ActionBtn("r", T.ICON_EDIT, "rename", T.MAUVE),
-                    T.ActionBtn("x", T.ICON_TRASH, "delete", T.RED),
-                ]
-            )
-        return btns
-    if row is None:
-        return [T.ActionBtn("a", T.ICON_PLUS, "new", T.GREEN, True)]
-    if detail_focus:
-        sess = find_session_entry(row, snapshot)
-        is_open = sess is not None and sess.state == "open"
-        splits = (
-            [
-                T.ActionBtn("|", T.ICON_SPLIT_R, "right", T.GREEN),
-                T.ActionBtn("-", T.ICON_SPLIT_D, "down", T.MAUVE),
-            ]
-            if is_open
-            else []
-        )
-        peek = [T.ActionBtn("p", T.ICON_TERM, "peek", T.CYAN, True)]
-        if row.kind != "session":
-            return [*splits, *peek]
-        return [
-            T.ActionBtn("t", T.ICON_TAB, "tab", T.CYAN),
-            *splits,
-            T.ActionBtn("x", T.ICON_TRASH, "pane", T.RED),
-            T.ActionBtn("X", T.ICON_TAB, "tab", T.RED),
-            *peek,
-        ]
-    if row.kind == "session":
-        return [
-            T.ActionBtn("a", T.ICON_PLUS, "new", T.GREEN, True),
-            T.ActionBtn("r", T.ICON_EDIT, "rename", T.MAUVE),
-            T.ActionBtn("x", T.ICON_TRASH, "delete", T.RED),
-        ]
-    btns = [T.ActionBtn("p", T.ICON_TERM, "peek", T.CYAN, True)]
-    if row.kind == "task" and row.entry.state != "running":
-        btns.append(T.ActionBtn("r", T.ICON_REFRESH, "rerun", T.GREEN))
-    btns.append(T.ActionBtn("x", T.ICON_TRASH, "delete", T.RED))
-    return btns
-
-
-_ANIMATED_STATES = frozenset({"working", "running", "blocked"})
-
-
-def has_animated_entries(snapshot: StatusSnapshot) -> bool:
-    if any(state == "connecting" for _, state in snapshot.machines):
-        return True
-    if any(
-        e.state in _ANIMATED_STATES
-        for e in snapshot.entries
-        if e.section in INBOX_SECTIONS
-    ):
-        return True
-    return any(
-        p.state in _ANIMATED_STATES
-        for panes in snapshot.session_panes.values()
-        for p in panes
-    )
-
-
-class _FrameColors(NamedTuple):
-    outer_l: str
-    sep_r: str
-    sep_v: str
-    outer_r: str
-    h_rail: str
-    h_mid: str
-    h_right: str
-    f_rail: bool
-    f_mid: bool
-
-
-def _frame_colors(
-    active_col: str, *, show_rail: bool, show_right: bool, in_normal: bool
-) -> _FrameColors:
-    f_rail = in_normal and show_rail and active_col == "rail"
-    f_mid = in_normal and active_col == "middle"
-    f_right = in_normal and show_right and active_col == "right"
-    fc, bc = T.CYAN, T.BORDER
-    return _FrameColors(
-        outer_l=fc if (f_rail if show_rail else f_mid) else bc,
-        sep_r=fc if (f_rail or f_mid) else bc,
-        sep_v=fc if (f_mid or f_right) else bc,
-        outer_r=fc if (f_right if show_right else f_mid) else bc,
-        h_rail=fc if f_rail else bc,
-        h_mid=fc if f_mid else bc,
-        h_right=fc if f_right else bc,
-        f_rail=f_rail,
-        f_mid=f_mid,
-    )
-
-
-def _host_visual(is_local: bool, *, offline: bool = False) -> tuple[str, str]:
-    icon = T.ICON_LOCAL if is_local else (T.ICON_OFFLINE if offline else T.ICON_REMOTE)
-    color = T.RED if offline else (T.CYAN if is_local else T.MAUVE)
-    return icon, color
 
 
 def _global_status_segs(
@@ -402,7 +54,7 @@ def _global_status_segs(
 
 def _machine_badge_segs(m: MachineItem, max_lbl: int) -> list[T.Seg]:
     offline = m.state not in ("connected", "connecting")
-    m_icon, m_col = _host_visual(m.key == MACHINE_LOCAL, offline=offline)
+    m_icon, m_col = host_visual(m.key == MACHINE_LOCAL, offline=offline)
     return [
         T.Seg(m_icon, m_col),
         T.Seg(
@@ -426,12 +78,12 @@ def _top_border(
     rail_w: int = 0,
     left_w: int = 0,
     right_w: int = 0,
-    fc: _FrameColors | None = None,
+    fc: FrameColors | None = None,
     machine_badge: MachineItem | None = None,
 ) -> str:
     if fc is None:
-        fc = _frame_colors(
-            "middle",
+        fc = frame_colors(
+            FocusCol.MIDDLE,
             show_rail=rail_w > 0,
             show_right=right_w > 0,
             in_normal=False,
@@ -656,7 +308,7 @@ def _render_machine_card(
     card_h: int,
 ) -> list[str]:
     offline = m.state not in ("connected", "connecting")
-    icon, icon_col = _host_visual(m.key == MACHINE_LOCAL, offline=offline)
+    icon, icon_col = host_visual(m.key == MACHINE_LOCAL, offline=offline)
     bg = T.surface_bg(
         is_sel=is_sel,
         col_focused=rail_focus,
@@ -714,6 +366,7 @@ def _render_machine_rail(
     card_h, vis_cap = _card_layout(height, allow_half=height >= 4)
     r_scr = _clamp_scroll(sel_idx, st.rail_scroll, len(machines), vis_cap)
     blank = " " * width
+    rail_focus = st.focus_col == FocusCol.RAIL
     lines: list[str] = []
     for pos, m in enumerate(machines[r_scr : r_scr + vis_cap]):
         idx = r_scr + pos
@@ -725,7 +378,7 @@ def _render_machine_rail(
             width,
             is_sel=is_sel,
             is_hov=m.key == st.hover_rail and not is_sel,
-            rail_focus=st.rail_focus,
+            rail_focus=rail_focus,
             frame=st.frame,
             card_h=card_h,
         ):
@@ -867,7 +520,7 @@ def _render_left_pane(
     t_scr = _clamp_scroll(sel_s, st.tree_scroll, len(sess_pairs), s_vis)
     a_scr = _clamp_scroll(sel_p, st.agent_scroll, len(prog_pairs), p_vis)
     in_tree = st.focused_pane == HUB_VIEW_TREE
-    left_active = not st.detail_focus and not st.rail_focus
+    left_active = st.focus_col == FocusCol.MIDDLE
     blank = " " * width
     lines: list[str] = []
 
@@ -951,472 +604,6 @@ def _render_left_pane(
     return lines[:height], t_scr, a_scr
 
 
-def _wrap_text(text: str, max_w: int) -> list[str]:
-    clean = T.ensure_pua_spacing(" ".join(text.split()))
-    if not clean or max_w <= 0:
-        return []
-    if T.wcswidth(clean) <= max_w:
-        return [clean]
-    words, cur = clean.split(" "), ""
-    for i, w in enumerate(words):
-        cand = f"{cur} {w}" if cur else w
-        if T.wcswidth(cand) <= max_w:
-            cur = cand
-            continue
-        if cur:
-            return [cur, T.truncate(" ".join(words[i:]), max_w)]
-        rest = " ".join(words[i + 1 :])
-        return (
-            [T.truncate(w, max_w), T.truncate(rest, max_w)]
-            if rest
-            else [T.truncate(w, max_w)]
-        )
-    return [cur] if cur else []
-
-
-def _render_right_details(
-    row: LeftRow | None,
-    st: ViewState,
-    width: int,
-    height: int,
-    x_offset: int,
-    hit_map: HitMap,
-) -> list[str]:
-    blank = " " * width
-    if row is None:
-        msg = [
-            T.Seg("Press ", T.OV0),
-            T.Seg("a", T.TEXT, bold=True),
-            T.Seg(" or click ", T.OV0),
-            T.Seg("new", T.GREEN, bold=True),
-            T.Seg(" below to create a session", T.OV0),
-        ]
-        lines = [blank] * height
-        lines[height // 2] = T.fit_segs(
-            [T.Seg(" " * max(0, (width - T.segs_width(msg)) // 2)), *msg], width
-        )
-        return lines
-
-    e, is_sess = row.entry, row.kind == "session"
-    sess_entry = find_session_entry(row, st.snapshot)
-    is_open = (
-        e.state == "open"
-        if is_sess
-        else (sess_entry.state == "open" if sess_entry else e.is_open)
-    )
-    machine, short = split_session_display(e.session)
-    host = machine or "local"
-    host_icon, host_col = _host_visual(machine is None)
-    inner_w = max(4, width - 2)
-
-    sess_chip = T.chip_segs(
-        "● " if is_open else "○ ",
-        T.truncate(short or "session", max(4, inner_w // 2)),
-        color=T.GREEN if is_open else T.OV1,
-        value=host,
-        value_icon=host_icon,
-        value_icon_color=host_col,
-    )
-    sw = T.segs_width(sess_chip)
-    cwd_raw = e.cwd or (sess_entry.cwd if sess_entry else "")
-    cwd_budget = inner_w - sw - 6
-    cwd_chip = (
-        T.chip_segs(
-            T.ICON_FOLDER,
-            short_cwd(cwd_raw, max_len=cwd_budget, remote=bool(machine)),
-            color=T.PEACH,
-        )
-        if cwd_raw and cwd_budget >= 3
-        else []
-    )
-    cw = T.segs_width(cwd_chip)
-    gap = max(1 if cw else 0, inner_w - cw - sw)
-    footer_line = T.fit_segs(
-        [T.Seg(" "), *cwd_chip, T.Seg(" " * gap), *sess_chip, T.Seg(" ")], width
-    )
-    if height <= 1:
-        if not is_sess and e.session:
-            sx0 = x_offset + 1 + cw + gap
-            hit_map.session_chip = (1, sx0, sx0 + sw, e.session)
-        return [footer_line]
-
-    status_lines: list[str] = []
-    if is_sess:
-        active_counts = [(s, c) for s, c in e.status_counts if s != "idle" and c > 0]
-        if active_counts:
-            pills: list[T.Seg] = [T.Seg(" ")]
-            for i, (s, c) in enumerate(active_counts):
-                if i:
-                    pills.append(T.Seg(" "))
-                g, _ = T.state_glyph(s, st.frame)
-                pills.extend(T.chip_segs(g, f"{c} {s}", color=T.state_color(s)))
-            status_lines.append(T.fit_segs(pills, width))
-    else:
-        scol = T.state_color(e.state)
-        g, _ = T.state_glyph(e.state, st.frame)
-        exit_v = (
-            f"exit {e.exit_code}"
-            if (row.kind == "task" and e.state == "failed" and e.exit_code is not None)
-            else ""
-        )
-        st_segs = [T.Seg(" "), *T.chip_segs(g, e.state, color=scol, value=exit_v)]
-        if e.kind and e.kind != "task":
-            st_segs.extend(
-                [T.Seg(" "), *T.chip_segs(T.ICON_CMD, e.kind, color=T.YELLOW)]
-            )
-        status_lines.append(T.fit_segs(st_segs, width))
-
-        if detail := (
-            e.title
-            if row.kind == "task"
-            else (e.msg or (e.title if e.title != e.app else ""))
-        ):
-            status_lines.append(blank)
-            cbg = T.blend_hex(scol, 0.11)
-            status_lines.extend(
-                T.fit_segs(
-                    [
-                        T.Seg(" "),
-                        T.Seg("▎", scol, cbg),
-                        T.Seg(f" {wl}", T.TEXT, cbg, bold=e.state == "blocked"),
-                    ],
-                    width - 1,
-                    fill_bg=cbg,
-                )
-                + " "
-                for wl in _wrap_text(detail, max(8, inner_w - 4))
-            )
-
-        if e.progress is not None and e.state in ("working", "blocked"):
-            status_lines.append(blank)
-            pct = T.chip_segs(g, f"{e.progress}%", color=scol)
-            bw = max(8, min(28, inner_w - T.segs_width(pct) - 2))
-            filled = max(0, min(bw, round((e.progress / 100.0) * bw)))
-            status_lines.append(
-                T.fit_segs(
-                    [
-                        T.Seg(" "),
-                        T.Seg("━" * filled, scol),
-                        T.Seg("━" * (bw - filled), T.SURFACE1),
-                        T.Seg(" "),
-                        *pct,
-                    ],
-                    width,
-                )
-            )
-
-        if subs := sub_agents_for(e, st.snapshot):
-            status_lines.append(blank)
-            shown = subs[:4]
-            for i, sub in enumerate(shown):
-                sg, _ = T.state_glyph(sub.state, st.frame)
-                raw_label = (
-                    sub.title or sub.record_id.rsplit("/", 1)[-1] or sub.app or "sub"
-                )
-                pct_v = (
-                    f"{sub.progress}%"
-                    if sub.progress is not None and sub.state in ("working", "blocked")
-                    else ""
-                )
-                pct_reserve = len(pct_v) + 2 if pct_v else 0
-                max_label = max(
-                    8,
-                    (min(24, inner_w - 16) if sub.msg else inner_w - 7) - pct_reserve,
-                )
-                chip = T.chip_segs(
-                    sg,
-                    T.truncate(raw_label, max_label),
-                    color=T.state_color(sub.state),
-                    value=pct_v,
-                )
-                mb = max(0, inner_w - 4 - T.segs_width(chip))
-                segs = [
-                    T.Seg(" "),
-                    T.Seg("╰ " if i == len(shown) - 1 else "├ ", T.SURFACE2),
-                    *chip,
-                ]
-                if sub.msg and mb >= 3:
-                    segs.append(T.Seg(f" {T.truncate(sub.msg, mb)}", T.SUB0))
-                status_lines.append(T.fit_segs(segs, width))
-
-    tabs, panes_by_hc = tabs_and_panes_for_row(row, st.snapshot)
-    focus_idx = st.detail_sel_idx if st.detail_focus else -1
-    divider = T.style("─" * width, fg=T.DIVIDER)
-    footer_block = [divider, footer_line]
-
-    tiles_min = 2 if (tabs and height >= 5) else 0
-    want_status = (1 + len(status_lines)) if status_lines else 0
-    tiles_avail = max(
-        0,
-        min(
-            height - len(footer_block),
-            max(tiles_min, height - len(footer_block) - want_status),
-        ),
-    )
-    t_lines, tiles = render_tabs_tiles(
-        tabs,
-        panes_by_hc,
-        session=e.session,
-        width=inner_w,
-        avail_height=tiles_avail,
-        y_offset=1,
-        x_offset=x_offset + 1,
-        detail_focus=st.detail_focus,
-        focus_idx=focus_idx,
-        hover_key=st.hover_detail,
-        highlight_hc_id="" if is_sess else e.hc_id,
-        frame=st.frame,
-    )
-    hit_map.tiles = tiles
-    tile_rows = [f" {tl} " for tl in t_lines]
-
-    rem = max(0, height - len(tile_rows) - len(footer_block))
-    if status_lines and rem >= 2:
-        status_block = [divider, *status_lines[: rem - 1]]
-    elif status_lines and rem == 1:
-        status_block = status_lines[:1]
-    else:
-        status_block = []
-
-    mid_gap = max(0, height - len(tile_rows) - len(status_block) - len(footer_block))
-    lines = [*tile_rows, *status_block, *([blank] * mid_gap), *footer_block][:height]
-    if not is_sess and e.session:
-        sx0 = x_offset + 1 + cw + gap
-        hit_map.session_chip = (height, sx0, sx0 + sw, e.session)
-    return lines
-
-
-def _render_bottom_bar(
-    st: ViewState,
-    cur: LeftRow | None,
-    machines: Sequence[MachineItem],
-    inner_w: int,
-    bar_y: int,
-    rail_w: int,
-    left_w: int,
-    right_w: int,
-    fc: _FrameColors,
-    hit_map: HitMap,
-) -> tuple[str, str, tuple[int, int] | None]:
-    if st.mode == Mode.PROMPT and (pr := st.prompt) is not None:
-        if pr.kind in ("new", "rename"):
-            is_new = pr.kind == "new"
-            accent = T.GREEN if is_new else T.MAUVE
-            icon = T.ICON_PLUS if is_new else T.ICON_EDIT
-            lbl = "new" if is_new else "rename"
-            ok_lbl = "create" if is_new else "save"
-            val = pr.machine or "local"
-            val_icon, val_col = _host_visual(pr.machine is None)
-            ph = "blank = random name" if is_new else "session name"
-        elif pr.kind == "add_machine":
-            accent, icon, lbl, ok_lbl = T.GREEN, T.ICON_PLUS, "add", "add"
-            val, val_icon, val_col = "machine", T.ICON_REMOTE, T.MAUVE
-            ph = "ssh target [name] (e.g. vps or user@host)"
-        else:
-            accent, icon, lbl, ok_lbl = T.MAUVE, T.ICON_EDIT, "rename", "save"
-            val, val_icon, val_col = pr.machine or "", T.ICON_REMOTE, T.MAUVE
-            ph = "machine name"
-
-        ring = T.RED if pr.error else accent
-        bg = T.blend_hex(ring, 0.05)
-        pill = T.chip_segs(
-            icon,
-            lbl,
-            color=accent,
-            value=val,
-            value_icon=val_icon,
-            value_icon_color=val_col,
-        )
-        b_ok = T.ActionBtn("↵", T.ICON_CHECK, ok_lbl, accent, True)
-        b_no = T.ActionBtn("esc", T.ICON_CLOSE, "cancel", T.OV1)
-        left = [T.Seg(" ", "", bg), *pill, T.Seg(" ", "", bg)]
-        ok_s, no_s = (
-            T.button_segs(b_ok, hovered=st.hover_btn == "↵"),
-            T.button_segs(b_no, hovered=st.hover_btn == "esc"),
-        )
-        if T.segs_width(left) + 13 + T.segs_width(ok_s) + T.segs_width(no_s) > inner_w:
-            ok_s = T.button_segs(b_ok, hovered=st.hover_btn == "↵", compact=True)
-            no_s = T.button_segs(b_no, hovered=st.hover_btn == "esc", compact=True)
-        ok_w, no_w = T.segs_width(ok_s), T.segs_width(no_s)
-        field_w = max(4, inner_w - T.segs_width(left) - (3 + ok_w + no_w))
-
-        err_s: list[T.Seg] = []
-        if pr.error and field_w >= 12:
-            err_max = max(4, min(field_w - 8, field_w // 2))
-            err_s = [
-                T.Seg(" ", "", T.TILE_BG),
-                T.Seg(T.ICON_ERR, T.RED, T.TILE_BG),
-                T.Seg(
-                    f" {T.truncate(pr.error, err_max)} ",
-                    T.RED,
-                    T.TILE_BG,
-                    bold=True,
-                ),
-            ]
-        tb = max(1, field_w - 2 - T.segs_width(err_s))
-        full = st.prompt_before + st.prompt_after
-        field = [T.Seg(" ", "", T.TILE_BG)]
-        cur_off = 0
-        if not full:
-            field.append(T.Seg(T.truncate(ph, tb), T.OV0, T.TILE_BG))
-        else:
-            scroll = max(0, T.wcswidth(st.prompt_before) - max(1, tb - 1))
-            vis, acc = "", 0
-            for idx, ch in enumerate(full):
-                cw = T.wcswidth(ch)
-                if acc + cw <= scroll:
-                    acc += cw
-                    continue
-                if T.wcswidth(vis) + cw > tb:
-                    break
-                if idx < len(st.prompt_before):
-                    cur_off += cw
-                vis += ch
-            field.append(T.Seg(vis, T.TEXT, T.TILE_BG, bold=True))
-
-        pad_f = max(0, field_w - T.segs_width(field) - T.segs_width(err_s) - 1)
-        if pad_f:
-            field.append(T.Seg(" " * pad_f, "", T.TILE_BG))
-        field.extend([*err_s, T.Seg(" ", "", T.TILE_BG)])
-
-        ok_x = 1 + T.segs_width(left) + field_w + 1
-        hit_map.buttons.extend(
-            [
-                (bar_y, ok_x, ok_x + ok_w, "↵"),
-                (bar_y, ok_x + ok_w + 1, ok_x + ok_w + 1 + no_w, "esc"),
-            ]
-        )
-        cxy = (min(inner_w, 2 + T.segs_width(left) + cur_off), bar_y)
-        bar = T.fit_segs(
-            [
-                *left,
-                *field,
-                T.Seg(" ", "", bg),
-                *ok_s,
-                T.Seg(" ", "", bg),
-                *no_s,
-                T.Seg(" ", "", bg),
-            ],
-            inner_w,
-            fill_bg=bg,
-        )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(ring, 0.55)), bar, cxy
-
-    if st.mode == Mode.CONFIRM_RM and (cf := st.confirm) is not None:
-        bg = T.blend_hex(T.RED, 0.06)
-        b_y = T.ActionBtn("y", T.ICON_TRASH, "confirm", T.RED, True)
-        b_n = T.ActionBtn("n", T.ICON_CLOSE, "cancel", T.OV1)
-        ys = T.button_segs(b_y, hovered=st.hover_btn == "y")
-        ns = T.button_segs(b_n, hovered=st.hover_btn == "n")
-        if T.segs_width(ys) + T.segs_width(ns) + T.wcswidth(cf.label) + 14 > inner_w:
-            ys = T.button_segs(b_y, hovered=st.hover_btn == "y", compact=True)
-            ns = T.button_segs(b_n, hovered=st.hover_btn == "n", compact=True)
-        yw, nw = T.segs_width(ys), T.segs_width(ns)
-        rw = yw + nw + 2
-        pill = T.chip_segs(
-            T.ICON_WARN,
-            cf.label,
-            color=T.RED,
-            value=T.truncate(
-                cf.target_name, max(4, inner_w - rw - T.wcswidth(cf.label) - 10)
-            ),
-        )
-        left = [T.Seg(" ", "", bg), *pill]
-        gap = max(1, inner_w - T.segs_width(left) - rw)
-        yx = 1 + T.segs_width(left) + gap
-        hit_map.buttons.extend(
-            [(bar_y, yx, yx + yw, "y"), (bar_y, yx + yw + 1, yx + yw + 1 + nw, "n")]
-        )
-        bar = T.fit_segs(
-            [
-                *left,
-                T.Seg(" " * gap, "", bg),
-                *ys,
-                T.Seg(" ", "", bg),
-                *ns,
-                T.Seg(" ", "", bg),
-            ],
-            inner_w,
-            fill_bg=bg,
-        )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(T.RED, 0.55)), bar, None
-
-    actions = actions_for(
-        cur,
-        detail_focus=st.detail_focus,
-        snapshot=st.snapshot,
-        rail_focus=st.rail_focus,
-        active_machine=st.active_machine,
-    )
-    if st.rail_focus and machines:
-        pos_txt = (
-            f"{next((i + 1 for i, m in enumerate(machines) if m.key == st.active_machine), 1)}"
-            f"/{len(machines)}"
-        )
-    elif st.detail_focus and hit_map.tiles:
-        pos_txt = (
-            f"{min(st.detail_sel_idx + 1, len(hit_map.tiles))}/{len(hit_map.tiles)}"
-        )
-    else:
-        p_rows = [r for r in st.rows if r.pane == st.focused_pane]
-        pos_txt = (
-            f"{next((i + 1 for i, r in enumerate(p_rows) if r.key == st.selected_key), 1)}/{len(p_rows)}"
-            if p_rows
-            else ""
-        )
-    pos_s = [T.Seg(f" {pos_txt} ", T.OV0)] if pos_txt else [T.Seg(" ")]
-    pw = T.segs_width(pos_s)
-    compact = sum(T.segs_width(T.button_segs(b)) for b in actions) + max(
-        0, len(actions) - 1
-    ) > max(1, inner_w - pw - 1)
-    segs, x = [T.Seg(" ")], 2
-    for i, btn in enumerate(actions):
-        bs = T.button_segs(btn, hovered=st.hover_btn == btn.key, compact=compact)
-        bw = T.segs_width(bs)
-        if T.segs_width(segs) + (1 if i else 0) + bw > inner_w - pw:
-            break
-        if i:
-            segs.append(T.Seg(" "))
-            x += 1
-        hit_map.buttons.append((bar_y, x, x + bw, btn.key))
-        segs.extend(bs)
-        x += bw
-    bar = T.fit_segs(
-        [*segs, T.Seg(" " * max(0, inner_w - T.segs_width(segs) - pw)), *pos_s], inner_w
-    )
-    if rail_w > 0 and right_w > 0:
-        sep = T.render_segs(
-            [
-                T.Seg("├", fc.outer_l),
-                T.Seg("─" * rail_w, fc.h_rail),
-                T.Seg("┴", fc.sep_r),
-                T.Seg("─" * left_w, fc.h_mid),
-                T.Seg("┴", fc.sep_v),
-                T.Seg("─" * right_w, fc.h_right),
-                T.Seg("┤", fc.outer_r),
-            ]
-        )
-    elif right_w > 0:
-        sep = T.render_segs(
-            [
-                T.Seg("├", fc.outer_l),
-                T.Seg("─" * left_w, fc.h_mid),
-                T.Seg("┴", fc.sep_v),
-                T.Seg("─" * right_w, fc.h_right),
-                T.Seg("┤", fc.outer_r),
-            ]
-        )
-    else:
-        sep = T.render_segs(
-            [
-                T.Seg("├", fc.outer_l),
-                T.Seg("─" * inner_w, fc.h_mid),
-                T.Seg("┤", fc.outer_r),
-            ]
-        )
-    return sep, bar, None
-
-
 def _boxed_line(
     ln: str, cols: int, *, left_col: str = T.BORDER, right_col: str = T.BORDER
 ) -> str:
@@ -1456,7 +643,7 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     hit_map = HitMap()
     inner = max(1, cols - 2)
     body_h = max(1, term_rows - 4)
-    machines = build_machine_items(st.snapshot)
+    machines = st.machines or build_machine_items(st.snapshot)
     show_rail = cols >= RAIL_MIN_COLS
     active_m = next((m for m in machines if m.key == st.active_machine), machines[0])
     errors, blocked, working, done = snapshot_counts(st.snapshot)
@@ -1478,11 +665,15 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
         right_x0 = 2 + left_w
 
     active_col = (
-        "rail"
-        if (st.rail_focus and show_rail)
-        else ("right" if (st.detail_focus and right_w > 0) else "middle")
+        FocusCol.RAIL
+        if (st.focus_col == FocusCol.RAIL and show_rail)
+        else (
+            FocusCol.RIGHT
+            if (st.focus_col == FocusCol.RIGHT and right_w > 0)
+            else FocusCol.MIDDLE
+        )
     )
-    fc = _frame_colors(
+    fc = frame_colors(
         active_col,
         show_rail=show_rail,
         show_right=right_w > 0,
@@ -1513,7 +704,7 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     left_lines, t_scr, a_scr = _render_left_pane(st, left_w, body_h, hit_map)
     cur = next((r for r in st.rows if r.key == st.selected_key), None)
     if right_w > 0:
-        right_lines = _render_right_details(cur, st, right_w, body_h, right_x0, hit_map)
+        right_lines = render_right_details(cur, st, right_w, body_h, right_x0, hit_map)
         sep_v = T.style("│", fg=fc.sep_v)
         if show_rail:
             sep_r = T.style("│", fg=fc.sep_r)
@@ -1526,7 +717,7 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     else:
         body = left_lines
 
-    sep, bar, cxy = _render_bottom_bar(
+    sep, bar, cxy = render_bottom_bar(
         st,
         cur,
         machines,
