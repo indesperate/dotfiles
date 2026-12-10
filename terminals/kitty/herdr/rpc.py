@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
+_MACHINE_ADD_TIMEOUT = 20.0
 _RECENT_RESTART_TTL_SECONDS = 5.0
 _BACKOFF_INITIAL_SECONDS = 0.5
 _BACKOFF_MAX_SECONDS = 5.0
@@ -177,17 +178,16 @@ class HerdrClient:
             self._close_locked()
 
     def _read_line_locked(self, proc: subprocess.Popen[bytes], timeout: float) -> bytes:
+        if (nl := self._rx_buf.find(b"\n")) >= 0:
+            line = bytes(self._rx_buf[:nl])
+            del self._rx_buf[: nl + 1]
+            return line
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
         deadline = time.monotonic() + timeout
         with selectors.DefaultSelector() as sel:
             sel.register(fd, selectors.EVENT_READ)
             while True:
-                nl = self._rx_buf.find(b"\n")
-                if nl >= 0:
-                    line = bytes(self._rx_buf[:nl])
-                    del self._rx_buf[: nl + 1]
-                    return line
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not sel.select(remaining):
                     raise TimeoutError(f"hc connect timed out after {timeout:.1f}s")
@@ -195,6 +195,10 @@ class HerdrClient:
                 if not chunk:
                     raise EOFError("hc connect closed stdout")
                 self._rx_buf.extend(chunk)
+                if (nl := self._rx_buf.find(b"\n")) >= 0:
+                    line = bytes(self._rx_buf[:nl])
+                    del self._rx_buf[: nl + 1]
+                    return line
 
     def call(
         self,
@@ -253,15 +257,11 @@ class HerdrClient:
             with self._in_flight_lock:
                 self._in_flight -= 1
 
-    def terminal_list(self, *, include_finished: bool = False) -> dict[str, Any]:
-        return self.call("terminal.list", {"all": include_finished})
+    def terminal_list(self) -> dict[str, Any]:
+        return self.call("terminal.list", {"all": True})
 
-    def terminals_by_addr(
-        self, *, include_finished: bool = False
-    ) -> dict[str, dict[str, Any]]:
-        return listing_terms_by_addr(
-            self.terminal_list(include_finished=include_finished)
-        )
+    def terminals_by_addr(self) -> dict[str, dict[str, Any]]:
+        return listing_terms_by_addr(self.terminal_list())
 
     def terminal_get(
         self, terminal: str, *, timeout: float | None = None
@@ -299,19 +299,18 @@ class HerdrClient:
             },
         )
 
-    def terminal_kill(self, terminal: str, *, remove: bool = False) -> bool:
+    def terminal_kill(self, terminal: str) -> None:
         try:
             res = self.call("terminal.kill", {"terminal": terminal})
         except HerdrRPCError as err:
             if err.kind == "not_found":
-                return "was removed" in str(err)
-            if remove and err.kind == "finished":
+                return
+            if err.kind == "finished":
                 self.terminal_rm(terminal)
-                return True
+                return
             raise
-        if remove and (res or {}).get("state") == "finished":
+        if (res or {}).get("state") == "finished":
             self.terminal_rm(terminal)
-        return True
 
     def terminal_rm(self, terminal: str) -> None:
         try:
@@ -331,17 +330,11 @@ class HerdrClient:
             {"name": name, "value": value, "version": version, "on": on},
         )
 
-    def machine_add(
-        self,
-        target: str,
-        *,
-        name: str | None = None,
-        timeout: float = 20.0,
-    ) -> dict[str, Any]:
+    def machine_add(self, target: str, *, name: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {"target": target}
         if name:
             params["name"] = name
-        return self.call("machine.add", params, timeout=timeout)
+        return self.call("machine.add", params, timeout=_MACHINE_ADD_TIMEOUT)
 
     def machine_rename(self, machine: str, new_name: str) -> dict[str, Any]:
         return self.call("machine.rename", {"machine": machine, "new_name": new_name})
@@ -450,7 +443,12 @@ class HcEventSubscriber:
             if addr in self.lost_at or addr in self.restarted_addrs:
                 return True
             ts = self._recently_restarted.get(addr)
-            return ts is not None and now - ts <= _RECENT_RESTART_TTL_SECONDS
+            if ts is None:
+                return False
+            if now - ts <= _RECENT_RESTART_TTL_SECONDS:
+                return True
+            self._recently_restarted.pop(addr, None)
+            return False
 
     def session_for_addr(self, addr: str) -> str | None:
         with self._lock:
@@ -465,9 +463,13 @@ class HcEventSubscriber:
             self._recently_restarted.pop(addr, None)
 
     def _queue_restart_locked(self, addr: str, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        for old_addr, old_ts in list(self._recently_restarted.items()):
+            if ts - old_ts > _RECENT_RESTART_TTL_SECONDS:
+                self._recently_restarted.pop(old_addr, None)
         self.lost_at.pop(addr, None)
         self.restarted_addrs.append(addr)
-        self._recently_restarted[addr] = time.monotonic() if now is None else now
+        self._recently_restarted[addr] = ts
 
     def _record_urgent_locked(self, addr: str, data: dict[str, Any]) -> bool:
         state = term_root_state(data)

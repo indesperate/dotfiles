@@ -171,9 +171,8 @@ def _build_osc_group(
 def _resolve_term_session(
     addr: str,
     terms_by_addr: dict[str, dict[str, Any]],
-    win_by_hc_id: dict[str, dict[str, Any]],
+    open_info: dict[str, Any] | None,
 ) -> str:
-    open_info = win_by_hc_id.get(addr)
     if open_info and open_info.get("session"):
         return str(open_info["session"])
     if sess_name := term_session_name(addr, terms_by_addr):
@@ -213,7 +212,7 @@ def build_status_snapshot(
             else ""
         )
         open_info = win_by_hc_id.get(addr)
-        session = _resolve_term_session(addr, terms_by_addr, win_by_hc_id)
+        session = _resolve_term_session(addr, terms_by_addr, open_info)
 
         tab_title = str(open_info["tab_title"]) if open_info else ""
         open_wid = int(open_info["window_id"]) if open_info else None

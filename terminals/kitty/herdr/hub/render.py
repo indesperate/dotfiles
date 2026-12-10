@@ -52,13 +52,11 @@ class PromptState:
     kind: Literal["new", "rename", "add_machine", "rename_machine"]
     machine: str | None
     session_key: str = ""
-    text: str = ""
     error: str = ""
 
 
 @dataclass
 class ConfirmState:
-    kind: Literal["session", "program", "pane", "tab", "machine"]
     label: str
     target_name: str
     payload: dict[str, Any]
@@ -422,17 +420,24 @@ def _frame_colors(
     )
 
 
+def _host_visual(is_local: bool, *, offline: bool = False) -> tuple[str, str]:
+    icon = T.ICON_LOCAL if is_local else (T.ICON_OFFLINE if offline else T.ICON_REMOTE)
+    color = T.RED if offline else (T.CYAN if is_local else T.MAUVE)
+    return icon, color
+
+
 def _global_status_segs(
     errors: int, blocked: int, working: int, done: int, frame: int
 ) -> list[T.Seg]:
-    sp = f"{T.SPINNER_FRAMES[frame % len(T.SPINNER_FRAMES)]} "
     items: list[list[T.Seg]] = []
     if errors:
         items.append([T.Seg(T.ICON_ERR, T.RED), T.Seg(f" {errors}", T.SUB1)])
     if blocked:
         items.append([T.Seg(T.ICON_WARN, T.YELLOW), T.Seg(f" {blocked}", T.SUB1)])
     if working:
-        items.append([T.Seg(sp, T.CYAN), T.Seg(str(working), T.SUB1)])
+        items.append(
+            [T.Seg(T.spinner_glyph(frame), T.CYAN), T.Seg(str(working), T.SUB1)]
+        )
     if done:
         items.append([T.Seg(T.ICON_CHECK, T.GREEN), T.Seg(f" {done}", T.SUB1)])
     out: list[T.Seg] = []
@@ -447,12 +452,8 @@ def _global_status_segs(
 
 
 def _machine_badge_segs(m: MachineItem, max_lbl: int) -> list[T.Seg]:
-    is_local = m.key == MACHINE_LOCAL
     offline = m.state not in ("connected", "connecting")
-    m_icon = (
-        T.ICON_LOCAL if is_local else (T.ICON_OFFLINE if offline else T.ICON_REMOTE)
-    )
-    m_col = T.RED if offline else (T.CYAN if is_local else T.MAUVE)
+    m_icon, m_col = _host_visual(m.key == MACHINE_LOCAL, offline=offline)
     return [
         T.Seg(m_icon, m_col),
         T.Seg(
@@ -629,23 +630,6 @@ def _card_layout(cap: int, *, allow_half: bool) -> tuple[int, int]:
     return 1, max(1, cap)
 
 
-def _surface_bg(
-    *,
-    is_sel: bool,
-    col_focused: bool,
-    is_hov: bool,
-    is_active: bool = False,
-    is_offline: bool = False,
-) -> str:
-    if is_sel:
-        return T.blend_hex(T.CYAN, 0.22 if col_focused else 0.10)
-    if is_hov:
-        return T.blend_hex(T.CYAN, 0.13)
-    if is_offline:
-        return T.blend_hex(T.RED, 0.08)
-    return T.TILE_ACTIVE_BG if is_active else T.TILE_BG
-
-
 def _wrap_surface_card(
     inner_segs: Sequence[T.Seg], width: int, *, bg: str, card_h: int
 ) -> list[str]:
@@ -660,30 +644,39 @@ def _wrap_surface_card(
     return [mid]
 
 
-def _box_gutter(
-    digit: int | None,
+def _compose_card_row(
+    prefix: Sequence[T.Seg],
+    label: str,
     *,
-    is_sel: bool,
-    is_hov: bool,
-    col_focused: bool,
+    label_fg: str,
+    label_bold: bool,
+    badge: Sequence[T.Seg],
+    width: int,
     bg: str,
-    seam: str = "",
-) -> list[T.Seg]:
-    if is_sel:
-        return [
-            T.Seg(
-                " ▎ ",
-                T.CYAN if col_focused else T.SURFACE2,
-                bg,
-                bold=True,
-                ul_color=seam,
-            )
-        ]
-    if digit is not None:
-        return T.num_box_segs(
-            digit, active=col_focused, lifted=is_hov, empty_bg=bg, seam=seam
-        )
-    return [T.Seg("   ", "", bg, ul_color=seam)]
+    card_h: int,
+    seam: str,
+    min_budget: int = 1,
+) -> list[str]:
+    inner_w = max(4, width - 2)
+    bw = T.segs_width(badge)
+    budget = max(min_budget, inner_w - T.segs_width(prefix) - bw - 1)
+    left = [
+        *prefix,
+        T.Seg(
+            T.truncate(label, budget),
+            label_fg,
+            bg,
+            bold=label_bold,
+            ul_color=seam,
+        ),
+    ]
+    pad = max(0, inner_w - T.segs_width(left) - bw) if badge else 0
+    inner = [
+        *left,
+        *([T.Seg(" " * pad, "", bg, ul_color=seam)] if pad else []),
+        *badge,
+    ]
+    return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
 
 
 def _summary_icon_seg(
@@ -692,11 +685,11 @@ def _summary_icon_seg(
     if status == "error":
         return T.Seg(f" {T.ICON_BELL}", T.RED, bg, bold=True, ul_color=ul_color)
     if status == "blocked":
-        col = T.YELLOW if (frame % 12) < 9 else T.blend_hex(T.YELLOW, 0.55)
-        return T.Seg(f" {T.ICON_BELL}", col, bg, bold=True, ul_color=ul_color)
+        return T.Seg(
+            f" {T.ICON_BELL}", T.pulse_yellow(frame), bg, bold=True, ul_color=ul_color
+        )
     if status == "working":
-        sp = f"{T.SPINNER_FRAMES[frame % len(T.SPINNER_FRAMES)]} "
-        return T.Seg(f" {sp}", T.CYAN, bg, ul_color=ul_color)
+        return T.Seg(f" {T.spinner_glyph(frame)}", T.CYAN, bg, ul_color=ul_color)
     if status == "done":
         return T.Seg(f" {T.ICON_CHECK}", T.GREEN, bg, ul_color=ul_color)
     return None
@@ -713,18 +706,16 @@ def _render_machine_card(
     frame: int,
     card_h: int,
 ) -> list[str]:
-    is_local = m.key == MACHINE_LOCAL
     offline = m.state not in ("connected", "connecting")
-    icon = T.ICON_LOCAL if is_local else (T.ICON_OFFLINE if offline else T.ICON_REMOTE)
-    icon_col = T.RED if offline else (T.CYAN if is_local else T.MAUVE)
-    bg = _surface_bg(
+    icon, icon_col = _host_visual(m.key == MACHINE_LOCAL, offline=offline)
+    bg = T.surface_bg(
         is_sel=is_sel,
         col_focused=rail_focus,
         is_hov=is_hov,
         is_offline=offline,
     )
     seam = "#000000" if card_h == 1 else ""
-    gutter = _box_gutter(
+    gutter = T.box_gutter(
         digit,
         is_sel=is_sel,
         is_hov=is_hov,
@@ -733,9 +724,8 @@ def _render_machine_card(
         seam=seam,
     )
     if m.state == "connecting":
-        sp = f"{T.SPINNER_FRAMES[frame % len(T.SPINNER_FRAMES)]} "
         badge = [
-            T.Seg(f" {sp}", T.YELLOW, bg, ul_color=seam),
+            T.Seg(f" {T.spinner_glyph(frame)}", T.YELLOW, bg, ul_color=seam),
             T.Seg(" ", "", bg, ul_color=seam),
         ]
     elif not offline and (
@@ -745,32 +735,23 @@ def _render_machine_card(
     else:
         badge = []
 
-    inner_w = max(4, width - 2)
     prefix = [
         T.Seg(" ", "", bg, ul_color=seam),
         *gutter,
         T.Seg(" ", "", bg, ul_color=seam),
         T.Seg(f"{icon}{T.icon_gap(icon)}", icon_col, bg, ul_color=seam),
     ]
-    bw = T.segs_width(badge)
-    lbl = T.truncate(m.label, max(1, inner_w - T.segs_width(prefix) - bw - 1))
-    left = [
-        *prefix,
-        T.Seg(
-            lbl,
-            T.TEXT if is_sel else (T.OV1 if offline else T.SUB1),
-            bg,
-            bold=is_sel,
-            ul_color=seam,
-        ),
-    ]
-    pad = max(0, inner_w - T.segs_width(left) - bw)
-    inner = [
-        *left,
-        *([T.Seg(" " * pad, "", bg, ul_color=seam)] if pad else []),
-        *badge,
-    ]
-    return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
+    return _compose_card_row(
+        prefix,
+        m.label,
+        label_fg=T.TEXT if is_sel else (T.OV1 if offline else T.SUB1),
+        label_bold=is_sel,
+        badge=badge,
+        width=width,
+        bg=bg,
+        card_h=card_h,
+        seam=seam,
+    )
 
 
 def _render_machine_rail(
@@ -820,16 +801,15 @@ def _render_left_card(
 ) -> list[str]:
     e = row.entry
     seam = "#000000" if card_h == 1 else ""
-    inner_w = max(4, width - 2)
     if row.kind == "session":
         is_open = e.state == "open"
-        bg = _surface_bg(
+        bg = T.surface_bg(
             is_sel=is_sel,
             col_focused=left_active,
             is_hov=is_hov,
             is_active=is_open,
         )
-        gutter = _box_gutter(
+        gutter = T.box_gutter(
             row.digit,
             is_sel=is_sel,
             is_hov=is_hov,
@@ -844,7 +824,6 @@ def _render_left_card(
             if badge_seg is not None
             else []
         )
-        cw = T.segs_width(counts)
         _, short = split_session_display(e.session)
         prefix = [
             T.Seg(" ", "", bg, ul_color=seam),
@@ -857,32 +836,26 @@ def _render_left_card(
                 ul_color=seam,
             ),
         ]
-        budget = max(2, inner_w - T.segs_width(prefix) - cw - 1)
-        left = [
-            *prefix,
-            T.Seg(
-                T.truncate(short, budget),
-                T.TEXT if (is_open or is_sel) else T.OV1,
-                bg,
-                bold=is_open or is_sel,
-                ul_color=seam,
-            ),
-        ]
-        pad = max(0, inner_w - T.segs_width(left) - cw)
-        inner = [
-            *left,
-            *([T.Seg(" " * pad, "", bg, ul_color=seam)] if pad else []),
-            *counts,
-        ]
-        return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
+        return _compose_card_row(
+            prefix,
+            short,
+            label_fg=T.TEXT if (is_open or is_sel) else T.OV1,
+            label_bold=is_open or is_sel,
+            badge=counts,
+            width=width,
+            bg=bg,
+            card_h=card_h,
+            seam=seam,
+            min_budget=2,
+        )
 
-    bg = _surface_bg(
+    bg = T.surface_bg(
         is_sel=is_sel,
         col_focused=left_active,
         is_hov=is_hov,
         is_active=e.is_open,
     )
-    gutter = _box_gutter(
+    gutter = T.box_gutter(
         row.digit,
         is_sel=is_sel,
         is_hov=is_hov,
@@ -900,18 +873,17 @@ def _render_left_card(
         T.Seg(f"{g} ", gc, bg, ul_color=seam),
         T.Seg(f"{pi}{T.icon_gap(pi)}", pc, bg, ul_color=seam),
     ]
-    txt = T.truncate(label, max(1, inner_w - T.segs_width(prefix) - 1))
-    inner = [
-        *prefix,
-        T.Seg(
-            txt,
-            T.TEXT if (e.is_open or is_sel) else T.OV1,
-            bg,
-            bold=e.is_open or is_sel,
-            ul_color=seam,
-        ),
-    ]
-    return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
+    return _compose_card_row(
+        prefix,
+        label,
+        label_fg=T.TEXT if (e.is_open or is_sel) else T.OV1,
+        label_bold=e.is_open or is_sel,
+        badge=(),
+        width=width,
+        bg=bg,
+        card_h=card_h,
+        seam=seam,
+    )
 
 
 def _render_left_pane(
@@ -1030,30 +1002,27 @@ def _render_left_pane(
     return lines[:height], t_scr, a_scr
 
 
-def _wrap_text(text: str, max_w: int, max_lines: int = 2) -> list[str]:
+def _wrap_text(text: str, max_w: int) -> list[str]:
     clean = T.ensure_pua_spacing(" ".join(text.split()))
     if not clean or max_w <= 0:
         return []
     if T.wcswidth(clean) <= max_w:
         return [clean]
-    words, out, cur = clean.split(" "), [], ""
+    words, cur = clean.split(" "), ""
     for i, w in enumerate(words):
         cand = f"{cur} {w}" if cur else w
         if T.wcswidth(cand) <= max_w:
             cur = cand
-        elif cur:
-            out.append(cur)
-            if len(out) >= max_lines - 1:
-                out.append(T.truncate(" ".join(words[i:]), max_w))
-                return out
-            cur = T.truncate(w, max_w)
-        else:
-            out.append(T.truncate(w, max_w))
-            if len(out) >= max_lines:
-                return out
-    if cur and len(out) < max_lines:
-        out.append(T.truncate(cur, max_w))
-    return out
+            continue
+        if cur:
+            return [cur, T.truncate(" ".join(words[i:]), max_w)]
+        rest = " ".join(words[i + 1 :])
+        return (
+            [T.truncate(w, max_w), T.truncate(rest, max_w)]
+            if rest
+            else [T.truncate(w, max_w)]
+        )
+    return [cur] if cur else []
 
 
 def _render_right_details(
@@ -1088,6 +1057,7 @@ def _render_right_details(
     )
     machine, short = split_session_display(e.session)
     host = machine or "local"
+    host_icon, host_col = _host_visual(machine is None)
     inner_w = max(4, width - 2)
 
     sess_chip = T.chip_segs(
@@ -1095,8 +1065,8 @@ def _render_right_details(
         T.truncate(short or "session", max(4, inner_w // 2)),
         color=T.GREEN if is_open else T.OV1,
         value=host,
-        value_icon=T.ICON_LOCAL if host == "local" else T.ICON_REMOTE,
-        value_icon_color=T.CYAN if host == "local" else T.MAUVE,
+        value_icon=host_icon,
+        value_icon_color=host_col,
     )
     sw = T.segs_width(sess_chip)
     cwd_raw = e.cwd or (sess_entry.cwd if sess_entry else "")
@@ -1278,20 +1248,17 @@ def _render_bottom_bar(
     right_w: int,
     fc: _FrameColors,
     hit_map: HitMap,
-) -> tuple[str, list[str], tuple[int, int] | None]:
+) -> tuple[str, str, tuple[int, int] | None]:
     if st.mode == Mode.PROMPT and (pr := st.prompt) is not None:
-        if pr.kind == "new":
-            accent, icon, lbl, ok_lbl = T.GREEN, T.ICON_PLUS, "new", "create"
+        if pr.kind in ("new", "rename"):
+            is_new = pr.kind == "new"
+            accent = T.GREEN if is_new else T.MAUVE
+            icon = T.ICON_PLUS if is_new else T.ICON_EDIT
+            lbl = "new" if is_new else "rename"
+            ok_lbl = "create" if is_new else "save"
             val = pr.machine or "local"
-            val_icon = T.ICON_REMOTE if pr.machine else T.ICON_LOCAL
-            val_col = T.MAUVE if pr.machine else T.CYAN
-            ph = "blank = random name"
-        elif pr.kind == "rename":
-            accent, icon, lbl, ok_lbl = T.MAUVE, T.ICON_EDIT, "rename", "save"
-            val = pr.machine or "local"
-            val_icon = T.ICON_REMOTE if pr.machine else T.ICON_LOCAL
-            val_col = T.MAUVE if pr.machine else T.CYAN
-            ph = "session name"
+            val_icon, val_col = _host_visual(pr.machine is None)
+            ph = "blank = random name" if is_new else "session name"
         elif pr.kind == "add_machine":
             accent, icon, lbl, ok_lbl = T.GREEN, T.ICON_PLUS, "add", "add"
             val, val_icon, val_col = "machine", T.ICON_REMOTE, T.MAUVE
@@ -1384,7 +1351,7 @@ def _render_bottom_bar(
             inner_w,
             fill_bg=bg,
         )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(ring, 0.55)), [bar], cxy
+        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(ring, 0.55)), bar, cxy
 
     if st.mode == Mode.CONFIRM_RM and (cf := st.confirm) is not None:
         bg = T.blend_hex(T.RED, 0.06)
@@ -1423,7 +1390,7 @@ def _render_bottom_bar(
             inner_w,
             fill_bg=bg,
         )
-        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(T.RED, 0.55)), [bar], None
+        return T.style(f"├{'─' * inner_w}┤", fg=T.blend_hex(T.RED, 0.55)), bar, None
 
     actions = actions_for(
         cur,
@@ -1498,7 +1465,7 @@ def _render_bottom_bar(
                 T.Seg("┤", fc.outer_r),
             ]
         )
-    return sep, [bar], None
+    return sep, bar, None
 
 
 def _boxed_line(
@@ -1524,9 +1491,8 @@ def render_loading_frame(
         frame=frame,
         hit_map=hit_map,
     )
-    sp = f"{T.SPINNER_FRAMES[frame % len(T.SPINNER_FRAMES)]} "
     body = [
-        T.fit_segs([T.Seg(" "), T.Seg(sp, T.CYAN)], inner),
+        T.fit_segs([T.Seg(" "), T.Seg(T.spinner_glyph(frame), T.CYAN)], inner),
         *(" " * inner for _ in range(max(0, rows - 3))),
     ]
     lines = [
@@ -1611,7 +1577,7 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
     else:
         body = left_lines
 
-    sep, bars, cxy = _render_bottom_bar(
+    sep, bar, cxy = _render_bottom_bar(
         st,
         cur,
         machines,
@@ -1634,7 +1600,7 @@ def render_frame(st: ViewState, cols: int, term_rows: int) -> RenderedFrame:
                 for ln in body
             ),
             sep,
-            *(_boxed_line(b, cols) for b in bars),
+            _boxed_line(bar, cols),
             bottom,
         ][:term_rows],
         hit_map,

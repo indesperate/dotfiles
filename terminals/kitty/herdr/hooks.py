@@ -67,7 +67,7 @@ def prefix_for_launch(ctx: Any) -> list[str] | None:
     src_win, tm = engine.resolve_source(ctx.source_window_id)
 
     is_os_window = ctx.launch_type == "os-window"
-    if not is_os_window and engine.is_float_window(src_win):
+    if not is_os_window and engine.hub.is_float_window(src_win):
         return ["/usr/bin/env", "true"]
 
     if (

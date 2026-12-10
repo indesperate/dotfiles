@@ -15,7 +15,6 @@ from ..common import (
     USER_VAR_HC_HUB,
     USER_VAR_HC_PEEK,
     addr_machine,
-    iter_tm_windows,
     kitty_fdt,
     make_pane_cmd,
     normalize_hub_view,
@@ -67,9 +66,8 @@ class HubWindowManager:
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
             return
-        for grp in tm.os_window_floats:
+        for grp in list(tm.os_window_floats):
             yield from grp
-        yield from iter_tm_windows(tm)
 
     def is_hub_window(self, window: Any) -> bool:
         return window is not None and bool(window.user_vars.get(USER_VAR_HC_HUB))
@@ -86,7 +84,18 @@ class HubWindowManager:
             None,
         )
 
-    def _float_group(self, win: Any) -> tuple[Any, Any]:
+    def _float_group_readonly(self, win: Any) -> Any:
+        if win is None:
+            return None
+        tm = self.boss.os_window_map.get(win.os_window_id)
+        if tm is not None:
+            for grp in list(tm.os_window_floats):
+                if any(w is win for w in grp):
+                    return grp
+        tab = win.tabref()
+        return tab.windows.float_for_window_id(int(win.id)) if tab is not None else None
+
+    def _synced_float_tab(self, win: Any) -> tuple[Any, Any]:
         if win is None:
             return None, None
         tm = self.boss.os_window_map.get(win.os_window_id)
@@ -97,20 +106,25 @@ class HubWindowManager:
             return None, None
         return tab, tab.windows.float_for_window_id(int(win.id))
 
-    def is_float_visible(self, win: Any) -> bool:
-        _, grp = self._float_group(win)
+    @staticmethod
+    def _group_is_visible(grp: Any) -> bool:
         return (
             grp is not None
             and grp.floating is not None
             and not bool(grp.floating.hidden)
         )
 
+    def is_float_visible(self, win: Any) -> bool:
+        return self._group_is_visible(self._float_group_readonly(win))
+
     def is_any_hub_visible(self) -> bool:
-        for tm in self.boss.all_tab_managers:
-            if (hub_win := self.find_float_in_tm(tm)) is not None and (
-                self.is_float_visible(hub_win)
-            ):
-                return True
+        # Read-only check safe to call from the herdr-events background thread.
+        for tm in list(self.boss.all_tab_managers):
+            for grp in list(tm.os_window_floats):
+                if self._group_is_visible(grp) and any(
+                    self.is_hub_window(w) for w in grp
+                ):
+                    return True
         return False
 
     def view_for_os_window(self, os_wid: int) -> str:
@@ -149,18 +163,10 @@ class HubWindowManager:
         self.hide_all_floats(except_os_wid=os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is not None:
-            was_visible = self.is_float_visible(hub_win)
             was_focused = self.is_hub_focused_in_tm(tm)
-            tab, grp = self._float_group(hub_win)
+            tab, grp = self._synced_float_tab(hub_win)
+            was_visible = self._group_is_visible(grp)
             if tab is not None and grp is not None and grp.floating is not None:
-                new_spec = grp.floating._replace(
-                    width=HUB_WIDTH_PCT,
-                    width_is_percent=True,
-                    height=HUB_HEIGHT_PCT,
-                    height_is_percent=True,
-                )
-                if new_spec != grp.floating:
-                    tab.set_float_spec(hub_win, new_spec)
                 tab.set_float_hidden(hub_win, False)
             self.boss.set_active_window(hub_win.id, switch_os_window_if_needed=False)
             self.boss.focus_os_window(os_wid)
@@ -188,6 +194,7 @@ class HubWindowManager:
             [kitty_exe, "+kitten", self._status_path, "--view", target_view],
             target_tab=target_tab,
             force_target_tab=True,
+            use_launch_wrapper=False,
         )
         if win is not None:
             self.boss.focus_os_window(os_wid)
@@ -235,35 +242,30 @@ class HubWindowManager:
             cmd,
             target_tab=target_tab,
             force_target_tab=True,
+            use_launch_wrapper=False,
         )
         if win is not None:
             self.boss.set_active_window(win.id, switch_os_window_if_needed=False)
             self.boss.focus_os_window(os_wid)
         return win
 
-    def close_peek_in_os_window(self, os_wid: int) -> bool:
+    def close_peek_in_os_window(self, os_wid: int) -> None:
         tm = self.boss.os_window_map.get(os_wid)
-        closed = False
         for w in list(self._iter_tm_floats(tm)):
             if self.is_peek_window(w):
                 self.boss.mark_window_for_close(w)
-                closed = True
-        return closed
 
-    def close_all_peeks(self) -> bool:
-        closed = False
+    def close_all_peeks(self) -> None:
         for tm in list(self.boss.all_tab_managers):
-            if self.close_peek_in_os_window(int(tm.os_window_id)):
-                closed = True
-        return closed
+            self.close_peek_in_os_window(int(tm.os_window_id))
 
     def hide_in_os_window(self, os_wid: int) -> bool:
         tm = self.boss.os_window_map.get(os_wid)
         hub_win = self.find_float_in_tm(tm)
         if hub_win is None:
             return False
-        tab, grp = self._float_group(hub_win)
-        if tab is None or grp is None or grp.floating is None or grp.floating.hidden:
+        tab, grp = self._synced_float_tab(hub_win)
+        if tab is None or not self._group_is_visible(grp):
             return False
         hid = bool(tab.set_float_hidden(hub_win, True))
         if hid and self._on_hidden is not None:

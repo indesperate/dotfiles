@@ -18,7 +18,7 @@ from .common import (
     term_is_live_with_pid,
     term_is_lost,
     term_is_task,
-    term_label_session,
+    term_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
 
@@ -54,7 +54,17 @@ class RecoveryManager:
             return self._save_in_flight or bool(self._pending_saves)
 
     def invalidate_saved_layout(self, key: SessionKey) -> None:
-        self._last_saved_layout.pop(key, None)
+        with self._save_lock:
+            self._last_saved_layout.pop(key, None)
+
+    def clear_machine_state(self, machine: str) -> None:
+        with self._save_lock:
+            for key in [k for k in self._last_saved_layout if k.machine == machine]:
+                self._last_saved_layout.pop(key, None)
+        for key in [k for k in self._dropped_panes if k.machine == machine]:
+            self._dropped_panes.pop(key, None)
+        for key in [k for k in self._recently_dropped_sessions if k.machine == machine]:
+            self._recently_dropped_sessions.pop(key, None)
 
     def cancel_autosave_timer(self, tm: Any) -> None:
         if tm is None:
@@ -101,14 +111,14 @@ class RecoveryManager:
             if not snap["tabs"]:
                 return
             layout_payload = snapshot_layout_payload(snap)
-            if self._last_saved_layout.get(key) == layout_payload:
-                return
-            self._last_saved_layout[key] = layout_payload
             full_snap: SessionSnapshot = {
                 **snap,
                 "updated_ms": int(time.time() * 1000),
             }
             with self._save_lock:
+                if self._last_saved_layout.get(key) == layout_payload:
+                    return
+                self._last_saved_layout[key] = layout_payload
                 self._pending_saves[key] = full_snap
             self._save_executor.submit(self._flush_saves)
             eng._kick_gil_pump()
@@ -129,7 +139,8 @@ class RecoveryManager:
                 try:
                     self._engine.store.save_snapshot(key, snap)
                 except RECOVERABLE_ERRORS as exc:
-                    self._last_saved_layout.pop(key, None)
+                    with self._save_lock:
+                        self._last_saved_layout.pop(key, None)
                     log_kitty_error(f"herdr autosave failed for {key.display}: {exc}")
         finally:
             with self._save_lock:
@@ -141,14 +152,14 @@ class RecoveryManager:
                 self._pending_saves.pop(key, None)
         return self._save_executor.submit(fn).result()
 
-    def save_on_detach(
+    def save_snapshot_sync(
         self, tm: Any, key: SessionKey, *, updated_ms: int | None = None
     ) -> None:
         self.cancel_autosave_timer(tm)
         snap = self._engine._snapshot_tab_manager(tm)
         if not snap["tabs"]:
             return
-        self._last_saved_layout[key] = snapshot_layout_payload(snap)
+        layout_payload = snapshot_layout_payload(snap)
         full_snap: SessionSnapshot = {
             **snap,
             "updated_ms": int(time.time() * 1000) if updated_ms is None else updated_ms,
@@ -156,14 +167,21 @@ class RecoveryManager:
         self.run_store_sync(
             (key,), lambda: self._engine.store.save_snapshot(key, full_snap, touch=True)
         )
+        with self._save_lock:
+            self._last_saved_layout[key] = layout_payload
 
     def drop_snapshot_sync(self, key: SessionKey) -> None:
-        self._last_saved_layout.pop(key, None)
+        self.invalidate_saved_layout(key)
         self.run_store_sync((key,), lambda: self._engine.store.drop_snapshot(key))
 
     def has_pending_recovery(self) -> bool:
-        self._prune_dropped_sessions()
-        return bool(self._dropped_panes or self._recently_dropped_sessions)
+        # Read-only check safe to call from the herdr-events background thread.
+        now = time.monotonic()
+        recent = list(self._recently_dropped_sessions.items())
+        if any(now - ts <= _DROPPED_SESSION_TTL_SECONDS for _, ts in recent):
+            return True
+        expired_recent = {k for k, _ in recent}
+        return any(k not in expired_recent for k in list(self._dropped_panes))
 
     def clear_session_recovery(self, key: SessionKey) -> None:
         self._recently_dropped_sessions.pop(key, None)
@@ -199,7 +217,7 @@ class RecoveryManager:
             return True
         if key.machine is not None:
             try:
-                listing = eng.client.terminal_list(include_finished=True)
+                listing = eng.client.terminal_list()
             except RECOVERABLE_ERRORS:
                 return True
             if listing_machine_states(listing).get(key.machine) != "connected":
@@ -230,19 +248,24 @@ class RecoveryManager:
         key: SessionKey,
         hc_id: str,
         *,
-        is_task: bool = False,
+        is_task: bool | None = None,
         cwd: str | None = None,
         title: str | None = None,
         term: dict[str, Any] | None = None,
     ) -> Any:
         eng = self._engine
-        if term is None and not title:
+        if term is None and (is_task is None or not title):
             with suppress(*RECOVERABLE_ERRORS):
                 term = eng.client.terminal_get(hc_id)
+        eff_is_task = (
+            term_is_task(term)
+            if (is_task is None and term is not None)
+            else bool(is_task)
+        )
         return eng.launch_hc_window(
             key,
             hc_id,
-            is_task=is_task,
+            is_task=eff_is_task,
             cwd=cwd,
             location="tab",
             src_win=eng._anchor_window_in_tm(tm),
@@ -271,7 +294,7 @@ class RecoveryManager:
 
         if missed_resync and (self._dropped_panes or self._recently_dropped_sessions):
             try:
-                listing = eng.client.terminal_list(include_finished=True)
+                listing = eng.client.terminal_list()
             except RECOVERABLE_ERRORS:
                 return
             all_terms = listing_terms_by_addr(listing)
@@ -302,7 +325,7 @@ class RecoveryManager:
                     continue
                 has_live = any(
                     addr_machine(addr) == key.machine
-                    and term_label_session(info) == key.name
+                    and term_session_name(addr, all_terms) == key.name
                     and term_is_live_with_pid(info)
                     for addr, info in all_terms.items()
                 )

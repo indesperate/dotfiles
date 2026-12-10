@@ -145,18 +145,16 @@ class HubBridge:
 
     def focus_last_session_or_hide_hub(
         self, *, hub_window_id: int | None = None
-    ) -> bool:
+    ) -> None:
         eng = self._engine
         if hub_window_id is not None:
             win = eng.boss.window_id_map.get(hub_window_id)
             if win is not None and eng.hub.hide_in_os_window(int(win.os_window_id)):
-                return True
+                return
         if eng.hub.hide_all_floats():
-            return True
+            return
         if (os_wid := eng._find_last_session_os_window_id()) is not None:
-            eng._focus_and_hide_hub(os_wid)
-            return True
-        return False
+            eng.hub.focus_session_and_hide_hub(os_wid)
 
     def toggle_hub(
         self,
@@ -237,41 +235,8 @@ class HubBridge:
                 hub_window_id=hub_wid,
             )
             return
-        if action == "focus" and payload.get("window_id") is not None:
-            eng.focus_window(int(payload["window_id"]))
-            return
         if action == "open" and payload.get("session"):
             eng.open_session(parse_session_spec(str(payload["session"])))
-            return
-        if action == "new_pane" and payload.get("session"):
-            raw_wid = payload.get("window_id")
-            hide_hub = bool(payload.get("hide_hub", True))
-            eng._spawn_in_session(
-                parse_session_spec(str(payload["session"])),
-                location=str(payload.get("location") or "tab"),
-                window_id=int(raw_wid) if raw_wid is not None else None,
-                cwd=str(payload.get("cwd") or "") or None,
-                hide_hub=hide_hub,
-                hub_window_id=hub_wid,
-            )
-            if not hide_hub:
-                self.push_hub_snapshot()
-            return
-        if action == "rerun_task" and payload.get("line"):
-            old_hc = str(payload.get("hc_id") or "")
-            raw_sess = str(payload.get("session") or "")
-            eng.run_task_in_session(
-                str(payload["line"]),
-                key=parse_session_spec(raw_sess) if raw_sess else None,
-                machine=addr_machine(old_hc),
-                cwd=str(payload.get("cwd") or "") or None,
-                hide_hub=False,
-                hub_window_id=hub_wid,
-            )
-            if old_hc:
-                with suppress(*RECOVERABLE_ERRORS):
-                    eng.remove_terminals([old_hc], hub_window_id=hub_wid)
-            self.push_hub_snapshot()
             return
         if action == "attach" and payload.get("hc_id"):
             eng.attach_hc(
@@ -284,10 +249,30 @@ class HubBridge:
             return
 
         migrated: tuple[Any, str] | None = None
-        if action == "create" and payload.get("session"):
-            key = parse_session_spec(str(payload["session"]))
-            self.invalidate_detached_cache(key.machine)
-            eng.create_session(key)
+        if action == "new_pane" and payload.get("session"):
+            raw_wid = payload.get("window_id")
+            eng._spawn_in_session(
+                parse_session_spec(str(payload["session"])),
+                location=str(payload.get("location") or "tab"),
+                window_id=int(raw_wid) if raw_wid is not None else None,
+                cwd=str(payload.get("cwd") or "") or None,
+                hub_window_id=hub_wid,
+            )
+        elif action == "rerun_task" and payload.get("line"):
+            old_hc = str(payload.get("hc_id") or "")
+            raw_sess = str(payload.get("session") or "")
+            eng.run_task_in_session(
+                str(payload["line"]),
+                key=parse_session_spec(raw_sess) if raw_sess else None,
+                machine=addr_machine(old_hc),
+                cwd=str(payload.get("cwd") or "") or None,
+                hub_window_id=hub_wid,
+            )
+            if old_hc:
+                with suppress(*RECOVERABLE_ERRORS):
+                    migrated = eng.remove_terminals([old_hc], hub_window_id=hub_wid)
+        elif action == "create" and payload.get("session"):
+            eng.create_session(parse_session_spec(str(payload["session"])))
         elif action == "rm_terminal" and payload.get("hc_id"):
             migrated = eng.remove_terminals(
                 [str(payload["hc_id"])], hub_window_id=hub_wid
@@ -301,17 +286,12 @@ class HubBridge:
                 raise ValueError("hc_ids cannot be empty.")
             migrated = eng.remove_terminals(hc_ids, hub_window_id=hub_wid)
         elif action == "rename" and payload.get("session") and payload.get("new_name"):
-            key = parse_session_spec(str(payload["session"]))
-            self.invalidate_detached_cache(key.machine)
-            eng.rename_session(key, str(payload["new_name"]))
+            eng.rename_session(
+                parse_session_spec(str(payload["session"])), str(payload["new_name"])
+            )
         elif action == "rm" and payload.get("session"):
-            key = parse_session_spec(str(payload["session"]))
-            self.invalidate_detached_cache(key.machine)
-            migrated = eng.delete_session(key, hub_window_id=hub_wid)
-        elif action == "add_machine" and payload.get("target"):
-            eng.add_machine(
-                str(payload["target"]),
-                name=str(payload.get("name") or "") or None,
+            migrated = eng.delete_session(
+                parse_session_spec(str(payload["session"])), hub_window_id=hub_wid
             )
         elif (
             action == "rename_machine"
@@ -348,7 +328,7 @@ class HubBridge:
             for tab in tm.tabs:
                 tab_title = str(tab.name or "")
                 for win in tab:
-                    if eng.is_float_window(win):
+                    if eng.hub.is_float_window(win):
                         continue
                     key, hc_id = eng._ensure_window_bound(win)
                     hc_sess = key.display if key is not None else ""
@@ -422,24 +402,6 @@ class HubBridge:
                 result[sname] = tabs
         return result
 
-    def build_snapshot_from_listing(
-        self,
-        open_sessions: set[str],
-        win_by_hc_id: dict[str, dict[str, Any]],
-        hc_listing: dict[str, Any] | None,
-        *,
-        open_snaps: dict[str, SessionSnapshot] | None = None,
-        error: str = "",
-    ) -> StatusSnapshot:
-        session_tabs = self.collect_session_tabs(open_snaps or {}, hc_listing)
-        return build_status_snapshot(
-            open_sessions,
-            win_by_hc_id,
-            hc_listing,
-            session_tabs=session_tabs,
-            error=error,
-        )
-
     def broadcast_snapshot(
         self,
         snapshot: StatusSnapshot,
@@ -505,11 +467,10 @@ class HubBridge:
             err: str | None = None
             added_name: str | None = None
             try:
-                res = eng.add_machine(target, name=name)
-                added_name = str((res or {}).get("name") or name or "") or None
+                added_name = eng.add_machine(target, name=name) or None
             except RECOVERABLE_ERRORS as exc:
                 err = str(exc)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
                 log_kitty_error(f"herdr hub action 'add_machine' failed: {exc!r}")
                 err = str(exc) or type(exc).__name__
             self._reply_hub_action(hub_wid, req_id, err, machine=added_name)
@@ -547,7 +508,7 @@ class HubBridge:
             self.handle_hub_action({**payload, "hub_window_id": hub_wid})
         except RECOVERABLE_ERRORS as exc:
             err = str(exc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — always reply to Hub TUI
             log_kitty_error(f"herdr hub action {action!r} failed: {exc!r}")
             err = str(exc) or type(exc).__name__
         self._reply_hub_action(hub_wid, req_id, err)
@@ -570,7 +531,6 @@ class HubBridge:
         shown: bool = False,
         view: str | None = None,
         target_wid: int | None = None,
-        sync: bool = False,
     ) -> None:
         eng = self._engine
         if eng._shutting_down:
@@ -578,17 +538,6 @@ class HubBridge:
         self._last_hub_push_at = time.monotonic()
         open_sessions, win_by_hc_id, open_snaps = self.collect_kitty_windows()
         hub_sessions = self._collect_hub_sessions()
-        if sync:
-            self._fetch_and_broadcast(
-                open_sessions,
-                win_by_hc_id,
-                open_snaps,
-                shown=shown,
-                view=view,
-                target_wid=target_wid,
-                hub_sessions=hub_sessions,
-            )
-            return
 
         with self._hub_push_lock:
             if shown:
@@ -621,38 +570,6 @@ class HubBridge:
         )
         eng._kick_gil_pump()
 
-    def _fetch_and_broadcast(
-        self,
-        open_sessions: set[str],
-        win_by_hc_id: dict[str, dict[str, Any]],
-        open_snaps: dict[str, SessionSnapshot],
-        *,
-        shown: bool,
-        view: str | None = None,
-        target_wid: int | None = None,
-        hub_sessions: dict[int, str] | None = None,
-    ) -> None:
-        hc_listing: dict[str, Any] | None = None
-        err = ""
-        try:
-            hc_listing = self._engine.client.terminal_list(include_finished=True)
-        except RECOVERABLE_ERRORS as exc:
-            err = f"hc: {exc}"
-        snap = self.build_snapshot_from_listing(
-            open_sessions,
-            win_by_hc_id,
-            hc_listing,
-            open_snaps=open_snaps,
-            error=err,
-        )
-        self.broadcast_snapshot(
-            snap,
-            shown=shown,
-            view=view,
-            target_wid=target_wid,
-            hub_sessions=hub_sessions,
-        )
-
     def _hub_push_worker(
         self,
         open_sessions: set[str],
@@ -664,10 +581,21 @@ class HubBridge:
         hub_sessions: dict[int, str] | None = None,
     ) -> None:
         try:
-            self._fetch_and_broadcast(
+            hc_listing: dict[str, Any] | None = None
+            err = ""
+            try:
+                hc_listing = self._engine.client.terminal_list()
+            except RECOVERABLE_ERRORS as exc:
+                err = f"hc: {exc}"
+            snap = build_status_snapshot(
                 open_sessions,
                 win_by_hc_id,
-                open_snaps,
+                hc_listing,
+                session_tabs=self.collect_session_tabs(open_snaps, hc_listing),
+                error=err,
+            )
+            self.broadcast_snapshot(
+                snap,
                 shown=shown,
                 view=view,
                 target_wid=target_wid,

@@ -43,7 +43,9 @@ RECOVERABLE_ERRORS = (
 
 OSC_URGENT_STATES = frozenset({"blocked", "error"})
 INBOX_SECTIONS = frozenset({"osc", "task"})
-WRAPPER_BIN_NAMES = frozenset({"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task"})
+WRAPPER_BIN_NAMES = frozenset(
+    {"hc", "herdr-core", "herdr-hc-wrap", "herdr-hc-task", "herdr-hc-peek"}
+)
 WRAPPER_TITLES = WRAPPER_BIN_NAMES | {"sh"}
 SHELL_BIN_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ash"})
 
@@ -188,14 +190,8 @@ def split_session_display(session: str) -> tuple[str | None, str]:
 
 
 def parse_session_spec(raw: str) -> SessionKey:
-    text = raw.strip()
-    if ":" in text:
-        mach_part, _, sess_part = text.partition(":")
-        machine = mach_part.strip() or None
-        name_part = sess_part
-    else:
-        machine = None
-        name_part = text
+    machine, name_part = split_session_display(raw.strip())
+    machine = machine.strip() or None if machine else None
     try:
         name = validate_session_name(name_part)
     except ValueError as exc:
@@ -249,8 +245,6 @@ def short_cwd(
     cwd: str,
     *,
     max_len: int = _CWD_MAX_LEN,
-    truncation_length: int = _CWD_TRUNCATION_LEN,
-    fish_dir_len: int = _CWD_FISH_DIR_LEN,
     remote: bool = False,
 ) -> str:
     if not cwd:
@@ -262,9 +256,10 @@ def short_cwd(
     if not parts:
         return "/" if path == "/" else path
 
-    keep = max(1, truncation_length)
-    raw_parents = parts[:-keep] if len(parts) > keep else []
-    raw_tail = parts[-keep:]
+    raw_parents = (
+        parts[:-_CWD_TRUNCATION_LEN] if len(parts) > _CWD_TRUNCATION_LEN else []
+    )
+    raw_tail = parts[-_CWD_TRUNCATION_LEN:]
 
     def _join(
         parents: Sequence[str], tail: Sequence[str], *, clipped: bool = False
@@ -273,8 +268,8 @@ def short_cwd(
         segs = [*parents, *tail]
         return prefix + "/".join(segs)
 
-    # 1. Exact Starship style: fish-shorten hidden ancestors to fish_dir_len, keep last `keep` full.
-    parents_2 = [_fish_shorten_segment(p, fish_dir_len) for p in raw_parents]
+    # 1. Exact Starship style: fish-shorten hidden ancestors to fish_dir_len, keep last 2 full.
+    parents_2 = [_fish_shorten_segment(p) for p in raw_parents]
     result = _join(parents_2, raw_tail)
     if len(result) <= max_len:
         return result
@@ -283,9 +278,7 @@ def short_cwd(
     leaf = raw_tail[-1]
     all_raw_parents = parts[:-1]
     if len(raw_tail) > 1:
-        parents_2_all = [
-            _fish_shorten_segment(p, fish_dir_len) for p in all_raw_parents
-        ]
+        parents_2_all = [_fish_shorten_segment(p) for p in all_raw_parents]
         result = _join(parents_2_all, (leaf,))
         if len(result) <= max_len:
             return result
@@ -326,21 +319,16 @@ def iter_tm_windows(tm: Any) -> Iterator[Any]:
         yield from tab
 
 
-def encode_kitty_cmd(
-    name: str,
-    payload: dict[str, Any] | None = None,
-    *,
-    no_response: bool = True,
-) -> bytes:
+def encode_kitty_cmd(name: str, payload: dict[str, Any]) -> bytes:
     version = [int(x) for x in importlib.import_module("kitty.constants").version]
-    cmd: dict[str, Any] = {
-        "cmd": name,
-        "version": version,
-        "no_response": no_response,
-    }
-    if payload is not None:
-        cmd["payload"] = payload
-    return encode_hub_dcs(cmd)
+    return encode_hub_dcs(
+        {
+            "cmd": name,
+            "version": version,
+            "no_response": True,
+            "payload": payload,
+        }
+    )
 
 
 def encode_hub_dcs(msg: dict[str, Any]) -> bytes:
@@ -456,6 +444,18 @@ def term_session_name(
             break
         cur = qualify_address(str(raw_parent), addr_machine(cur))
     return None
+
+
+def session_restorable_terms(
+    key: SessionKey, terms_by_addr: dict[str, dict[str, Any]]
+) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (addr, info)
+        for addr, info in terms_by_addr.items()
+        if addr_machine(addr) == key.machine
+        and term_is_restorable(info)
+        and term_session_name(addr, terms_by_addr) == key.name
+    ]
 
 
 def hc_term_osc_records(term: dict[str, Any]) -> list[dict[str, Any]]:

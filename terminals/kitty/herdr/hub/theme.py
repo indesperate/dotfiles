@@ -2,25 +2,14 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    class LineEdit:
-        current_input: str
-        cursor_pos: int
-
-        def clear(self) -> None: ...
-        def add_text(self, text: str) -> None: ...
-        def delete(self) -> bool: ...
-        def split_at_cursor(self) -> tuple[str, str]: ...
-        def on_key(self, ev: Any) -> bool: ...
-
     def wcswidth(text: str) -> int: ...
     def truncate_index(text: str, max_cols: int) -> int: ...
 else:
-    from kittens.tui.line_edit import LineEdit
     from kitty.fast_data_types import truncate_point_for_length as truncate_index
     from kitty.fast_data_types import wcswidth
 
@@ -114,9 +103,9 @@ def _hex_rgb(hex_color: str) -> tuple[int, int, int]:
 
 
 @lru_cache(maxsize=512)
-def blend_hex(fg: str, alpha: float, bg: str = BASE) -> str:
+def blend_hex(fg: str, alpha: float) -> str:
     fr, fg_c, fb = _hex_rgb(fg)
-    br, bg_c, bb = _hex_rgb(bg)
+    br, bg_c, bb = _hex_rgb(BASE)
     inv = 1.0 - alpha
     return f"#{round(fr * alpha + br * inv):02x}{round(fg_c * alpha + bg_c * inv):02x}{round(fb * alpha + bb * inv):02x}"
 
@@ -221,15 +210,23 @@ def fit_segs(segs: Sequence[Seg], width: int, *, fill_bg: str = "") -> str:
     return "".join(out)
 
 
+def spinner_glyph(frame: int) -> str:
+    return f"{SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]} "
+
+
+def pulse_yellow(frame: int) -> str:
+    return YELLOW if (frame % 12) < 9 else blend_hex(YELLOW, 0.55)
+
+
 def state_color(state: str) -> str:
     return _STATE_COLORS.get(state, OV1)
 
 
 def state_glyph(state: str, frame: int) -> tuple[str, str]:
     if state in ("working", "running"):
-        return f"{SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]} ", CYAN
+        return spinner_glyph(frame), CYAN
     if state == "blocked":
-        return ICON_WARN, YELLOW if (frame % 12) < 9 else blend_hex(YELLOW, 0.55)
+        return ICON_WARN, pulse_yellow(frame)
     if state in ("error", "failed"):
         return ICON_ERR, RED
     if state in ("done", "finished"):
@@ -255,23 +252,51 @@ def program_icon(app_or_title: str) -> tuple[str, str]:
     return ICON_TERM, OV1
 
 
-def num_box_segs(
+def surface_bg(
+    *,
+    is_sel: bool,
+    col_focused: bool,
+    is_hov: bool,
+    is_active: bool = False,
+    is_offline: bool = False,
+) -> str:
+    if is_sel:
+        return blend_hex(CYAN, 0.22 if col_focused else 0.10)
+    if is_hov:
+        return blend_hex(CYAN, 0.13)
+    if is_offline:
+        return blend_hex(RED, 0.08)
+    return TILE_ACTIVE_BG if is_active else TILE_BG
+
+
+def box_gutter(
     digit: int | None,
     *,
-    active: bool,
-    lifted: bool = False,
-    empty_bg: str = "",
+    is_sel: bool,
+    is_hov: bool,
+    col_focused: bool,
+    bg: str,
     seam: str = "",
 ) -> list[Seg]:
+    if is_sel:
+        return [
+            Seg(
+                " ▎ ",
+                CYAN if col_focused else SURFACE2,
+                bg,
+                bold=True,
+                ul_color=seam,
+            )
+        ]
     if digit is None:
-        return [Seg("   ", bg=empty_bg)]
-    if lifted:
+        return [Seg("   ", "", bg, ul_color=seam)]
+    if is_hov:
         return [
             Seg(f" {digit} ", PEACH, blend_hex(PEACH, 0.28), bold=True, ul_color=seam)
         ]
-    fg = blend_hex(PEACH, 0.62 if active else 0.34)
-    bg = blend_hex(PEACH, 0.11 if active else 0.05)
-    return [Seg(f" {digit} ", fg, bg, bold=True, ul_color=seam)]
+    fg = blend_hex(PEACH, 0.62 if col_focused else 0.34)
+    box_bg = blend_hex(PEACH, 0.11 if col_focused else 0.05)
+    return [Seg(f" {digit} ", fg, box_bg, bold=True, ul_color=seam)]
 
 
 def icon_gap(icon: str) -> str:
@@ -343,7 +368,3 @@ def button_segs(
         Seg(f" {btn.icon}", ic_fg, b_bg),
         Seg(f"{icon_gap(btn.icon)}{btn.label} ", TEXT, b_bg, bold=bold),
     ]
-
-
-def make_line_edit() -> LineEdit:
-    return LineEdit()

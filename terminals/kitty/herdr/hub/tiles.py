@@ -40,10 +40,9 @@ def _balanced_tree(hc_ids: Sequence[str], *, horizontal: bool = True) -> Any:
     }
 
 
-def _collect_leaves(node: Any, out: list[str]) -> None:
+def _collect_leaves(node: Any, out: set[str]) -> None:
     if isinstance(node, str):
-        if node not in out:
-            out.append(node)
+        out.add(node)
     elif isinstance(node, dict):
         _collect_leaves(node.get("one"), out)
         _collect_leaves(node.get("two"), out)
@@ -72,9 +71,9 @@ def _normalize_tab_tree(tab: TabInfo, panes_by_hc: dict[str, StatusEntry]) -> An
     tree = _prune_tree(tab.splits, set(pane_ids)) if tab.splits is not None else None
     if tree is None:
         return _balanced_tree(pane_ids)
-    present: list[str] = []
+    present: set[str] = set()
     _collect_leaves(tree, present)
-    missing = [hc for hc in pane_ids if hc not in set(present)]
+    missing = [hc for hc in pane_ids if hc not in present]
     if missing:
         tree = {
             "h": True,
@@ -90,6 +89,10 @@ def _height_units(node: Any) -> int:
         return 1
     u1, u2 = _height_units(node.get("one")), _height_units(node.get("two"))
     return max(u1, u2) if node.get("h", True) else (u1 + u2)
+
+
+def _block_height(units: int, unit_h: int) -> int:
+    return (units * 3 - 1) if unit_h == 2 else (units * unit_h)
 
 
 def _layout_tree(
@@ -158,14 +161,11 @@ def _tile_slice(
 ) -> str:
     tw, th = tile.x1 - tile.x0, tile.y1 - tile.y0
     emph, hi = is_current or tile.is_active, is_focused or is_hovered
-    bg = (
-        T.blend_hex(T.CYAN, 0.22)
-        if is_focused
-        else (
-            T.blend_hex(T.CYAN, 0.13)
-            if is_hovered
-            else (T.TILE_ACTIVE_BG if emph else T.TILE_BG)
-        )
+    bg = T.surface_bg(
+        is_sel=is_focused,
+        col_focused=True,
+        is_hov=is_hovered,
+        is_active=emph,
     )
     if th >= 3:
         if local_y == 0:
@@ -182,12 +182,12 @@ def _tile_slice(
     if local_y != content_y:
         return T.fit_segs([edge], tw, fill_bg=bg)
 
-    num = (
-        [T.Seg(" ▎ ", T.CYAN, bg, bold=True)]
-        if is_focused
-        else T.num_box_segs(
-            tile.digit, active=detail_focus, lifted=is_hovered, empty_bg=bg
-        )
+    num = T.box_gutter(
+        tile.digit,
+        is_sel=is_focused,
+        is_hov=is_hovered,
+        col_focused=detail_focus,
+        bg=bg,
     )
     icon, icon_col = T.program_icon(tile.entry.app or tile.entry.title)
     badge: list[T.Seg] = []
@@ -246,14 +246,10 @@ def render_tabs_tiles(
     sep_rows = max(0, len(prepared) - 1)
     unit_h = 1
     for cand in (3, 2, 1):
-        if cand == 3:
-            need = sum(u * 3 for _, _, u in prepared) + sep_rows
-        else:
-            need = (
-                sum(u * cand + ((u - 1) if cand >= 2 else 0) for _, _, u in prepared)
-                + sep_rows
-            )
-        if need <= avail_height:
+        if (
+            sum(_block_height(u, cand) for _, _, u in prepared) + sep_rows
+            <= avail_height
+        ):
             unit_h = cand
             break
     use_half = unit_h == 3
@@ -270,11 +266,7 @@ def render_tabs_tiles(
             lines.append(T.style("─" * width, fg=T.SURFACE0))
             cur_y += 1
 
-        want_h = (
-            (units * 3)
-            if use_half
-            else (units * unit_h + ((units - 1) if unit_h >= 2 else 0))
-        )
+        want_h = _block_height(units, unit_h)
         max_h = max(1, avail_height - cur_y - (len(prepared) - idx - 1) * 2)
         block_h = max(1, min(want_h, max_h))
         rects: list[tuple[str, int, int, int, int]] = []

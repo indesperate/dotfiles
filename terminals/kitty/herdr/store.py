@@ -12,7 +12,7 @@ from .common import (
     qualify_address,
     snapshot_layout_payload,
     strip_machine_prefix,
-    term_label_session,
+    term_session_name,
     validate_session_name,
 )
 from .rpc import HerdrClient, HerdrRPCError
@@ -28,13 +28,14 @@ def _rewrite_snapshot_addresses(
     machine: str | None,
     transform: Callable[[str, str | None], str],
 ) -> SessionSnapshot:
+    if not machine:
+        return snapshot
     cloned = copy.deepcopy(snapshot)
-    if machine:
-        for tab in cloned["tabs"]:
-            if tab["active_hc_id"]:
-                tab["active_hc_id"] = transform(tab["active_hc_id"], machine)
-            for w in tab["windows"]:
-                w["hc_id"] = transform(w["hc_id"], machine)
+    for tab in cloned["tabs"]:
+        if tab["active_hc_id"]:
+            tab["active_hc_id"] = transform(tab["active_hc_id"], machine)
+        for w in tab["windows"]:
+            w["hc_id"] = transform(w["hc_id"], machine)
     return cloned
 
 
@@ -47,9 +48,7 @@ class WorkspaceStore:
     ) -> tuple[dict[str, SessionSnapshot], int]:
         cur = self.client.doc_get(SESSIONS_DOC, on=on)
         val = cur.get("value")
-        sessions: dict[str, SessionSnapshot] = (
-            copy.deepcopy(val) if isinstance(val, dict) else {}
-        )
+        sessions: dict[str, SessionSnapshot] = val if isinstance(val, dict) else {}
         return sessions, int(cur["version"])
 
     def _mutate_sessions_map(
@@ -131,8 +130,9 @@ class WorkspaceStore:
     ) -> list[str]:
         return [
             a
-            for a, info in terms_by_addr.items()
-            if addr_machine(a) == key.machine and term_label_session(info) == key.name
+            for a in terms_by_addr
+            if addr_machine(a) == key.machine
+            and term_session_name(a, terms_by_addr) == key.name
         ]
 
     def rename(
@@ -149,7 +149,7 @@ class WorkspaceStore:
         if open_sessions and new_key in open_sessions:
             raise ValueError(f"Session {new_key.display!r} already exists.")
 
-        all_terms = self.client.terminals_by_addr(include_finished=True)
+        all_terms = self.client.terminals_by_addr()
         if self._session_addresses(new_key, all_terms):
             raise ValueError(f"Session {new_key.display!r} already exists.")
 
@@ -167,11 +167,11 @@ class WorkspaceStore:
 
     def delete(self, key: SessionKey) -> None:
         snap = self.get_snapshot(key)
-        all_terms = self.client.terminals_by_addr(include_finished=True)
+        all_terms = self.client.terminals_by_addr()
         handled: set[str] = set()
         for addr in self._session_addresses(key, all_terms):
             if all_terms[addr].get("state") == "live":
-                self.client.terminal_kill(addr, remove=True)
+                self.client.terminal_kill(addr)
             else:
                 self.client.terminal_rm(addr)
             handled.add(addr)

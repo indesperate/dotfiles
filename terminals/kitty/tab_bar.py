@@ -27,11 +27,11 @@ _YELLOW = 0xF9E2AF
 _RED = 0xF38BA8
 
 
-def _blend(fg: int, alpha: float, bg: int = _BASE) -> int:
+def _blend(fg: int, alpha: float) -> int:
     inv = 1.0 - alpha
-    r = round(((fg >> 16) & 0xFF) * alpha + ((bg >> 16) & 0xFF) * inv)
-    g = round(((fg >> 8) & 0xFF) * alpha + ((bg >> 8) & 0xFF) * inv)
-    b = round((fg & 0xFF) * alpha + (bg & 0xFF) * inv)
+    r = round(((fg >> 16) & 0xFF) * alpha + ((_BASE >> 16) & 0xFF) * inv)
+    g = round(((fg >> 8) & 0xFF) * alpha + ((_BASE >> 8) & 0xFF) * inv)
+    b = round((fg & 0xFF) * alpha + (_BASE & 0xFF) * inv)
     return (r << 16) | (g << 8) | b
 
 

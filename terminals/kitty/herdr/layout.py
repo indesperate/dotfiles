@@ -8,15 +8,14 @@ from .common import (
     SessionKey,
     SessionSnapshot,
     WindowSnap,
-    addr_machine,
     kitty_fdt,
     make_initial_snapshot,
     make_pane_cmd,
     pane_launch_args,
+    session_restorable_terms,
     term_cwd,
     term_is_restorable,
     term_is_task,
-    term_session_name,
     term_window_titles,
 )
 from .rpc import find_hc_binary
@@ -98,11 +97,8 @@ def _build_kitty_session(
     session_orphans = sorted(
         (
             addr
-            for addr, info in terms_by_addr.items()
+            for addr, _ in session_restorable_terms(k, terms_by_addr)
             if addr not in used_addrs
-            and addr_machine(addr) == k.machine
-            and term_is_restorable(info)
-            and term_session_name(addr, terms_by_addr) == k.name
         ),
         key=lambda a: (
             int(term_is_task(terms_by_addr[a])),
@@ -132,7 +128,7 @@ def build_or_create_session(
 ) -> Any:
     hc_bin = find_hc_binary()
     kitty_opts = kitty_fdt().get_options()
-    all_terms = store.client.terminals_by_addr(include_finished=True)
+    all_terms = store.client.terminals_by_addr()
     snapshot = store.get_snapshot(key)
 
     session, pane_count = _build_kitty_session(

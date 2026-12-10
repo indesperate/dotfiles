@@ -45,11 +45,21 @@ from .render import (
     render_frame,
     render_loading_frame,
 )
-from .theme import POINTER_POP, POINTER_PUSH_HAND, make_line_edit
+from .theme import POINTER_POP, POINTER_PUSH_HAND
 from .tiles import Tile, spatial_move
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    class LineEdit:
+        current_input: str
+        cursor_pos: int
+
+        def clear(self) -> None: ...
+        def add_text(self, text: str) -> None: ...
+        def delete(self) -> bool: ...
+        def split_at_cursor(self) -> tuple[str, str]: ...
+        def on_key(self, ev: Any) -> bool: ...
 
     class Handler:
         screen_size: Any
@@ -68,6 +78,7 @@ if TYPE_CHECKING:
     def pending_update(write: Any) -> Any: ...
 else:
     from kittens.tui.handler import Handler
+    from kittens.tui.line_edit import LineEdit
     from kittens.tui.loop import EventType, MouseButton
     from kittens.tui.loop import Loop as TuiLoop
     from kittens.tui.operations import MouseTracking, pending_update
@@ -145,7 +156,7 @@ class _StatusHandler(Handler):
         self.mode = Mode.NORMAL
         self.prompt: PromptState | None = None
         self.confirm: ConfirmState | None = None
-        self._prompt_edit = make_line_edit()
+        self._prompt_edit = LineEdit()
 
         self.status_note = ""
         self._anim_frame = 0
@@ -153,10 +164,6 @@ class _StatusHandler(Handler):
         self._has_snapshot = self._closing = self._hiding = False
         self._next_req_id = 0
         self._pending_action: tuple[int, str] | None = None
-
-    @property
-    def view(self) -> str:
-        return self._focused_pane
 
     def _current_row(self) -> LeftRow | None:
         return next((r for r in self.rows if r.key == self.selected_key), None)
@@ -380,9 +387,7 @@ class _StatusHandler(Handler):
 
     def run_action(self, payload: dict[str, Any], *, ok_note: str = "") -> None:
         act = str(payload.get("action") or "")
-        if act in ("back", "focus", "open", "attach") or (
-            act == "new_pane" and bool(payload.get("hide_hub", True))
-        ):
+        if act in ("back", "focus", "open", "attach"):
             self._hide_float_locally()
             if act == "focus" and payload.get("window_id") is not None:
                 self._emit_kitty_cmd(
@@ -557,19 +562,18 @@ class _StatusHandler(Handler):
         )
         self._draw()
 
-    def _open_prompt(self, prompt: PromptState) -> None:
+    def _open_prompt(self, prompt: PromptState, *, initial_text: str = "") -> None:
         self.mode, self.prompt, self.confirm = Mode.PROMPT, prompt, None
         self.detail_focus, self.status_note = False, ""
         self._prompt_edit.clear()
-        if prompt.text:
-            self._prompt_edit.add_text(prompt.text)
+        if initial_text:
+            self._prompt_edit.add_text(initial_text)
         self._clear_hover()
         self._draw()
 
     def _prompt_edited(self, *, draw: bool = True) -> None:
         if self.prompt is None:
             return
-        self.prompt.text = str(self._prompt_edit.current_input)
         self.prompt.error = ""
         if draw:
             self._draw()
@@ -586,28 +590,31 @@ class _StatusHandler(Handler):
                 return cand
         return random_session_name()
 
-    def _machine_state(self, machine: str | None) -> str | None:
+    def _is_machine_offline(self, machine: str | None) -> bool:
         if machine is None:
-            return "connected"
-        return next(
+            return False
+        m_state = next(
             (st for name, st in self.snapshot.machines if name == machine),
             None,
         )
+        return m_state is not None and m_state != "connected"
 
     def _submit_prompt(self) -> None:
         if (pr := self.prompt) is None:
             return
         raw = str(self._prompt_edit.current_input).strip()
-        pr.text = str(self._prompt_edit.current_input)
+
+        def _fail(msg: str) -> None:
+            pr.error = msg
+            self._draw()
+
         if pr.kind == "add_machine":
             parts = raw.split()
             if not parts:
-                pr.error = "SSH target required"
-                self._draw()
+                _fail("SSH target required")
                 return
             if len(parts) > 2:
-                pr.error = "Use: <ssh-target> [name]"
-                self._draw()
+                _fail("Use: <ssh-target> [name]")
                 return
             target = parts[0]
             name: str | None = None
@@ -615,12 +622,10 @@ class _StatusHandler(Handler):
                 try:
                     name = validate_machine_name(parts[1])
                 except ValueError:
-                    pr.error = "Invalid machine name"
-                    self._draw()
+                    _fail("Invalid machine name")
                     return
                 if any(m.key == name for m in self._machines):
-                    pr.error = f"{name} already exists"
-                    self._draw()
+                    _fail(f"{name} already exists")
                     return
             self.mode, self.prompt = Mode.NORMAL, None
             self._pending_machine = name or ""
@@ -637,15 +642,13 @@ class _StatusHandler(Handler):
             try:
                 new_m = validate_machine_name(raw)
             except ValueError:
-                pr.error = "Invalid machine name"
-                self._draw()
+                _fail("Invalid machine name")
                 return
             if new_m == old_m:
                 self._cancel_mode()
                 return
             if any(m.key == new_m for m in self._machines):
-                pr.error = f"{new_m} already exists"
-                self._draw()
+                _fail(f"{new_m} already exists")
                 return
             self.mode, self.prompt = Mode.NORMAL, None
             self._pending_machine = new_m
@@ -659,24 +662,17 @@ class _StatusHandler(Handler):
         if pr.kind == "new":
             machine = pr.machine
             short = raw or self._unique_random_name(machine)
-            if (
-                machine is not None
-                and (m_state := self._machine_state(machine)) is not None
-                and m_state != "connected"
-            ):
-                pr.error = f"{machine} is offline"
-                self._draw()
+            if self._is_machine_offline(machine):
+                _fail(f"{machine} is offline")
                 return
             try:
                 short = validate_session_name(short)
             except ValueError:
-                pr.error = "Invalid session name"
-                self._draw()
+                _fail("Invalid session name")
                 return
             full = SessionKey(machine, short).display
             if self._session_exists(full):
-                pr.error = f"{full} already exists"
-                self._draw()
+                _fail(f"{full} already exists")
                 return
             self.mode, self.prompt = Mode.NORMAL, None
             self._pending_select_key = f"session:{full}"
@@ -690,16 +686,14 @@ class _StatusHandler(Handler):
         try:
             short = validate_session_name(raw)
         except ValueError:
-            pr.error = "Invalid session name"
-            self._draw()
+            _fail("Invalid session name")
             return
         full = SessionKey(pr.machine, short).display
         if full == pr.session_key:
             self._cancel_mode()
             return
         if self._session_exists(full):
-            pr.error = f"{full} already exists"
-            self._draw()
+            _fail(f"{full} already exists")
             return
         old = pr.session_key
         self.mode, self.prompt = Mode.NORMAL, None
@@ -776,17 +770,13 @@ class _StatusHandler(Handler):
                 self._open_prompt(PromptState("add_machine", None))
             elif key == "r" and self.active_machine != MACHINE_LOCAL:
                 self._open_prompt(
-                    PromptState(
-                        "rename_machine",
-                        self.active_machine,
-                        text=self.active_machine,
-                    )
+                    PromptState("rename_machine", self.active_machine),
+                    initial_text=self.active_machine,
                 )
             elif key == "x" and self.active_machine != MACHINE_LOCAL:
                 m = self.active_machine
                 self._open_confirm(
                     ConfirmState(
-                        "machine",
                         "delete",
                         m,
                         {"action": "rm_machine", "machine": m},
@@ -796,11 +786,7 @@ class _StatusHandler(Handler):
             return
         if key == "a":
             machine = self.active_machine or None
-            if (
-                machine is not None
-                and (m_state := self._machine_state(machine)) is not None
-                and m_state != "connected"
-            ):
+            if self._is_machine_offline(machine):
                 self.status_note = f"{machine} is offline"
                 self._draw()
                 return
@@ -823,11 +809,10 @@ class _StatusHandler(Handler):
             elif row.pane == HUB_VIEW_INBOX:
                 self._peek_entry(row.entry)
         elif key in ("t", "|", "-") and tile is not None:
-            payload = {
+            payload: dict[str, Any] = {
                 "action": "new_pane",
                 "session": tile.session,
                 "location": {"t": "tab", "|": "vsplit", "-": "hsplit"}[key],
-                "hide_hub": False,
             }
             if tile.entry.window_id is not None:
                 payload["window_id"] = tile.entry.window_id
@@ -839,7 +824,8 @@ class _StatusHandler(Handler):
             if row.kind == "session":
                 sess_machine, short = split_session_display(row.entry.session)
                 self._open_prompt(
-                    PromptState("rename", sess_machine, row.entry.session, short)
+                    PromptState("rename", sess_machine, row.entry.session),
+                    initial_text=short,
                 )
             elif row.kind == "task" and row.entry.state != "running":
                 e = row.entry
@@ -858,7 +844,6 @@ class _StatusHandler(Handler):
                 name = tile.entry.title or tile.entry.hc_id
                 self._open_confirm(
                     ConfirmState(
-                        "pane",
                         "close pane",
                         name,
                         {"action": "rm_terminal", "hc_id": tile.entry.hc_id},
@@ -874,7 +859,6 @@ class _StatusHandler(Handler):
                 s = row.entry.session
                 self._open_confirm(
                     ConfirmState(
-                        "session",
                         "delete",
                         s,
                         {"action": "rm", "session": s},
@@ -885,7 +869,6 @@ class _StatusHandler(Handler):
                 name = row.entry.app or row.entry.title or row.entry.hc_id
                 self._open_confirm(
                     ConfirmState(
-                        "program",
                         "delete",
                         name,
                         {"action": "rm_terminal", "hc_id": row.entry.hc_id},
@@ -899,7 +882,6 @@ class _StatusHandler(Handler):
             if hc_ids:
                 self._open_confirm(
                     ConfirmState(
-                        "tab",
                         "close tab",
                         tile.tab_title,
                         {"action": "rm_terminals", "hc_ids": hc_ids},
@@ -1343,12 +1325,13 @@ class _StatusHandler(Handler):
             )
         else:
             rendered = self._render(cols, term_rows)
+            dirty = False
             if self.rail_focus and rendered.hit_map.rail_x1 <= rendered.hit_map.rail_x0:
                 self.rail_focus = False
-                rendered = self._render(cols, term_rows)
+                dirty = True
+            tiles = rendered.hit_map.tiles
             if self._pending_tile_key:
                 key, self._pending_tile_key = self._pending_tile_key, ""
-                tiles = rendered.hit_map.tiles
                 if tiles:
                     ni = next(
                         (i for i, t in enumerate(tiles) if t.key == key),
@@ -1356,16 +1339,14 @@ class _StatusHandler(Handler):
                     )
                     if ni != self.detail_sel_idx:
                         self.detail_sel_idx = ni
-                        rendered = self._render(cols, term_rows)
-                else:
-                    self.detail_focus, self.detail_sel_idx = False, 0
-            if self.detail_focus and not rendered.hit_map.tiles:
+                        dirty = True
+            if self.detail_focus and not tiles:
                 self.detail_focus, self.detail_sel_idx = False, 0
-                rendered = self._render(cols, term_rows)
-            elif self.detail_focus and self.detail_sel_idx >= len(
-                rendered.hit_map.tiles
-            ):
-                self.detail_sel_idx = len(rendered.hit_map.tiles) - 1
+                dirty = True
+            elif self.detail_focus and self.detail_sel_idx >= len(tiles):
+                self.detail_sel_idx = len(tiles) - 1
+                dirty = True
+            if dirty:
                 rendered = self._render(cols, term_rows)
 
         self._hit_map = rendered.hit_map
