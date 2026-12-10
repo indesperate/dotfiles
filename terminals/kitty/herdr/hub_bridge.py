@@ -186,14 +186,14 @@ class HubBridge:
         if target_tm is None:
             return
         os_wid = int(target_tm.os_window_id)
+        if toggle and self._hub.is_hub_focused_in_tm(target_tm):
+            self._hub.hide_in_os_window(os_wid)
+            return
         target_view = (
             normalize_hub_view(view)
             if view is not None
             else self._hub.view_for_os_window(os_wid)
         )
-        if toggle and self._hub.is_hub_focused_in_tm(target_tm, view=target_view):
-            self._hub.hide_in_os_window(os_wid)
-            return
         if self._windows.tm_session_key(target_tm) is not None:
             self._windows.note_last_session_os_window(os_wid)
         win, needs_shown = self._hub.show_in_tm(target_tm, view=target_view)

@@ -202,14 +202,10 @@ class HubWindowManager:
     def set_view_for_os_window(self, os_wid: int, view: str) -> None:
         self._os_window_views[os_wid] = normalize_hub_view(view)
 
-    def is_hub_focused_in_tm(self, tm: Any, *, view: str | None = None) -> bool:
+    def is_hub_focused_in_tm(self, tm: Any) -> bool:
         if tm is None:
             return False
         os_wid = int(tm.os_window_id)
-        if view is not None and self.view_for_os_window(os_wid) != normalize_hub_view(
-            view
-        ):
-            return False
         with suppress(ImportError, RuntimeError):
             fdt = kitty_fdt()
             if fdt.os_window_is_invisible(os_wid):
