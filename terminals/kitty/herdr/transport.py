@@ -93,6 +93,7 @@ class TimerFdWatch:
         self._interval: Callable[[], float] | None = None
         self._tid: int | None = None
         self._delay = float("inf")
+        self._firing = False
 
     def start(
         self, callback: Callable[[], None], interval_fn: Callable[[], float]
@@ -101,10 +102,11 @@ class TimerFdWatch:
         self._arm(interval_fn())
 
     def kick(self) -> None:
-        if self._interval is not None and (
-            self._tid is None or (d := self._interval()) < self._delay
-        ):
-            self._arm(self._interval() if self._tid is None else d)
+        if self._firing or self._interval is None:
+            return
+        d = self._interval()
+        if self._tid is None or d < self._delay:
+            self._arm(d)
 
     def stop(self) -> None:
         self._cb = self._interval = None
@@ -124,9 +126,12 @@ class TimerFdWatch:
                 self._tid = int(self._add(self._fire, delay, False))
 
     def _fire(self, _tid: int | None = None) -> None:
-        self._tid, self._delay = None, float("inf")
-        if self._cb is not None:
-            self._cb()
+        self._tid, self._delay, self._firing = None, float("inf"), True
+        try:
+            if self._cb is not None:
+                self._cb()
+        finally:
+            self._firing = False
         if self._interval is not None:
             self._arm(self._interval())
 
@@ -372,6 +377,20 @@ class FramedTransport:
             self._watch = new_watch
             self._watch.start(self.poll, self.poll_interval)
 
+    def _start_subscribe(self) -> None:
+        if (
+            self.state != State.FRAMED
+            or self._event_handler is None
+            or self.event_channel is not None
+            or self._sub_req_id is not None
+        ):
+            return
+        call = self._register_call(
+            "events.subscribe", {}, timeout=DEFAULT_CALL_TIMEOUT, internal=True
+        )
+        if self.state == State.FRAMED and call.req_id in self._pending:
+            self._sub_req_id = call.req_id
+
     def subscribe(
         self,
         on_message: Callable[[dict[str, Any], bool], Any],
@@ -380,10 +399,7 @@ class FramedTransport:
         self._event_handler = on_message
         self._auto_reconnect = True
         if self.state == State.FRAMED:
-            if self.event_channel is None and self._sub_req_id is None:
-                self._sub_req_id = self._register_call(
-                    "events.subscribe", {}, timeout=DEFAULT_CALL_TIMEOUT, internal=True
-                ).req_id
+            self._start_subscribe()
         elif self.state == State.CLOSED and not self._closed:
             self._try_connect()
         self.kick()
@@ -863,16 +879,15 @@ class FramedTransport:
         self._backoff, self._last_heard = self._backoff_initial, self._clock()
         if rest:
             self._decoder.feed(rest)
-        if self._event_handler is not None:
-            self._sub_req_id = self._register_call(
-                "events.subscribe", {}, timeout=DEFAULT_CALL_TIMEOUT, internal=True
-            ).req_id
+        self._start_subscribe()
+        if self.state != State.FRAMED:
+            return False
         for call in list(self._pending.values()):
             if not call.sent:
                 call.sent = True
                 self._tx.extend(encode_frame(0, KIND_DATA, call.payload))
         self._flush_tx()
-        return True
+        return self.state == State.FRAMED
 
     def _decode_frames(self) -> None:
         try:
@@ -882,6 +897,8 @@ class FramedTransport:
             self._drop(exc)
             return
         for ch, kind, payload in frames:
+            if self.state != State.FRAMED:
+                return
             if ch == 0:
                 if kind == KIND_DATA:
                     self._on_control(payload)
@@ -925,12 +942,17 @@ class FramedTransport:
                 self._deferred_replies.append((call.on_reply, res))
 
     def _on_subscribe_reply(self, resp: dict[str, Any]) -> None:
-        if "error" in resp or not isinstance(res := resp.get("result"), dict):
-            self._unknown_frames.clear()
-            self._unknown_bytes = 0
+        if "error" in resp:
+            err: Exception = _rpc_err(resp["error"])
+            log_kitty_error(f"herdr-core events.subscribe failed: {err}")
+            self._drop(err)
             return
-        ch = res.get("channel")
-        if not isinstance(ch, int) or ch <= 0:
+        res = resp.get("result")
+        ch = res.get("channel") if isinstance(res, dict) else None
+        if not isinstance(res, dict) or not isinstance(ch, int) or ch <= 0:
+            err = ProtocolError("herdr-core events.subscribe returned invalid channel")
+            log_kitty_error(str(err))
+            self._drop(err)
             return
         seq = int(res.get("seq") or 0)
         is_reconnect, self._subscribed_once = self._subscribed_once, True
@@ -950,7 +972,7 @@ class FramedTransport:
         self._unknown_frames.clear()
         self._unknown_bytes = 0
         for kind, payload in buffered:
-            if self.event_channel == ch:
+            if self.state == State.FRAMED and self.event_channel == ch:
                 self._on_event_frame(ch, kind, payload)
 
     def _on_event_frame(self, ch: int, kind: int, payload: bytes) -> None:
@@ -958,14 +980,7 @@ class FramedTransport:
             self.event_channel = None
             self._event_buf.clear()
             self._credit.pop(ch, None)
-            if (
-                self.state == State.FRAMED
-                and self._event_handler is not None
-                and self._sub_req_id is None
-            ):
-                self._sub_req_id = self._register_call(
-                    "events.subscribe", {}, timeout=DEFAULT_CALL_TIMEOUT, internal=True
-                ).req_id
+            self._start_subscribe()
             return
         if kind != KIND_DATA:
             return
@@ -974,6 +989,9 @@ class FramedTransport:
             if self._credit[ch] >= CREDIT_THRESHOLD:
                 self._flush_credits(force=False)
                 self._flush_tx()
+        if len(self._event_buf) + len(payload) > MAX_FRAME_PAYLOAD:
+            self._drop(ProtocolError("event stream line exceeded max payload"))
+            return
         self._event_buf.extend(payload)
         while (nl := self._event_buf.find(b"\n")) >= 0:
             line = bytes(self._event_buf[:nl])

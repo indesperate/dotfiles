@@ -343,7 +343,7 @@ class HubBridge:
         try:
             snaps = yield from self._engine.store.get_all_snapshots_flow(on=machine)
         except RECOVERABLE_ERRORS:
-            snaps = cached[1] if cached is not None else {}
+            return cached[1] if cached is not None else {}
         self._detached_snaps_cache[machine] = (time.monotonic(), snaps)
         return snaps
 
