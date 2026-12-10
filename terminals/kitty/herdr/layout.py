@@ -10,6 +10,7 @@ from .common import (
     WindowSnap,
     addr_machine,
     kitty_fdt,
+    make_initial_snapshot,
     make_pane_cmd,
     pane_launch_args,
     term_cwd,
@@ -151,22 +152,9 @@ def build_or_create_session(
         )
         addr = str(created["address"])
         all_terms[addr] = created
-        fresh_snapshot: SessionSnapshot = {
-            "active_tab_index": 0,
-            "tabs": [
-                {
-                    "title": "",
-                    "layout": "splits",
-                    "enabled_layouts": ["splits", "stack"],
-                    "layout_state": None,
-                    "active_hc_id": addr,
-                    "windows": [{"hc_id": addr, "kitty_window_id": 0}],
-                }
-            ],
-        }
         session, _ = _build_kitty_session(
             key,
-            fresh_snapshot,
+            make_initial_snapshot(addr),
             all_terms,
             hc_bin=hc_bin,
             opts=kitty_opts,

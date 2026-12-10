@@ -243,14 +243,13 @@ class HubBridge:
                 window_id=int(raw_wid) if raw_wid is not None else None,
                 cwd=str(payload.get("cwd") or "") or None,
                 hide_hub=hide_hub,
+                hub_window_id=hub_wid,
             )
             if not hide_hub:
                 self.push_hub_snapshot()
             return
         if action == "rerun_task" and payload.get("line"):
-            if old_hc := str(payload.get("hc_id") or ""):
-                with suppress(*RECOVERABLE_ERRORS):
-                    eng.remove_terminals([old_hc])
+            old_hc = str(payload.get("hc_id") or "")
             raw_sess = str(payload.get("session") or "")
             eng.run_task_in_session(
                 str(payload["line"]),
@@ -258,7 +257,11 @@ class HubBridge:
                 machine=addr_machine(old_hc),
                 cwd=str(payload.get("cwd") or "") or None,
                 hide_hub=False,
+                hub_window_id=hub_wid,
             )
+            if old_hc:
+                with suppress(*RECOVERABLE_ERRORS):
+                    eng.remove_terminals([old_hc], hub_window_id=hub_wid)
             self.push_hub_snapshot()
             return
         if action == "attach" and payload.get("hc_id"):
@@ -271,8 +274,15 @@ class HubBridge:
             )
             return
 
-        if action == "rm_terminal" and payload.get("hc_id"):
-            eng.remove_terminals([str(payload["hc_id"])])
+        migrated: tuple[Any, str] | None = None
+        if action == "create" and payload.get("session"):
+            key = parse_session_spec(str(payload["session"]))
+            self.invalidate_detached_cache(key.machine)
+            eng.create_session(key)
+        elif action == "rm_terminal" and payload.get("hc_id"):
+            migrated = eng.remove_terminals(
+                [str(payload["hc_id"])], hub_window_id=hub_wid
+            )
         elif action == "rm_terminals" and payload.get("hc_ids"):
             raw_ids = payload["hc_ids"]
             if not isinstance(raw_ids, list):
@@ -280,7 +290,7 @@ class HubBridge:
             hc_ids = [str(x) for x in raw_ids if x]
             if not hc_ids:
                 raise ValueError("hc_ids cannot be empty.")
-            eng.remove_terminals(hc_ids)
+            migrated = eng.remove_terminals(hc_ids, hub_window_id=hub_wid)
         elif action == "rename" and payload.get("session") and payload.get("new_name"):
             key = parse_session_spec(str(payload["session"]))
             self.invalidate_detached_cache(key.machine)
@@ -288,9 +298,18 @@ class HubBridge:
         elif action == "rm" and payload.get("session"):
             key = parse_session_spec(str(payload["session"]))
             self.invalidate_detached_cache(key.machine)
-            eng.delete_session(key)
+            migrated = eng.delete_session(key, hub_window_id=hub_wid)
         else:
             raise ValueError(f"Unsupported hub-action: {action!r}")
+
+        if migrated is not None:
+            new_hub_win, view = migrated
+            self.push_hub_snapshot(
+                shown=True,
+                view=view,
+                target_wid=int(new_hub_win.id) if new_hub_win is not None else None,
+            )
+            return
         self.push_hub_snapshot()
 
     def collect_kitty_windows(
@@ -375,7 +394,7 @@ class HubBridge:
                 tab_info = tab_info_from_snap(
                     tab_snap,
                     active=(idx == active_idx),
-                    live_hc_ids=restorable_ids if restorable_ids else None,
+                    live_hc_ids=restorable_ids if hc_listing is not None else None,
                 )
                 if tab_info is not None:
                     tabs.append(tab_info)

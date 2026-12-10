@@ -132,6 +132,7 @@ class _StatusHandler(Handler):
         self._last_hover_cell: tuple[int, int] | None = None
         self._hit_map = HitMap()
         self._pending_tile_key = ""
+        self._pending_select_key = ""
 
         self.mode = Mode.NORMAL
         self.prompt: PromptState | None = None
@@ -242,7 +243,13 @@ class _StatusHandler(Handler):
             self.selected_key = chosen.key if chosen is not None else ""
             self._sync_focused_pane()
             return
-        if not any(r.key == prev_key for r in self.rows):
+        if self._pending_select_key and any(
+            r.key == self._pending_select_key for r in self.rows
+        ):
+            self.selected_key = self._pending_select_key
+            self._pending_select_key = ""
+            self.detail_focus, self.detail_sel_idx = False, 0
+        elif not any(r.key == prev_key for r in self.rows):
             chosen = self._default_row(self._focused_pane)
             self.selected_key = chosen.key if chosen is not None else ""
             self.detail_focus, self.detail_sel_idx = False, 0
@@ -327,11 +334,14 @@ class _StatusHandler(Handler):
             ):
                 _, ok_note = self._pending_action
                 self._pending_action = None
+                if err:
+                    self._pending_select_key = ""
                 if not self._closing:
                     self.status_note = err or ok_note
                     if not self._hiding:
                         self._draw()
             elif err and not self._closing:
+                self._pending_select_key = ""
                 self.status_note = err
                 if not self._hiding:
                     self._draw()
@@ -353,6 +363,7 @@ class _StatusHandler(Handler):
             self._focused_pane = target
         if shown or pane_changed:
             self._hiding = False
+            self._pending_select_key = ""
             self._anim_frame = self._tree_scroll = self._agent_scroll = 0
             self.mode, self.prompt, self.confirm, self.status_note = (
                 Mode.NORMAL,
@@ -508,7 +519,12 @@ class _StatusHandler(Handler):
                 self._draw()
                 return
             self.mode, self.prompt = Mode.NORMAL, None
-            self.run_action({"action": "open", "session": full})
+            self._pending_select_key = f"session:{full}"
+            self.run_action(
+                {"action": "create", "session": full},
+                ok_note=f"created {full}",
+            )
+            self._draw()
             return
 
         try:
@@ -526,7 +542,8 @@ class _StatusHandler(Handler):
             self._draw()
             return
         old = pr.session_key
-        self.mode, self.prompt, self.selected_key = Mode.NORMAL, None, f"session:{full}"
+        self.mode, self.prompt = Mode.NORMAL, None
+        self._pending_select_key = f"session:{full}"
         self.run_action(
             {"action": "rename", "session": old, "new_name": short},
             ok_note=f"renamed to {full}",
@@ -622,12 +639,14 @@ class _StatusHandler(Handler):
                 "action": "new_pane",
                 "session": tile.session,
                 "location": {"t": "tab", "|": "vsplit", "-": "hsplit"}[key],
+                "hide_hub": False,
             }
             if tile.entry.window_id is not None:
                 payload["window_id"] = tile.entry.window_id
             if tile.entry.cwd:
                 payload["cwd"] = tile.entry.cwd
-            self.run_action(payload)
+            note = {"t": "created tab", "|": "split right", "-": "split down"}[key]
+            self.run_action(payload, ok_note=note)
         elif key == "r":
             if row.kind == "session":
                 m, short = split_session_display(row.entry.session)

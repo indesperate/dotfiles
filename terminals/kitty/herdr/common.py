@@ -469,6 +469,29 @@ def snapshot_layout_payload(snapshot: SessionSnapshot) -> dict[str, Any]:
     }
 
 
+def make_single_tab_snap(hc_id: str, *, title: str = "") -> TabSnap:
+    return {
+        "title": title,
+        "layout": "splits",
+        "enabled_layouts": ["splits", "stack"],
+        "layout_state": None,
+        "active_hc_id": hc_id,
+        "windows": [{"hc_id": hc_id, "kitty_window_id": 0}],
+    }
+
+
+def make_initial_snapshot(
+    hc_id: str, *, updated_ms: int | None = None
+) -> SessionSnapshot:
+    snap: SessionSnapshot = {
+        "active_tab_index": 0,
+        "tabs": [make_single_tab_snap(hc_id)],
+    }
+    if updated_ms is not None:
+        snap["updated_ms"] = updated_ms
+    return snap
+
+
 def _opt_int(val: Any) -> int | None:
     return int(val) if val is not None else None
 
