@@ -629,17 +629,11 @@ def _clamp_scroll(sel: int | None, scroll: int, total: int, cap: int) -> int:
     return max(0, min(scroll, total - cap))
 
 
-def _list_layout(
-    cap: int, *, top_pad_pref: bool, bot_pad_pref: bool, allow_gap: bool
-) -> tuple[int, int, int]:
-    """Return (gap_rows, visible_items, top_pad) for 1-row boxes inside `cap` rows."""
-    if not allow_gap or cap < 3:
-        return 0, max(1, cap), 0
-    tp = 1 if top_pad_pref else 0
-    bp = 1 if bot_pad_pref else 0
-    if (vis := (cap - tp - bp + 1) // 2) >= 1:
-        return 1, vis, tp
-    return 1, 1, 0
+def _card_layout(cap: int, *, allow_half: bool) -> tuple[int, int]:
+    """Return (card_h, visible_items) for ▄/▀ half-block cards (3 rows) or 1-row fallback."""
+    if allow_half and cap >= 3:
+        return 3, cap // 3
+    return 1, max(1, cap)
 
 
 def _surface_bg(
@@ -659,10 +653,18 @@ def _surface_bg(
     return T.TILE_ACTIVE_BG if is_active else T.TILE_BG
 
 
-def _wrap_surface_row(inner_segs: Sequence[T.Seg], width: int, *, bg: str) -> str:
+def _wrap_surface_card(
+    inner_segs: Sequence[T.Seg], width: int, *, bg: str, card_h: int
+) -> list[str]:
     if width <= 2:
-        return T.fit_segs(inner_segs, width, fill_bg=bg)
-    return f" {T.fit_segs(inner_segs, width - 2, fill_bg=bg)} "
+        return [T.fit_segs(inner_segs, width, fill_bg=bg)] * card_h
+    inner_w = width - 2
+    mid = f" {T.fit_segs(inner_segs, inner_w, fill_bg=bg)} "
+    if card_h >= 3:
+        top = f" {T.style('▄' * inner_w, fg=bg)} "
+        bot = f" {T.style('▀' * inner_w, fg=bg)} "
+        return [top, mid, bot]
+    return [mid]
 
 
 def _box_gutter(
@@ -708,7 +710,7 @@ def _summary_icon_seg(
     return None
 
 
-def _render_machine_row(
+def _render_machine_card(
     m: MachineItem,
     digit: int | None,
     width: int,
@@ -717,8 +719,8 @@ def _render_machine_row(
     is_hov: bool,
     rail_focus: bool,
     frame: int,
-    seam: str,
-) -> str:
+    card_h: int,
+) -> list[str]:
     is_local = m.key == MACHINE_LOCAL
     offline = m.state not in ("connected", "connecting")
     icon = T.ICON_LOCAL if is_local else (T.ICON_OFFLINE if offline else T.ICON_REMOTE)
@@ -729,6 +731,7 @@ def _render_machine_row(
         is_hov=is_hov,
         is_offline=offline,
     )
+    seam = "#000000" if card_h == 1 else ""
     gutter = _box_gutter(
         digit,
         is_sel=is_sel,
@@ -776,7 +779,7 @@ def _render_machine_row(
         *([T.Seg(" " * pad, "", bg, ul_color=seam)] if pad else []),
         *badge,
     ]
-    return _wrap_surface_row(inner, width, bg=bg)
+    return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
 
 
 def _render_machine_rail(
@@ -787,39 +790,33 @@ def _render_machine_rail(
     hit_map: HitMap,
 ) -> tuple[list[str], int]:
     sel_idx = next((i for i, m in enumerate(machines) if m.key == st.active_machine), 0)
-    gap, vis_cap, top_pad = _list_layout(
-        height, top_pad_pref=True, bot_pad_pref=False, allow_gap=height >= 4
-    )
+    card_h, vis_cap = _card_layout(height, allow_half=height >= 4)
     r_scr = _clamp_scroll(sel_idx, st.rail_scroll, len(machines), vis_cap)
-    seam = "" if gap else "#000000"
     blank = " " * width
-    lines: list[str] = [blank] * top_pad
+    lines: list[str] = []
     for pos, m in enumerate(machines[r_scr : r_scr + vis_cap]):
-        if pos > 0 and gap and len(lines) < height:
-            lines.append(blank)
-        if len(lines) >= height:
-            break
         idx = r_scr + pos
         digit = idx + 1 if idx < 9 else None
         is_sel = m.key == st.active_machine
-        hit_map.rail_rows[1 + len(lines)] = m.key
-        lines.append(
-            _render_machine_row(
-                m,
-                digit,
-                width,
-                is_sel=is_sel,
-                is_hov=m.key == st.hover_rail and not is_sel,
-                rail_focus=st.rail_focus,
-                frame=st.frame,
-                seam=seam,
-            )
-        )
+        for cl in _render_machine_card(
+            m,
+            digit,
+            width,
+            is_sel=is_sel,
+            is_hov=m.key == st.hover_rail and not is_sel,
+            rail_focus=st.rail_focus,
+            frame=st.frame,
+            card_h=card_h,
+        ):
+            if len(lines) >= height:
+                break
+            hit_map.rail_rows[1 + len(lines)] = m.key
+            lines.append(cl)
     lines.extend([blank] * max(0, height - len(lines)))
     return lines[:height], r_scr
 
 
-def _render_left_row(
+def _render_left_card(
     row: LeftRow,
     width: int,
     *,
@@ -828,9 +825,10 @@ def _render_left_row(
     left_active: bool,
     in_tree: bool,
     frame: int,
-    seam: str,
-) -> str:
+    card_h: int,
+) -> list[str]:
     e = row.entry
+    seam = "#000000" if card_h == 1 else ""
     inner_w = max(4, width - 2)
     if row.kind == "session":
         is_open = e.state == "open"
@@ -886,7 +884,7 @@ def _render_left_row(
             *([T.Seg(" " * pad, "", bg, ul_color=seam)] if pad else []),
             *counts,
         ]
-        return _wrap_surface_row(inner, width, bg=bg)
+        return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
 
     bg = _surface_bg(
         is_sel=is_sel,
@@ -924,7 +922,7 @@ def _render_left_row(
             ul_color=seam,
         ),
     ]
-    return _wrap_surface_row(inner, width, bg=bg)
+    return _wrap_surface_card(inner, width, bg=bg, card_h=card_h)
 
 
 def _render_left_pane(
@@ -933,10 +931,10 @@ def _render_left_pane(
     sess_pairs = [(i, r) for i, r in enumerate(st.rows) if r.pane == HUB_VIEW_TREE]
     prog_pairs = [(i, r) for i, r in enumerate(st.rows) if r.pane == HUB_VIEW_INBOX]
     avail = max(2, height - 1)
-    use_gap = avail >= 6
-    if use_gap:
-        s_want = (1 + len(sess_pairs) * 2) if sess_pairs else 3
-        p_want = (len(prog_pairs) * 2) if prog_pairs else 2
+    use_half = avail >= 6
+    if use_half:
+        s_want = (len(sess_pairs) * 3) if sess_pairs else 3
+        p_want = (len(prog_pairs) * 3) if prog_pairs else 2
     else:
         s_want = max(1, len(sess_pairs))
         p_want = max(1, len(prog_pairs))
@@ -947,12 +945,8 @@ def _render_left_pane(
         s_cap = min(s_want, max(min(s_want, avail // 2), avail - p_want))
         p_cap = max(1, avail - s_cap)
 
-    s_gap, s_vis, s_tp = _list_layout(
-        s_cap, top_pad_pref=True, bot_pad_pref=True, allow_gap=use_gap
-    )
-    p_gap, p_vis, p_tp = _list_layout(
-        p_cap, top_pad_pref=True, bot_pad_pref=False, allow_gap=use_gap
-    )
+    s_card_h, s_vis = _card_layout(s_cap, allow_half=use_half)
+    p_card_h, p_vis = _card_layout(p_cap, allow_half=use_half)
 
     sel_s = next(
         (p for p, (_, r) in enumerate(sess_pairs) if r.key == st.selected_key), None
@@ -967,24 +961,26 @@ def _render_left_pane(
     blank = " " * width
     lines: list[str] = []
 
-    def _add_row(row_idx: int, r: LeftRow, *, seam: str) -> None:
+    def _add_card(row_idx: int, r: LeftRow, *, card_h: int, limit: int) -> None:
         is_sel = r.key == st.selected_key
-        hit_map.left_rows[1 + len(lines)] = row_idx
-        lines.append(
-            _render_left_row(
-                r,
-                width,
-                is_sel=is_sel,
-                is_hov=r.key == st.hover_left and not is_sel,
-                left_active=left_active,
-                in_tree=in_tree,
-                frame=st.frame,
-                seam=seam,
-            )
-        )
+        for cl in _render_left_card(
+            r,
+            width,
+            is_sel=is_sel,
+            is_hov=r.key == st.hover_left and not is_sel,
+            left_active=left_active,
+            in_tree=in_tree,
+            frame=st.frame,
+            card_h=card_h,
+        ):
+            if len(lines) >= limit:
+                break
+            hit_map.left_rows[1 + len(lines)] = row_idx
+            lines.append(cl)
 
-    lines.extend([blank] * min(s_tp, s_cap))
     if not sess_pairs:
+        if use_half and s_cap >= 2:
+            lines.append(blank)
         if len(lines) < s_cap:
             lines.append(
                 T.fit_segs(
@@ -993,13 +989,8 @@ def _render_left_pane(
                 )
             )
     else:
-        s_seam = "" if s_gap else "#000000"
-        for pos, (row_idx, r) in enumerate(sess_pairs[t_scr : t_scr + s_vis]):
-            if pos > 0 and s_gap and len(lines) < s_cap:
-                lines.append(blank)
-            if len(lines) >= s_cap:
-                break
-            _add_row(row_idx, r, seam=s_seam)
+        for row_idx, r in sess_pairs[t_scr : t_scr + s_vis]:
+            _add_card(row_idx, r, card_h=s_card_h, limit=s_cap)
     lines.extend([blank] * max(0, s_cap - len(lines)))
 
     prog_col = (
@@ -1027,8 +1018,9 @@ def _render_left_pane(
         )
     )
 
-    lines.extend([blank] * min(p_tp, max(0, height - len(lines))))
     if not prog_pairs:
+        if use_half and len(lines) + 2 <= height:
+            lines.append(blank)
         if len(lines) < height:
             lines.append(
                 T.fit_segs(
@@ -1041,13 +1033,10 @@ def _render_left_pane(
                 )
             )
     else:
-        p_seam = "" if p_gap else "#000000"
-        for pos, (row_idx, r) in enumerate(prog_pairs[a_scr : a_scr + p_vis]):
-            if pos > 0 and p_gap and len(lines) < height:
-                lines.append(blank)
+        for row_idx, r in prog_pairs[a_scr : a_scr + p_vis]:
             if len(lines) >= height:
                 break
-            _add_row(row_idx, r, seam=p_seam)
+            _add_card(row_idx, r, card_h=p_card_h, limit=height)
     lines.extend([blank] * max(0, height - len(lines)))
     return lines[:height], t_scr, a_scr
 
