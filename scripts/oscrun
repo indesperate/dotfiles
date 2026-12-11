@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# Wrap a command (or emit a one-shot report) using OSC 7501 Program Status.
+
+set -uo pipefail
+
+readonly MAX_APP_BYTES=32
+readonly MAX_ID_BYTES=128
+readonly MAX_TITLE_BYTES=192
+readonly MAX_MSG_BYTES=2048
+
+usage() {
+    cat <<'EOF'
+Usage:
+  oscrun [OPTIONS] [--] COMMAND [ARGS...]
+  oscrun --emit STATE [OPTIONS]
+
+Run COMMAND while reporting OSC 7501 Program Status to the terminal:
+  - working before starting COMMAND
+  - done on exit 0
+  - error on non-zero exit or fatal signal
+  - clear when interrupted or cancelled (SIGINT/SIGTERM/SIGHUP/SIGQUIT)
+
+Options:
+  -a, --app NAME         Program id ([A-Za-z0-9_.+-]{1,32}; default: inferred from COMMAND)
+  -i, --id PATH          Record id path (e.g. build/test; default: root record)
+  -t, --title TEXT       Short label for the record (useful with --id)
+  -m, --msg TEXT         Message for working or --emit state (default: COMMAND)
+      --done-msg TEXT    Override message on exit 0
+      --error-msg TEXT   Override message on non-zero exit
+  -p, --progress 0..100  Progress percentage (with working or blocked)
+  -k, --kind KIND        Blocked kind: permission | question | auth (with --emit blocked)
+      --emit STATE       Emit one report (idle|working|done|blocked|error|clear) and exit
+      --no-duration      Omit elapsed duration from default done/error messages
+      --force            Emit to stderr even when no TTY is attached
+  -h, --help             Show this help and exit
+
+Environment:
+  OSCRUN_DISABLE=1       Run COMMAND without emitting OSC 7501 sequences
+EOF
+}
+
+fail_usage() {
+    printf 'oscrun: %s\n' "$1" >&2
+    printf "Run 'oscrun --help' for usage.\n" >&2
+    exit 2
+}
+
+is_valid_app() {
+    local LC_ALL=C
+    [[ $1 =~ ^[A-Za-z0-9_.+-]{1,32}$ ]]
+}
+
+is_valid_id() {
+    local LC_ALL=C
+    local val=$1
+    ((${#val} > 0 && ${#val} <= MAX_ID_BYTES)) || return 1
+    [[ $val =~ ^[A-Za-z0-9_.+-]{1,32}(/[A-Za-z0-9_.+-]{1,32}){0,7}$ ]]
+}
+
+is_valid_progress() {
+    local LC_ALL=C
+    [[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
+}
+
+sanitize_text() {
+    local LC_ALL=C
+    local text=$1
+    # OSC 7501 terminals discard reports whose decoded text contains C0/DEL/C1 controls.
+    text=${text//[$'\x01'-$'\x1f'$'\x7f']/ }
+    text=${text//$'\xc2'[$'\x80'-$'\x9f']/ }
+    text=${text#"${text%%[![:space:]]*}"}
+    text=${text%"${text##*[![:space:]]}"}
+    REPLY=$text
+}
+
+truncate_utf8() {
+    local LC_ALL=C
+    local text=$1 max_bytes=$2
+    if ((${#text} <= max_bytes)); then
+        REPLY=$text
+        return
+    fi
+    if ((max_bytes <= 0)); then
+        REPLY=""
+        return
+    fi
+    local n=$((max_bytes - 3))
+    if ((n <= 0)); then
+        n=$max_bytes
+        while ((n > 0)) && [[ ${text:n:1} == [$'\x80'-$'\xbf'] ]]; do
+            ((n--))
+        done
+        REPLY=${text:0:n}
+        return
+    fi
+    while ((n > 0)) && [[ ${text:n:1} == [$'\x80'-$'\xbf'] ]]; do
+        ((n--))
+    done
+    text=${text:0:n}
+    text=${text%"${text##*[![:space:]]}"}
+    REPLY="${text}"$'\xe2\x80\xa6'
+}
+
+encode_b64_text() {
+    local max_bytes=$2
+    sanitize_text "$1"
+    truncate_utf8 "$REPLY" "$max_bytes"
+    if [[ -z $REPLY ]]; then
+        REPLY=""
+        return
+    fi
+    REPLY=$(printf '%s' "$REPLY" | base64 | tr -d '\r\n')
+}
+
+emit_report() {
+    local state=$1 record_id=$2 app=$3 title=$4 msg=$5 kind=$6 progress=$7 force=$8
+    case "${OSCRUN_DISABLE:-}" in
+        1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 0 ;;
+        *) ;;
+    esac
+
+    local body="state=${state}"
+    if [[ -n $record_id ]]; then
+        body+=":id=${record_id}"
+    fi
+    if [[ $state != clear ]]; then
+        if [[ -n $app ]]; then
+            body+=":app=${app}"
+        fi
+        if [[ $state == blocked && -n $kind ]]; then
+            body+=":kind=${kind}"
+        fi
+        if [[ ($state == working || $state == blocked) && -n $progress ]]; then
+            body+=":progress=$((10#$progress))"
+        fi
+        if [[ -n $title ]]; then
+            encode_b64_text "$title" "$MAX_TITLE_BYTES"
+            if [[ -n $REPLY ]]; then
+                body+=":title=${REPLY}"
+            fi
+        fi
+        if [[ -n $msg ]]; then
+            encode_b64_text "$msg" "$MAX_MSG_BYTES"
+            if [[ -n $REPLY ]]; then
+                body+=":msg=${REPLY}"
+            fi
+        fi
+    fi
+
+    local seq
+    if [[ -n ${TMUX:-} ]]; then
+        # Double ESC inside tmux DCS passthrough so the outer terminal receives ST intact.
+        seq=$'\x1bPtmux;\x1b\x1b]7501;'${body}$'\x1b\x1b\\\x1b\\'
+    else
+        seq=$'\x1b]7501;'${body}$'\x1b\\'
+    fi
+
+    if [[ -t 2 ]]; then
+        printf '%s' "$seq" >&2 2>/dev/null || true
+    elif [[ -t 1 ]]; then
+        printf '%s' "$seq" 2>/dev/null || true
+    elif ((force)); then
+        printf '%s' "$seq" >&2 2>/dev/null || true
+    else
+        { printf '%s' "$seq" >/dev/tty; } 2>/dev/null || true
+    fi
+}
+
+wrapper_flag_takes_arg() {
+    local wrapper=$1 flag=$2
+    case "$wrapper:$flag" in
+        env:-u | env:-C | env:-S | env:--unset | env:--chdir | env:--split-string) return 0 ;;
+        sudo:-u | sudo:-g | sudo:-C | sudo:-D | sudo:-h | sudo:-p | sudo:-r | sudo:-t | sudo:-T | sudo:-U | sudo:-R) return 0 ;;
+        doas:-u | doas:-C) return 0 ;;
+        nice:-n | nice:--adjustment) return 0 ;;
+        timeout:-k | timeout:-s | timeout:--kill-after | timeout:--signal) return 0 ;;
+        ionice:-c | ionice:-n | ionice:-p | ionice:-P | ionice:-u) return 0 ;;
+        stdbuf:-i | stdbuf:-o | stdbuf:-e | stdbuf:--input | stdbuf:--output | stdbuf:--error) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+sanitize_app() {
+    local LC_ALL=C
+    local name=$1
+    name=${name//[^A-Za-z0-9_.+-]/-}
+    while [[ $name == -* ]]; do name=${name#-}; done
+    while [[ $name == *- ]]; do name=${name%-}; done
+    REPLY=${name:0:$MAX_APP_BYTES}
+}
+
+infer_app() {
+    local cmd=("$@")
+    local idx=0 n=${#cmd[@]} token base arg
+    while ((idx < n)); do
+        token=${cmd[idx]}
+        base=${token##*/}
+        case "$base" in
+            env | sudo | doas | nice | timeout | ionice | stdbuf | nohup | command | exec | time)
+                ((idx++))
+                while ((idx < n)); do
+                    arg=${cmd[idx]}
+                    if [[ $arg == -- ]]; then
+                        ((idx++))
+                        break
+                    fi
+                    if [[ $base == env && $arg == *=* && $arg != -* ]]; then
+                        ((idx++))
+                        continue
+                    fi
+                    if [[ $arg == -* && $arg != - ]]; then
+                        ((idx++))
+                        if wrapper_flag_takes_arg "$base" "$arg" && ((idx < n)); then
+                            ((idx++))
+                        fi
+                        continue
+                    fi
+                    break
+                done
+                # `timeout` takes a positional DURATION before the wrapped command.
+                if [[ $base == timeout && idx -lt n ]]; then
+                    ((idx++))
+                fi
+                continue
+                ;;
+            *)
+                sanitize_app "$base"
+                return
+                ;;
+        esac
+    done
+    local first=${cmd[0]:-}
+    sanitize_app "${first##*/}"
+}
+
+format_token() {
+    local tok=$1
+    if [[ -z $tok ]]; then
+        REPLY="''"
+    elif [[ $tok == *[[:space:]]* ]]; then
+        REPLY="'${tok//\'/\'\\\'\'}'"
+    else
+        REPLY=$tok
+    fi
+}
+
+format_command() {
+    local cmd=("$@")
+    local first=${cmd[0]}
+    local first_base=${first##*/}
+    if ((${#cmd[@]} >= 3)); then
+        case "$first_base" in
+            sh | bash | zsh | fish | dash | ash | nu)
+                if [[ ${cmd[1]} == -c || ${cmd[1]} == -lc ]]; then
+                    REPLY=${cmd[2]}
+                    return
+                fi
+                ;;
+            *) ;;
+        esac
+    fi
+    if [[ $first == /* ]]; then
+        first=$first_base
+    fi
+    format_token "$first"
+    local out=$REPLY i
+    for ((i = 1; i < ${#cmd[@]}; i++)); do
+        format_token "${cmd[i]}"
+        out+=" $REPLY"
+    done
+    REPLY=$out
+}
+
+now_ms() {
+    local LC_ALL=C
+    if [[ -n ${EPOCHREALTIME:-} ]]; then
+        local t=$EPOCHREALTIME
+        local sec=${t%[.,]*}
+        local frac=${t#*[.,]}
+        REPLY=$((sec * 1000 + 10#${frac:0:3}))
+    else
+        REPLY=$((SECONDS * 1000))
+    fi
+}
+
+format_duration_ms() {
+    local ms=$1
+    if ((ms < 0)); then ms=0; fi
+    if ((ms < 100)); then
+        REPLY="${ms}ms"
+        return
+    fi
+    if ((ms < 10000)); then
+        local tenths=$(((ms + 50) / 100))
+        if ((tenths < 100)); then
+            REPLY="$((tenths / 10)).$((tenths % 10))s"
+            return
+        fi
+    fi
+    local total=$(((ms + 500) / 1000))
+    if ((total < 60)); then
+        REPLY="${total}s"
+        return
+    fi
+    local mins=$((total / 60)) secs=$((total % 60))
+    if ((mins < 60)); then
+        if ((secs > 0)); then
+            REPLY="${mins}m ${secs}s"
+        else
+            REPLY="${mins}m"
+        fi
+        return
+    fi
+    local hours=$((mins / 60)) rem=$((mins % 60))
+    if ((rem > 0)); then
+        REPLY="${hours}h ${rem}m"
+    else
+        REPLY="${hours}h"
+    fi
+}
+
+format_with_suffix() {
+    local LC_ALL=C
+    local base suffix tail tail_bytes head
+    sanitize_text "$1"
+    base=$REPLY
+    sanitize_text "$2"
+    suffix=$REPLY
+    if [[ -z $suffix ]]; then
+        truncate_utf8 "$base" "$MAX_MSG_BYTES"
+        return
+    fi
+    if [[ -z $base ]]; then
+        truncate_utf8 "$suffix" "$MAX_MSG_BYTES"
+        return
+    fi
+    tail=" (${suffix})"
+    tail_bytes=${#tail}
+    if ((tail_bytes >= MAX_MSG_BYTES)); then
+        truncate_utf8 "$suffix" "$MAX_MSG_BYTES"
+        return
+    fi
+    truncate_utf8 "$base" "$((MAX_MSG_BYTES - tail_bytes))"
+    head=$REPLY
+    if [[ -n $head ]]; then
+        REPLY="${head}${tail}"
+    else
+        REPLY=$suffix
+    fi
+}
+
+main() {
+    local opt_app="" opt_app_set=0
+    local opt_id="" opt_id_set=0
+    local opt_title=""
+    local opt_msg="" opt_msg_set=0
+    local opt_done_msg="" opt_done_msg_set=0
+    local opt_error_msg="" opt_error_msg_set=0
+    local opt_progress="" opt_progress_set=0
+    local opt_kind="" opt_kind_set=0
+    local opt_emit="" opt_emit_set=0
+    local opt_no_duration=0
+    local opt_force=0
+
+    while (($# > 0)); do
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -a | --app)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_app=$2
+                opt_app_set=1
+                shift 2
+                ;;
+            --app=*)
+                opt_app=${1#*=}
+                opt_app_set=1
+                shift
+                ;;
+            -i | --id)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_id=$2
+                opt_id_set=1
+                shift 2
+                ;;
+            --id=*)
+                opt_id=${1#*=}
+                opt_id_set=1
+                shift
+                ;;
+            -t | --title)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_title=$2
+                shift 2
+                ;;
+            --title=*)
+                opt_title=${1#*=}
+                shift
+                ;;
+            -m | --msg)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_msg=$2
+                opt_msg_set=1
+                shift 2
+                ;;
+            --msg=*)
+                opt_msg=${1#*=}
+                opt_msg_set=1
+                shift
+                ;;
+            --done-msg)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_done_msg=$2
+                opt_done_msg_set=1
+                shift 2
+                ;;
+            --done-msg=*)
+                opt_done_msg=${1#*=}
+                opt_done_msg_set=1
+                shift
+                ;;
+            --error-msg)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_error_msg=$2
+                opt_error_msg_set=1
+                shift 2
+                ;;
+            --error-msg=*)
+                opt_error_msg=${1#*=}
+                opt_error_msg_set=1
+                shift
+                ;;
+            -p | --progress)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_progress=$2
+                opt_progress_set=1
+                shift 2
+                ;;
+            --progress=*)
+                opt_progress=${1#*=}
+                opt_progress_set=1
+                shift
+                ;;
+            -k | --kind)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_kind=$2
+                opt_kind_set=1
+                shift 2
+                ;;
+            --kind=*)
+                opt_kind=${1#*=}
+                opt_kind_set=1
+                shift
+                ;;
+            --emit)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_emit=$2
+                opt_emit_set=1
+                shift 2
+                ;;
+            --emit=*)
+                opt_emit=${1#*=}
+                opt_emit_set=1
+                shift
+                ;;
+            --no-duration)
+                opt_no_duration=1
+                shift
+                ;;
+            --force)
+                opt_force=1
+                shift
+                ;;
+            -*)
+                fail_usage "unknown option: $1"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    if ((opt_app_set)) && ! is_valid_app "$opt_app"; then
+        fail_usage "invalid --app '${opt_app}' (expected [A-Za-z0-9_.+-]{1,32})"
+    fi
+    if ((opt_id_set)) && ! is_valid_id "$opt_id"; then
+        fail_usage "invalid --id '${opt_id}' (expected 1-8 '/'-separated segments of [A-Za-z0-9_.+-]{1,32}, max 128 bytes)"
+    fi
+    if ((opt_progress_set)) && ! is_valid_progress "$opt_progress"; then
+        fail_usage "invalid --progress '${opt_progress}' (expected integer 0..100)"
+    fi
+    if ((opt_kind_set)); then
+        case "$opt_kind" in
+            permission | question | auth) ;;
+            *) fail_usage "invalid --kind '${opt_kind}' (expected permission, question, or auth)" ;;
+        esac
+    fi
+
+    if ((opt_emit_set)); then
+        case "$opt_emit" in
+            idle | working | done | blocked | error | clear) ;;
+            *) fail_usage "invalid --emit state '${opt_emit}' (expected idle, working, done, blocked, error, or clear)" ;;
+        esac
+        (($# == 0)) || fail_usage "--emit does not accept a COMMAND"
+        if ((opt_kind_set)) && [[ $opt_emit != blocked ]]; then
+            fail_usage "--kind is only valid with --emit blocked"
+        fi
+        if ((opt_progress_set)) && [[ $opt_emit != working && $opt_emit != blocked ]]; then
+            fail_usage "--progress is only valid with --emit working or blocked"
+        fi
+        emit_report "$opt_emit" "$opt_id" "$opt_app" "$opt_title" "$opt_msg" "$opt_kind" "$opt_progress" "$opt_force"
+        exit 0
+    fi
+
+    if ((opt_kind_set)); then
+        fail_usage "--kind is only valid with --emit blocked"
+    fi
+    (($# > 0)) || fail_usage "missing COMMAND (or use --emit STATE)"
+
+    local app=$opt_app
+    if ((!opt_app_set)); then
+        infer_app "$@"
+        app=$REPLY
+    fi
+
+    local base_msg=$opt_msg
+    if ((!opt_msg_set)); then
+        format_command "$@"
+        base_msg=$REPLY
+    fi
+
+    local got_sig=""
+    trap 'got_sig=INT' INT
+    trap 'got_sig=TERM' TERM
+    trap 'got_sig=HUP' HUP
+    trap 'got_sig=QUIT' QUIT
+
+    now_ms
+    local start_ms=$REPLY
+
+    emit_report working "$opt_id" "$app" "$opt_title" "$base_msg" "" "$opt_progress" "$opt_force"
+
+    local rc=0
+    "$@" || rc=$?
+
+    now_ms
+    format_duration_ms "$((REPLY - start_ms))"
+    local dur=$REPLY
+
+    if ((rc == 0)); then
+        local done_msg
+        if ((opt_done_msg_set)); then
+            done_msg=$opt_done_msg
+        elif ((opt_no_duration)); then
+            done_msg=$base_msg
+        else
+            format_with_suffix "$base_msg" "$dur"
+            done_msg=$REPLY
+        fi
+        emit_report "done" "$opt_id" "$app" "$opt_title" "$done_msg" "" "" "$opt_force"
+        exit 0
+    fi
+
+    if [[ ($got_sig == INT && $rc -eq 130) || ($got_sig == TERM && $rc -eq 143) || ($got_sig == HUP && $rc -eq 129) || ($got_sig == QUIT && $rc -eq 131) ]]; then
+        emit_report clear "$opt_id" "" "" "" "" "" "$opt_force"
+        if [[ $got_sig != QUIT ]]; then
+            trap - "$got_sig"
+            kill -s "$got_sig" "$$"
+        fi
+        exit "$rc"
+    fi
+
+    local reason="exit ${rc}"
+    if ((rc > 128 && rc < 192)); then
+        local sig_name
+        if sig_name=$(kill -l "$((rc - 128))" 2>/dev/null); then
+            reason="exit ${rc} (SIG${sig_name#SIG})"
+        fi
+    fi
+
+    local error_msg
+    if ((opt_error_msg_set)); then
+        error_msg=$opt_error_msg
+    else
+        local suffix=$reason
+        if ((!opt_no_duration)); then
+            suffix="${reason}, ${dur}"
+        fi
+        format_with_suffix "$base_msg" "$suffix"
+        error_msg=$REPLY
+    fi
+
+    emit_report error "$opt_id" "$app" "$opt_title" "$error_msg" "" "" "$opt_force"
+    exit "$rc"
+}
+
+main "$@"

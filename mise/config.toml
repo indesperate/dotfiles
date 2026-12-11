@@ -151,6 +151,11 @@ dotfiles.default_mode = "copy"
   { os = "linux", target = "~/.local/bin/api-key" },
 ] }
 
+# oscrun
+"scripts/oscrun" = { mode = "copy", permissions = "0755", variants = [
+  { os = "linux", target = "~/.local/bin/oscrun" },
+] }
+
 # yank
 "scripts/yank" = { mode = "copy", permissions = "0755", variants = [
   { os = "linux", target = "~/.local/bin/yank" },
