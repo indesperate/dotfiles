@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 _F = TypeVar("_F", bound="Callable[..., Any]")
-_SKIP_LAUNCH_BINS = WRAPPER_BIN_NAMES | {"kitty", "kitten"}
+_SKIP_LAUNCH_BINS = WRAPPER_BIN_NAMES | {"kitty", "kitten", "kitty-herdr"}
 
 
 def _load_result_handler() -> Any:

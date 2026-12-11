@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import importlib
 import json
 import os
@@ -20,7 +19,6 @@ HUB_WIDTH_PCT = 80
 HUB_HEIGHT_PCT = 65
 PEEK_WIDTH_PCT = 82
 PEEK_HEIGHT_PCT = 78
-HUB_MIN_ROWS = 4
 HUB_VIEW_INBOX = "inbox"
 HUB_VIEW_TREE = "tree"
 
@@ -343,18 +341,6 @@ def encode_hub_dcs(msg: dict[str, Any]) -> bytes:
     return b"\x1bP" + body + b"\x1b\\"
 
 
-def encode_hub_osc(payload: dict[str, Any]) -> bytes:
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    b64 = base64.b64encode(raw)
-    return (
-        b"\x1b]1337;SetUserVar="
-        + USER_VAR_HC_ACTION.encode("ascii")
-        + b"="
-        + b64
-        + b"\x07"
-    )
-
-
 def decode_hub_osc_value(raw: str) -> dict[str, Any]:
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -514,19 +500,6 @@ def make_initial_snapshot(
     return snap
 
 
-def _opt_int(val: Any) -> int | None:
-    return int(val) if val is not None else None
-
-
-def _tab_info_from_dict(raw: dict[str, Any]) -> TabInfo:
-    return TabInfo(
-        title=str(raw.get("title") or ""),
-        panes=tuple(str(p) for p in (raw.get("panes") or ()) if p),
-        active_hc_id=str(raw.get("active_hc_id") or ""),
-        splits=raw.get("splits"),
-    )
-
-
 def _rewrite_split_node(node: Any, id_to_hc: dict[int, str]) -> Any:
     if isinstance(node, int):
         return id_to_hc.get(node)
@@ -597,32 +570,6 @@ def tab_info_from_snap(
     )
 
 
-def _status_entry_from_dict(raw: dict[str, Any]) -> StatusEntry:
-    raw_kind = raw.get("kind")
-    return StatusEntry(
-        key=str(raw["key"]),
-        section=str(raw["section"]),
-        state=str(raw["state"]),
-        kind=str(raw_kind) if raw_kind is not None else None,
-        progress=_opt_int(raw.get("progress")),
-        app=str(raw.get("app") or ""),
-        record_id=str(raw.get("record_id") or ""),
-        title=str(raw.get("title") or ""),
-        msg=str(raw.get("msg") or ""),
-        session=str(raw.get("session") or ""),
-        tab_title=str(raw.get("tab_title") or ""),
-        cwd=str(raw.get("cwd") or ""),
-        window_id=_opt_int(raw.get("window_id")),
-        hc_id=str(raw.get("hc_id") or ""),
-        exit_code=_opt_int(raw.get("exit_code")),
-        status_counts=tuple(
-            (str(pair[0]), int(pair[1]))
-            for pair in (raw.get("status_counts") or ())
-            if len(pair) >= 2
-        ),
-    )
-
-
 def normalize_hub_view(raw: str | None) -> str:
     return HUB_VIEW_TREE if raw == HUB_VIEW_TREE else HUB_VIEW_INBOX
 
@@ -675,32 +622,6 @@ def encode_hub_reply_dcs(
 
 def encode_bar_state_dcs(payload: dict[str, Any]) -> bytes:
     return encode_hub_dcs({"herdr": "bar", **payload})
-
-
-def decode_hub_snapshot(
-    data: dict[str, Any],
-) -> tuple[StatusSnapshot, bool, str | None]:
-    snapshot = StatusSnapshot(
-        entries=[_status_entry_from_dict(item) for item in (data.get("entries") or ())],
-        session_panes={
-            str(sname): [_status_entry_from_dict(p) for p in panes]
-            for sname, panes in (data.get("session_panes") or {}).items()
-        },
-        session_tabs={
-            str(sname): [_tab_info_from_dict(t) for t in tabs]
-            for sname, tabs in (data.get("session_tabs") or {}).items()
-        },
-        machines=tuple(
-            (str(pair[0]), str(pair[1]))
-            for pair in (data.get("machines") or ())
-            if len(pair) >= 2 and pair[0]
-        ),
-        error=str(data.get("error") or ""),
-        current_session=str(data.get("current_session") or ""),
-    )
-    raw_view = data.get("view")
-    view = normalize_hub_view(str(raw_view)) if raw_view is not None else None
-    return snapshot, bool(data.get("shown", False)), view
 
 
 def _history_lines() -> int:

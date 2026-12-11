@@ -23,7 +23,7 @@ from .common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Sequence
 
 _OSC_URGENCY = {"blocked": 4, "error": 3, "done": 2, "working": 1, "idle": 0}
 _OSC_STATE_ORDER = ("blocked", "error", "done", "working", "idle")
@@ -415,14 +415,6 @@ def primary_inbox_entries(snapshot: StatusSnapshot) -> list[StatusEntry]:
             continue
         progs.append(e)
     return progs
-
-
-def highest_status(states: Iterable[str]) -> str:
-    best_rank, best_state = 0, ""
-    for st in states:
-        if (spec := _SUMMARY_RANK.get(st)) is not None and spec[0] > best_rank:
-            best_rank, best_state = spec
-    return best_state
 
 
 def snapshot_counts(snapshot: StatusSnapshot) -> tuple[int, int, int, int]:

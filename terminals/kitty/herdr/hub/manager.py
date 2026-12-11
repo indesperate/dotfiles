@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import shutil
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ from ..common import (
     USER_VAR_HC_PEEK,
     addr_machine,
     kitty_fdt,
+    log_kitty_error,
     make_pane_cmd,
     normalize_hub_view,
 )
@@ -43,6 +45,27 @@ _PEEK_BORDER_COLORS: dict[str, str] = {
 }
 
 
+def find_ui_binary() -> str:
+    if override := (os.environ.get("KITTY_HERDR_BIN") or "").strip():
+        expanded = os.path.expanduser(override)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded
+    with suppress(ImportError):
+        if found := importlib.import_module("kitty.utils").which("kitty-herdr"):
+            return str(found)
+    if found := shutil.which("kitty-herdr"):
+        return str(found)
+    for cand in (
+        os.path.expanduser("~/.local/bin/kitty-herdr"),
+        os.path.expanduser("~/.cargo/bin/kitty-herdr"),
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        "Could not find `kitty-herdr` in PATH, ~/.local/bin, or ~/.cargo/bin"
+    )
+
+
 def _peek_float_spec(state: str = "") -> str:
     accent = _PEEK_BORDER_COLORS.get(state, "#89b4fa")
     return (
@@ -63,9 +86,6 @@ class HubWindowManager:
         self._on_hidden = on_hidden
         self._os_window_views: dict[int, str] = {}
         self._launching_bar_os_wids: set[int] = set()
-        hub_dir = os.path.dirname(os.path.abspath(__file__))
-        self._status_path = os.path.join(hub_dir, "status.py")
-        self._bar_path = os.path.join(os.path.dirname(hub_dir), "bar", "app.py")
 
     def _iter_tm_floats(self, tm: Any) -> Iterator[Any]:
         if tm is None:
@@ -127,7 +147,7 @@ class HubWindowManager:
         self._launching_bar_os_wids.add(os_wid)
         try:
             launch_mod = importlib.import_module("kitty.launch")
-            kitty_exe = importlib.import_module("kitty.constants").kitty_exe()
+            ui_bin = find_ui_binary()
             opts, _ = launch_mod.parse_launch_args(
                 [
                     "--type=os-window-dock",
@@ -142,12 +162,13 @@ class HubWindowManager:
             win = launch_mod.launch(
                 self.boss,
                 opts,
-                [kitty_exe, "+kitten", self._bar_path],
+                [ui_bin, "bar"],
                 target_tab=target_tab,
                 force_target_tab=True,
                 use_launch_wrapper=False,
             )
-        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit):
+        except (*RECOVERABLE_ERRORS, AttributeError, ImportError, SystemExit) as exc:
+            log_kitty_error(f"herdr bar launch failed: {exc}")
             self._launching_bar_os_wids.discard(os_wid)
             return None
         if win is None:
@@ -243,7 +264,7 @@ class HubWindowManager:
         if target_tab is None:
             return None, False
         launch_mod = importlib.import_module("kitty.launch")
-        kitty_exe = importlib.import_module("kitty.constants").kitty_exe()
+        ui_bin = find_ui_binary()
         opts, _ = launch_mod.parse_launch_args(
             [
                 "--type=float-os-window",
@@ -255,7 +276,7 @@ class HubWindowManager:
         win = launch_mod.launch(
             self.boss,
             opts,
-            [kitty_exe, "+kitten", self._status_path, "--view", target_view],
+            [ui_bin, "hub", "--view", target_view],
             target_tab=target_tab,
             force_target_tab=True,
             use_launch_wrapper=False,
