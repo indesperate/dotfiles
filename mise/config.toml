@@ -1,6 +1,10 @@
 [settings]
 dotfiles.default_mode = "copy"
 
+[tools]
+# Installs the kitty-herdr binary and deploys ~/.config/kitty/{launch_wrapper.py,herdr/}.
+"cargo:https://github.com/indesperate/kitty-herdr" = { version = "latest", os = ["linux"], postinstall = "kitty-herdr install" }
+
 [dotfiles]
 # With an explicit target in every variant, the key is a source path under ~/.dotfiles.
 # Bash
@@ -72,18 +76,12 @@ dotfiles.default_mode = "copy"
   { os = "windows", target = "{{ env.APPDATA }}/jj/config.toml" },
 ] }
 
-# Kitty
+# Kitty (launch_wrapper.py and herdr/ are installed by kitty-herdr via [tools])
 "terminals/kitty/kitty.conf" = { variants = [
   { os = "linux", target = "{{ xdg_config_home }}/kitty/kitty.conf" },
 ] }
 "terminals/kitty/conf.d" = { variants = [
   { os = "linux", target = "{{ xdg_config_home }}/kitty/conf.d" },
-] }
-"terminals/kitty/launch_wrapper.py" = { variants = [
-  { os = "linux", target = "{{ xdg_config_home }}/kitty/launch_wrapper.py" },
-] }
-"terminals/kitty/herdr" = { variants = [
-  { os = "linux", target = "{{ xdg_config_home }}/kitty/herdr" },
 ] }
 
 # mpv
