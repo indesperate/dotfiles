@@ -20,6 +20,7 @@ from .common import (
 from .hub import HubHostController, HubWindowManager
 from .hub_bridge import HubBridge
 from .recovery import RecoveryManager
+from .remote_file import RemoteFileController
 from .rpc import HcEventSubscriber, HerdrClient
 from .sessions import SessionManager
 from .store import WorkspaceStore
@@ -62,6 +63,8 @@ class HerdrEngine:
             self.client,
             on_window_bound=self._on_window_bound,
         )
+        self._remote_file = RemoteFileController(self.windows, self.client)
+        self.windows.set_open_url_handler(self._remote_file.handle_open_url)
         self.hub_host = HubHostController(
             self.windows,
             self.hub,
@@ -189,6 +192,9 @@ class HerdrEngine:
         self.sessions.restore_pending_startup()
         for tm in list(self.boss.all_tab_managers):
             self.hub.ensure_bar_in_tm(tm)
+            for win in iter_tm_windows(tm):
+                if not self.hub.is_float_window(win):
+                    self.windows.ensure_bound(win)
         if (
             not self._hub_bridge.has_cached_snapshot()
             and not self._hub_bridge.is_push_in_flight()
@@ -248,6 +254,7 @@ class HerdrEngine:
     def on_set_user_var(self, window: Any, data: dict[str, Any]) -> None:
         key = str(data.get("key") or "")
         if key == USER_VAR_HC_SESSION and not self.hub.is_float_window(window):
+            self.windows.ensure_bound(window)
             if (tm := self.windows.window_tm(window)) is not None:
                 tm.mark_tab_bar_dirty()
                 self._bar_bridge.schedule_push(tm)

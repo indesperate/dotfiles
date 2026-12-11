@@ -37,7 +37,9 @@ __all__ = [
 
 _T = TypeVar("_T")
 
-_READ_ONLY_METHODS = frozenset({"terminal.list", "terminal.get", "doc.get"})
+_READ_ONLY_METHODS = frozenset(
+    {"terminal.list", "terminal.get", "doc.get", "machine.list"}
+)
 _BAR_STATUS_EVENTS = frozenset({"created", "status", "finished", "removed", "labels"})
 _MACHINE_ADD_TIMEOUT = 20.0
 _RECENT_RESTART_TTL_SECONDS = 5.0
@@ -215,6 +217,9 @@ class HerdrClient:
 
     def terminal_rm(self, terminal: str) -> None:
         self.run_sync(self._terminal_rm_flow(terminal))
+
+    def machine_list(self, *, timeout: float | None = None) -> dict[str, Any]:
+        return self._call_dict("machine.list", {}, timeout=timeout)
 
     def machine_add_async(
         self,

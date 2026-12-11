@@ -45,16 +45,21 @@ class WindowRegistry:
         client: HerdrClient,
         *,
         on_window_bound: Callable[[Any, SessionKey], None] | None = None,
+        open_url_handler: Callable[..., bool] | None = None,
     ) -> None:
         self.boss = boss
         self.hub = hub
         self.client = client
         self._on_window_bound = on_window_bound
+        self._open_url_handler = open_url_handler
         self._pending_tags: dict[int, tuple[SessionKey, str, bool, str, str]] = {}
         self._pending_flush_timer: int | None = None
         self._detaching_tms: weakref.WeakSet[Any] = weakref.WeakSet()
         self._window_cwds: dict[int, str] = {}
         self._last_session_os_wid: int | None = None
+
+    def set_open_url_handler(self, handler: Callable[..., bool] | None) -> None:
+        self._open_url_handler = handler
 
     @property
     def last_session_os_wid(self) -> int | None:
@@ -125,13 +130,23 @@ class WindowRegistry:
                     win, default_title, initial_title=initial_title
                 )
 
-    @staticmethod
-    def bind(window: Any, key: SessionKey, address: str) -> None:
+    def _attach_open_url_handler(self, window: Any) -> None:
+        if (
+            self._open_url_handler is None
+            or window is None
+            or self.hub.is_float_window(window)
+        ):
+            return
+        if getattr(window, "open_url_handler", None) is None:
+            window.open_url_handler = self._open_url_handler
+
+    def bind(self, window: Any, key: SessionKey, address: str) -> None:
         uv = window.user_vars
         if uv.get(USER_VAR_HC_SESSION) != key.display:
             window.set_user_var(USER_VAR_HC_SESSION, key.display)
         if uv.get(USER_VAR_HC_ID) != address:
             window.set_user_var(USER_VAR_HC_ID, address)
+        self._attach_open_url_handler(window)
 
     def _apply_pending_tag(self, window: Any) -> tuple[SessionKey, str]:
         key, addr, is_os_window, default_title, initial_title = self._pending_tags.pop(
@@ -160,6 +175,8 @@ class WindowRegistry:
         if raw_sess:
             with suppress(ValueError):
                 key = parse_session_spec(str(raw_sess))
+        if key is not None:
+            self._attach_open_url_handler(window)
         return key, str(raw_id) if raw_id else None
 
     def register_pending_tag(
