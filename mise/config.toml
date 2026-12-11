@@ -1,10 +1,6 @@
 [settings]
 dotfiles.default_mode = "copy"
 
-[tools]
-# Installs kitty-herdr and deploys the full ~/.config/kitty/ setup.
-"cargo:https://github.com/indesperate/kitty-herdr" = { version = "latest", os = ["linux"], postinstall = "kitty-herdr install" }
-
 [dotfiles]
 # With an explicit target in every variant, the key is a source path under ~/.dotfiles.
 # Bash
