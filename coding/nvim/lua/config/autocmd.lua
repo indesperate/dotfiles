@@ -10,6 +10,6 @@ autocmd("FileType", {
     },
     callback = function(event)
         vim.bo[event.buf].buflisted = false
-        vim.keymap.set("n", "q", "<cmd>quit<cr>", { buffer = event.buf, silent = true })
+        vim.keymap.set("n", "q", "<cmd>quit<cr>", { buf = event.buf, silent = true })
     end,
 })

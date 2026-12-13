@@ -1,4 +1,5 @@
 local M = {}
+local async = vim.async
 local terminal, origin, client_id
 
 local function hide()
@@ -38,6 +39,21 @@ local function discard_exited_terminal()
     client_id = nil
 end
 
+local function change_directory(id, path)
+    local cmd = { "ya", "emit-to", id, "cd", "--raw", path }
+    local ok, result = async.pawait(3, vim.system, cmd, { text = true })
+    if ok and result.code == 0 then
+        return
+    end
+
+    async.await(vim.schedule)
+    local message = ok and vim.trim(result.stderr or "") or tostring(result)
+    if message == "" then
+        message = "exit code " .. result.code
+    end
+    vim.notify("Yazi cd failed: " .. message, vim.log.levels.ERROR)
+end
+
 function M.toggle(path)
     path = path and vim.fn.fnamemodify(path, ":p")
     discard_exited_terminal()
@@ -51,15 +67,7 @@ function M.toggle(path)
     end
     if terminal and terminal:buf_valid() then
         if path then
-            vim.system(
-                { "ya", "emit-to", client_id, "cd", "--raw", path },
-                { text = true },
-                vim.schedule_wrap(function(result)
-                    if result.code ~= 0 then
-                        vim.notify("Yazi cd failed: " .. vim.trim(result.stderr), vim.log.levels.ERROR)
-                    end
-                end)
-            )
+            async.run(change_directory, client_id, path):raise_on_error()
         end
         terminal:show():focus()
         return
@@ -93,23 +101,31 @@ function M.toggle(path)
     })
 end
 
+local function open_if_directory(buf, path)
+    local _, stat = async.await(2, vim.uv.fs_stat, path)
+    if not stat or stat.type ~= "directory" then
+        return
+    end
+
+    async.await(vim.schedule)
+    if vim.api.nvim_get_current_buf() ~= buf or vim.api.nvim_buf_get_name(buf) ~= path or vim.bo[buf].modified then
+        return
+    end
+    vim.cmd.enew()
+    vim.api.nvim_buf_delete(buf, {})
+    M.toggle(path)
+end
+
 function M.setup()
+    vim.g.loaded_nvim_dir_plugin = 1
     vim.g.loaded_netrwPlugin = 1
     vim.api.nvim_create_autocmd("BufEnter", {
         group = vim.api.nvim_create_augroup("YaziDirectories", { clear = true }),
         callback = function(event)
             local path = vim.api.nvim_buf_get_name(event.buf)
-            if vim.fn.isdirectory(path) ~= 1 then
-                return
+            if path ~= "" and vim.bo[event.buf].buftype == "" then
+                async.run(open_if_directory, event.buf, path):raise_on_error()
             end
-            vim.schedule(function()
-                if not vim.api.nvim_buf_is_valid(event.buf) or vim.api.nvim_get_current_buf() ~= event.buf then
-                    return
-                end
-                vim.cmd.enew()
-                vim.api.nvim_buf_delete(event.buf, { force = true })
-                M.toggle(path)
-            end)
         end,
     })
 end

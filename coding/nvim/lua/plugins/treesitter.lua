@@ -35,8 +35,9 @@ return {
 
             vim.api.nvim_create_autocmd("FileType", {
                 callback = function(args)
-                    if vim.list_contains(treesitter.get_installed(), vim.treesitter.language.get_lang(args.match)) then
-                        vim.treesitter.start(args.buf)
+                    local lang = vim.treesitter.language.get_lang(args.match)
+                    if lang and vim.treesitter.language.add(lang) then
+                        vim.treesitter.start(args.buf, lang)
                     end
                 end,
             })
