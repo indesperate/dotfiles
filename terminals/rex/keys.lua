@@ -1,6 +1,3 @@
--- The first character of package.config is the server's directory separator.
-local is_windows = package.config:sub(1, 1) == "\\"
-
 -- Tabs
 rex.bind("ctrl+a>c", "client.tab.new")
 rex.bind("ctrl+a>n", "client.tab.next")
@@ -10,10 +7,6 @@ rex.bind("ctrl+a>w", "client.tab.switch")
 
 local go_to_tab = "client.tab.goto"
 
-if is_windows then
-  rex.unbind("ctrl+shift+f", "client.tab.switch")
-end
-
 for index = 1, 8 do
   rex.bind("alt+" .. index, go_to_tab, { index = index })
 end
@@ -21,9 +14,6 @@ end
 rex.bind("alt+9", go_to_tab, { index = -1 })
 
 -- Splits
-if is_windows then
-  rex.unbind("ctrl+d", "pane.split.right")
-end
 rex.bind("ctrl+a>-", "pane.split", { direction = "down" })
 rex.bind("ctrl+a>shift+\\", "pane.split", { direction = "right" })
 rex.bind("ctrl+a>h", "pane.focus", { direction = "left" })
