@@ -31,7 +31,7 @@
     "messageBorderColors": {
       "user": "mdQuoteBorder"
     },
-    "groupTools": false,
+    "groupTools": true,
     "backgroundJobs": false,
     "codeBlocks": false,
     "finalReplyStyle": "rail",
