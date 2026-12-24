@@ -23,6 +23,10 @@ if command -q kitten
     abbr --add kssh 'kitten ssh'
 end
 
+if command -q oscrun
+    abbr --add osr oscrun
+end
+
 if command -q eza
     abbr --add ls 'eza --icons=auto'
     abbr --add ll 'eza -al --icons=auto'

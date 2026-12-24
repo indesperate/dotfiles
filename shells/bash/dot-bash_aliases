@@ -23,6 +23,10 @@ if command -v kitten >/dev/null 2>&1; then
     alias kssh='kitten ssh'
 fi
 
+if command -v oscrun >/dev/null 2>&1; then
+    alias osr='oscrun '
+fi
+
 if command -v eza >/dev/null 2>&1; then
     alias ls='eza --icons=auto'
     alias ll='eza -al --icons=auto'

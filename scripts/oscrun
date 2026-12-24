@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Wrap a command (or emit a one-shot report) using OSC 7501 Program Status.
+# Wrap a command (or emit a one-shot report) using OSC 7501 Program Status
+# and optional OSC 7577 Program Resume.
 
 set -uo pipefail
 
@@ -7,11 +8,14 @@ readonly MAX_APP_BYTES=32
 readonly MAX_ID_BYTES=128
 readonly MAX_TITLE_BYTES=192
 readonly MAX_MSG_BYTES=2048
+readonly MAX_RESUME_BYTES=2048
+readonly MAX_RESUME_ARGS=64
 
 usage() {
     cat <<'EOF'
 Usage:
   oscrun [OPTIONS] [--] COMMAND [ARGS...]
+  oscrun [OPTIONS] -c COMMAND_STRING
   oscrun --emit STATE [OPTIONS]
 
 Run COMMAND while reporting OSC 7501 Program Status to the terminal:
@@ -29,13 +33,17 @@ Options:
       --error-msg TEXT   Override message on non-zero exit
   -p, --progress 0..100  Progress percentage (with working or blocked)
   -k, --kind KIND        Blocked kind: permission | question | auth (with --emit blocked)
+  -c, --sh CMD           Run shell command/pipeline via 'bash -o pipefail -c CMD'
+  -r, --resume           Report OSC 7577 Program Resume when OSC7577_TOKEN is set
+      --resume-cmd CMD   Enable --resume and resume with shell command CMD instead
       --emit STATE       Emit one report (idle|working|done|blocked|error|clear) and exit
       --no-duration      Omit elapsed duration from default done/error messages
       --force            Emit to stderr even when no TTY is attached
   -h, --help             Show this help and exit
 
 Environment:
-  OSCRUN_DISABLE=1       Run COMMAND without emitting OSC 7501 sequences
+  OSCRUN_DISABLE=1       Run COMMAND without emitting OSC 7501 or OSC 7577 sequences
+  OSC7577_TOKEN          Per-PTY resume token supplied by terminals like herdr-core / Rex
 EOF
 }
 
@@ -43,6 +51,13 @@ fail_usage() {
     printf 'oscrun: %s\n' "$1" >&2
     printf "Run 'oscrun --help' for usage.\n" >&2
     exit 2
+}
+
+is_disabled() {
+    case "${OSCRUN_DISABLE:-}" in
+        1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 is_valid_app() {
@@ -60,6 +75,12 @@ is_valid_id() {
 is_valid_progress() {
     local LC_ALL=C
     [[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
+}
+
+has_control_chars() {
+    local LC_ALL=C
+    local text=$1
+    [[ $text == *[$'\x01'-$'\x1f'$'\x7f']* || $text == *$'\xc2'[$'\x80'-$'\x9f']* ]]
 }
 
 sanitize_text() {
@@ -101,6 +122,14 @@ truncate_utf8() {
     REPLY="${text}"$'\xe2\x80\xa6'
 }
 
+encode_b64_raw() {
+    if [[ -z $1 ]]; then
+        REPLY=""
+        return 0
+    fi
+    REPLY=$(printf '%s' "$1" | base64 | tr -d '\r\n')
+}
+
 encode_b64_text() {
     local max_bytes=$2
     sanitize_text "$1"
@@ -109,15 +138,25 @@ encode_b64_text() {
         REPLY=""
         return
     fi
-    REPLY=$(printf '%s' "$REPLY" | base64 | tr -d '\r\n')
+    encode_b64_raw "$REPLY"
+}
+
+write_osc() {
+    local seq=$1 force=$2
+    if [[ -t 2 ]]; then
+        printf '%s' "$seq" >&2 2>/dev/null || true
+    elif [[ -t 1 ]]; then
+        printf '%s' "$seq" 2>/dev/null || true
+    elif ((force)); then
+        printf '%s' "$seq" >&2 2>/dev/null || true
+    else
+        { printf '%s' "$seq" >/dev/tty; } 2>/dev/null || true
+    fi
 }
 
 emit_report() {
     local state=$1 record_id=$2 app=$3 title=$4 msg=$5 kind=$6 progress=$7 force=$8
-    case "${OSCRUN_DISABLE:-}" in
-        1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 0 ;;
-        *) ;;
-    esac
+    is_disabled && return 0
 
     local body="state=${state}"
     if [[ -n $record_id ]]; then
@@ -155,15 +194,132 @@ emit_report() {
         seq=$'\x1b]7501;'${body}$'\x1b\\'
     fi
 
-    if [[ -t 2 ]]; then
-        printf '%s' "$seq" >&2 2>/dev/null || true
-    elif [[ -t 1 ]]; then
-        printf '%s' "$seq" 2>/dev/null || true
-    elif ((force)); then
-        printf '%s' "$seq" >&2 2>/dev/null || true
+    write_osc "$seq" "$force"
+}
+
+now_sec() {
+    if [[ -n ${EPOCHSECONDS:-} ]]; then
+        REPLY=$EPOCHSECONDS
     else
-        { printf '%s' "$seq" >/dev/tty; } 2>/dev/null || true
+        REPLY=$(date +%s)
     fi
+}
+
+sha256_hex() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out=$(sha256sum) || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out=$(shasum -a 256) || return 1
+    elif command -v openssl >/dev/null 2>&1; then
+        out=$(openssl dgst -sha256 -r) || return 1
+    else
+        return 1
+    fi
+    out=${out%%[[:space:]]*}
+    out=${out,,}
+    [[ ${#out} -eq 64 && $out =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$out"
+}
+
+is_valid_resume_argv0() {
+    local LC_ALL=C
+    local cmd0=$1
+    [[ -n $cmd0 ]] || return 1
+    ! has_control_chars "$cmd0" || return 1
+    if [[ $cmd0 == /* ]]; then
+        return 0
+    fi
+    [[ $cmd0 != -* && $cmd0 != */* ]]
+}
+
+resolve_self_argv0() {
+    local self=${BASH_SOURCE[0]:-$0}
+    if [[ $self != */* ]]; then
+        if [[ -n $self && $self != -* ]]; then
+            REPLY=$self
+            return 0
+        fi
+        return 1
+    fi
+    local base=${self##*/}
+    local on_path
+    if [[ -n $base && $base != -* ]] && on_path=$(command -v -- "$base" 2>/dev/null) && [[ $on_path == */* && $on_path -ef $self ]]; then
+        REPLY=$base
+        return 0
+    fi
+    local dir=${self%/*}
+    [[ -n $dir ]] || dir=/
+    local abs_dir
+    if abs_dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P); then
+        if [[ $abs_dir == / ]]; then
+            REPLY="/${base}"
+        else
+            REPLY="${abs_dir}/${base}"
+        fi
+        return 0
+    fi
+    return 1
+}
+
+emit_resume_body() {
+    local LC_ALL=C
+    local payload=$1 token=$2 force=$3
+    is_disabled && return 1
+    [[ -n $token ]] || return 1
+    now_sec
+    local ts=$REPLY
+    [[ $ts =~ ^[1-9][0-9]*$ ]] || return 1
+
+    local body="pid=$$:time=${ts}:${payload}"
+    # Full sequence: "\x1b]7577;" (7) + body + ":mac=" (5) + 64 hex + "\x1b\\" (2).
+    if ((${#body} + 78 > MAX_RESUME_BYTES)); then
+        return 1
+    fi
+
+    local mac
+    # builtin printf keeps OSC7577_TOKEN out of external process command lines.
+    mac=$(builtin printf '%s:%s' "$body" "$token" | sha256_hex) || return 1
+    # Never wrap OSC 7577 in tmux passthrough: tokens are scoped to a single PTY.
+    local seq=$'\x1b]7577;'${body}":mac=${mac}"$'\x1b\\'
+    write_osc "$seq" "$force"
+}
+
+emit_resume_set() {
+    local token=$1 cwd=$2 force=$3
+    shift 3
+    local n=$#
+    ((n >= 1 && n <= MAX_RESUME_ARGS)) || return 1
+    is_valid_resume_argv0 "$1" || return 1
+
+    local encoded_argv="" arg i=0
+    for arg in "$@"; do
+        if has_control_chars "$arg"; then
+            return 1
+        fi
+        encode_b64_raw "$arg"
+        if ((i > 0)); then
+            encoded_argv+=","
+        fi
+        encoded_argv+=$REPLY
+        ((i++))
+    done
+
+    local payload="argv=${encoded_argv}"
+    if [[ -n $cwd ]]; then
+        if [[ $cwd != /* ]] || has_control_chars "$cwd"; then
+            return 1
+        fi
+        encode_b64_raw "$cwd"
+        payload+=":cwd=${REPLY}"
+    fi
+
+    emit_resume_body "$payload" "$token" "$force"
+}
+
+emit_resume_clear() {
+    local token=$1 force=$2
+    emit_resume_body "clear=1" "$token" "$force" || true
 }
 
 wrapper_flag_takes_arg() {
@@ -189,14 +345,338 @@ sanitize_app() {
     REPLY=${name:0:$MAX_APP_BYTES}
 }
 
-infer_app() {
+extract_shell_c_arg() {
+    local cmd=("$@")
+    local n=${#cmd[@]}
+    ((n >= 3)) || return 1
+    local first_base=${cmd[0]##*/}
+    case "$first_base" in
+        sh | bash | zsh | fish | dash | ash | nu) ;;
+        *) return 1 ;;
+    esac
+    local i=1 flag saw_c=0
+    while ((i < n)); do
+        flag=${cmd[i]}
+        if [[ $flag == -- ]]; then
+            ((i++))
+            break
+        fi
+        case "$flag" in
+            -o | +o | -O | +O)
+                ((i += 2))
+                continue
+                ;;
+            --login | --noprofile | --norc | --posix | --restricted)
+                ((i++))
+                continue
+                ;;
+            --*)
+                return 1
+                ;;
+            -*c* | -*o)
+                if [[ $flag == -*c* ]]; then
+                    saw_c=1
+                fi
+                if [[ $flag == -*o ]]; then
+                    ((i += 2))
+                else
+                    ((i++))
+                fi
+                continue
+                ;;
+            -*)
+                ((i++))
+                continue
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    ((saw_c && i < n)) || return 1
+    REPLY=${cmd[i]}
+    return 0
+}
+
+infer_app_from_shell_cmd() {
+    local LC_ALL=C
+    local src=$1 depth=${2:-0}
+    local len=${#src}
+    if ((len > 4096)); then
+        len=4096
+    fi
+
+    local -a tokens=()
+    local -a token_is_op=()
+    local -a token_quoted=()
+    local -a token_is_assign=()
+    local i=0 ch next tok="" in_tok=0 was_quoted=0 is_assign=0
+    while ((i < len)); do
+        ch=${src:i:1}
+        case "$ch" in
+            ' ' | $'\t' | $'\r')
+                if ((in_tok)); then
+                    tokens+=("$tok")
+                    token_is_op+=(0)
+                    token_quoted+=("$was_quoted")
+                    token_is_assign+=("$is_assign")
+                    tok=""
+                    in_tok=0
+                    was_quoted=0
+                    is_assign=0
+                fi
+                ((i++))
+                ;;
+            '#')
+                if ((!in_tok)); then
+                    while ((i < len)) && [[ ${src:i:1} != $'\n' ]]; do
+                        ((i++))
+                    done
+                    continue
+                fi
+                tok+=$ch
+                ((i++))
+                ;;
+            $'\n' | ';' | '(' | ')')
+                if ((in_tok)); then
+                    tokens+=("$tok")
+                    token_is_op+=(0)
+                    token_quoted+=("$was_quoted")
+                    token_is_assign+=("$is_assign")
+                    tok=""
+                    in_tok=0
+                    was_quoted=0
+                    is_assign=0
+                fi
+                tokens+=("$ch")
+                token_is_op+=(1)
+                token_quoted+=(0)
+                token_is_assign+=(0)
+                ((i++))
+                ;;
+            '|' | '&')
+                if ((in_tok)); then
+                    tokens+=("$tok")
+                    token_is_op+=(0)
+                    token_quoted+=("$was_quoted")
+                    token_is_assign+=("$is_assign")
+                    tok=""
+                    in_tok=0
+                    was_quoted=0
+                    is_assign=0
+                fi
+                next=${src:i+1:1}
+                if [[ ($ch == '|' && ($next == '|' || $next == '&')) || ($ch == '&' && $next == '&') ]]; then
+                    tokens+=("${ch}${next}")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                    ((i += 2))
+                elif [[ $ch == '&' && $next == '>' ]]; then
+                    if [[ ${src:i+2:1} == '>' ]]; then
+                        tokens+=("&>>")
+                        ((i += 3))
+                    else
+                        tokens+=("&>")
+                        ((i += 2))
+                    fi
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                else
+                    tokens+=("$ch")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                    ((i++))
+                fi
+                ;;
+            '<' | '>')
+                if ((in_tok)) && [[ $tok =~ ^[0-9]+$ ]]; then
+                    tok=""
+                    in_tok=0
+                    was_quoted=0
+                    is_assign=0
+                elif ((in_tok)); then
+                    tokens+=("$tok")
+                    token_is_op+=(0)
+                    token_quoted+=("$was_quoted")
+                    token_is_assign+=("$is_assign")
+                    tok=""
+                    in_tok=0
+                    was_quoted=0
+                    is_assign=0
+                fi
+                next=${src:i+1:1}
+                if [[ $ch == '<' && $next == '<' && ${src:i+2:1} == '<' ]]; then
+                    tokens+=("<<<")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                    ((i += 3))
+                elif [[ $next == '&' ]]; then
+                    local r="${ch}${next}"
+                    ((i += 2))
+                    while ((i < len)) && [[ ${src:i:1} =~ [0-9-] ]]; do
+                        r+=${src:i:1}
+                        ((i++))
+                    done
+                    tokens+=("$r")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                elif [[ $next == "$ch" || ($ch == '<' && $next == '>') ]]; then
+                    tokens+=("${ch}${next}")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                    ((i += 2))
+                else
+                    tokens+=("$ch")
+                    token_is_op+=(1)
+                    token_quoted+=(0)
+                    token_is_assign+=(0)
+                    ((i++))
+                fi
+                ;;
+            "'")
+                in_tok=1
+                was_quoted=1
+                ((i++))
+                while ((i < len)) && [[ ${src:i:1} != "'" ]]; do
+                    tok+=${src:i:1}
+                    ((i++))
+                done
+                if ((i < len)); then
+                    ((i++))
+                fi
+                ;;
+            '"')
+                in_tok=1
+                was_quoted=1
+                ((i++))
+                while ((i < len)) && [[ ${src:i:1} != '"' ]]; do
+                    if [[ ${src:i:1} == '\' ]] && ((i + 1 < len)); then
+                        ((i++))
+                    fi
+                    tok+=${src:i:1}
+                    ((i++))
+                done
+                if ((i < len)); then
+                    ((i++))
+                fi
+                ;;
+            '\')
+                in_tok=1
+                was_quoted=1
+                ((i++))
+                if ((i < len)); then
+                    tok+=${src:i:1}
+                    ((i++))
+                fi
+                ;;
+            '=')
+                if ((in_tok && !was_quoted && !is_assign)) && [[ $tok =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                    is_assign=1
+                fi
+                in_tok=1
+                tok+=$ch
+                ((i++))
+                ;;
+            *)
+                in_tok=1
+                tok+=$ch
+                ((i++))
+                ;;
+        esac
+    done
+    if ((in_tok)); then
+        tokens+=("$tok")
+        token_is_op+=(0)
+        token_quoted+=("$was_quoted")
+        token_is_assign+=("$is_assign")
+    fi
+
+    local -a seg_cmd=() fallback_cmd=()
+    local skip_next=0 t op q a sep=""
+    local n=${#tokens[@]}
+    for ((i = 0; i < n; i++)); do
+        t=${tokens[i]}
+        op=${token_is_op[i]}
+        q=${token_quoted[i]}
+        a=${token_is_assign[i]}
+        if ((skip_next)); then
+            skip_next=0
+            continue
+        fi
+        if ((op)); then
+            case "$t" in
+                '&&' | '||' | '|' | '|&' | ';' | '&' | $'\n' | ')')
+                    sep=$t
+                    if ((${#seg_cmd[@]} > 0)); then
+                        case "${seg_cmd[0]}" in
+                            cd | pushd | popd | set | export | unset | shopt | umask)
+                                if [[ $sep == '&&' || $sep == ';' || $sep == $'\n' ]]; then
+                                    if ((${#fallback_cmd[@]} == 0)); then
+                                        fallback_cmd=("${seg_cmd[@]}")
+                                    fi
+                                    seg_cmd=()
+                                    continue
+                                fi
+                                ;;
+                            *) ;;
+                        esac
+                        infer_app_depth "$((depth + 1))" "${seg_cmd[@]}"
+                        return
+                    fi
+                    continue
+                    ;;
+                '(')
+                    continue
+                    ;;
+                '>' | '>>' | '<' | '<<' | '<<<' | '<>' | '&>' | '&>>')
+                    skip_next=1
+                    continue
+                    ;;
+                '>&'* | '<&'*)
+                    if [[ $t == '>&' || $t == '<&' ]]; then
+                        skip_next=1
+                    fi
+                    continue
+                    ;;
+                *) ;;
+            esac
+        fi
+        if ((${#seg_cmd[@]} == 0)); then
+            if ((a)); then
+                continue
+            fi
+            if ((!q)) && [[ $t == '!' || $t == '{' || $t == '}' ]]; then
+                continue
+            fi
+        fi
+        seg_cmd+=("$t")
+    done
+
+    if ((${#seg_cmd[@]} > 0)); then
+        infer_app_depth "$((depth + 1))" "${seg_cmd[@]}"
+    elif ((${#fallback_cmd[@]} > 0)); then
+        infer_app_depth "$((depth + 1))" "${fallback_cmd[@]}"
+    else
+        REPLY=""
+    fi
+}
+
+infer_app_depth() {
+    local depth=$1
+    shift
     local cmd=("$@")
     local idx=0 n=${#cmd[@]} token base arg
     while ((idx < n)); do
         token=${cmd[idx]}
         base=${token##*/}
         case "$base" in
-            env | sudo | doas | nice | timeout | ionice | stdbuf | nohup | command | exec | time)
+            env | sudo | doas | nice | timeout | ionice | stdbuf | nohup | command | exec | time | builtin)
                 ((idx++))
                 while ((idx < n)); do
                     arg=${cmd[idx]}
@@ -223,6 +703,17 @@ infer_app() {
                 fi
                 continue
                 ;;
+            sh | bash | zsh | fish | dash | ash | nu)
+                if ((depth < 4)) && extract_shell_c_arg "${cmd[@]:idx}"; then
+                    local inner=$REPLY
+                    infer_app_from_shell_cmd "$inner" "$depth"
+                    if [[ -n $REPLY ]]; then
+                        return
+                    fi
+                fi
+                sanitize_app "$base"
+                return
+                ;;
             *)
                 sanitize_app "$base"
                 return
@@ -231,6 +722,10 @@ infer_app() {
     done
     local first=${cmd[0]:-}
     sanitize_app "${first##*/}"
+}
+
+infer_app() {
+    infer_app_depth 0 "$@"
 }
 
 format_token() {
@@ -246,19 +741,11 @@ format_token() {
 
 format_command() {
     local cmd=("$@")
+    if extract_shell_c_arg "${cmd[@]}"; then
+        return
+    fi
     local first=${cmd[0]}
     local first_base=${first##*/}
-    if ((${#cmd[@]} >= 3)); then
-        case "$first_base" in
-            sh | bash | zsh | fish | dash | ash | nu)
-                if [[ ${cmd[1]} == -c || ${cmd[1]} == -lc ]]; then
-                    REPLY=${cmd[2]}
-                    return
-                fi
-                ;;
-            *) ;;
-        esac
-    fi
     if [[ $first == /* ]]; then
         first=$first_base
     fi
@@ -352,12 +839,15 @@ format_with_suffix() {
 main() {
     local opt_app="" opt_app_set=0
     local opt_id="" opt_id_set=0
-    local opt_title=""
+    local opt_title="" opt_title_set=0
     local opt_msg="" opt_msg_set=0
     local opt_done_msg="" opt_done_msg_set=0
     local opt_error_msg="" opt_error_msg_set=0
     local opt_progress="" opt_progress_set=0
     local opt_kind="" opt_kind_set=0
+    local opt_sh="" opt_sh_set=0
+    local opt_resume=0
+    local opt_resume_cmd="" opt_resume_cmd_set=0
     local opt_emit="" opt_emit_set=0
     local opt_no_duration=0
     local opt_force=0
@@ -397,10 +887,12 @@ main() {
             -t | --title)
                 (($# >= 2)) || fail_usage "option $1 requires an argument"
                 opt_title=$2
+                opt_title_set=1
                 shift 2
                 ;;
             --title=*)
                 opt_title=${1#*=}
+                opt_title_set=1
                 shift
                 ;;
             -m | --msg)
@@ -458,6 +950,34 @@ main() {
                 opt_kind_set=1
                 shift
                 ;;
+            -c | --sh)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_sh=$2
+                opt_sh_set=1
+                shift 2
+                ;;
+            --sh=*)
+                opt_sh=${1#*=}
+                opt_sh_set=1
+                shift
+                ;;
+            -r | --resume)
+                opt_resume=1
+                shift
+                ;;
+            --resume-cmd)
+                (($# >= 2)) || fail_usage "option $1 requires an argument"
+                opt_resume_cmd=$2
+                opt_resume_cmd_set=1
+                opt_resume=1
+                shift 2
+                ;;
+            --resume-cmd=*)
+                opt_resume_cmd=${1#*=}
+                opt_resume_cmd_set=1
+                opt_resume=1
+                shift
+                ;;
             --emit)
                 (($# >= 2)) || fail_usage "option $1 requires an argument"
                 opt_emit=$2
@@ -501,6 +1021,12 @@ main() {
             *) fail_usage "invalid --kind '${opt_kind}' (expected permission, question, or auth)" ;;
         esac
     fi
+    if ((opt_sh_set)) && [[ -z $opt_sh ]]; then
+        fail_usage "--sh requires a non-empty command"
+    fi
+    if ((opt_resume_cmd_set)) && [[ -z $opt_resume_cmd ]]; then
+        fail_usage "--resume-cmd requires a non-empty command"
+    fi
 
     if ((opt_emit_set)); then
         case "$opt_emit" in
@@ -508,6 +1034,8 @@ main() {
             *) fail_usage "invalid --emit state '${opt_emit}' (expected idle, working, done, blocked, error, or clear)" ;;
         esac
         (($# == 0)) || fail_usage "--emit does not accept a COMMAND"
+        ((!opt_sh_set)) || fail_usage "--sh cannot be combined with --emit"
+        ((!opt_resume)) || fail_usage "--resume cannot be combined with --emit"
         if ((opt_kind_set)) && [[ $opt_emit != blocked ]]; then
             fail_usage "--kind is only valid with --emit blocked"
         fi
@@ -521,17 +1049,25 @@ main() {
     if ((opt_kind_set)); then
         fail_usage "--kind is only valid with --emit blocked"
     fi
-    (($# > 0)) || fail_usage "missing COMMAND (or use --emit STATE)"
+
+    local -a run_cmd=()
+    if ((opt_sh_set)); then
+        (($# == 0)) || fail_usage "--sh/-c takes a single shell command string (quote pipelines, e.g. oscrun -c 'cmd1 | cmd2')"
+        run_cmd=(bash -o pipefail -c -- "$opt_sh")
+    else
+        (($# > 0)) || fail_usage "missing COMMAND (or use -c CMD / --emit STATE)"
+        run_cmd=("$@")
+    fi
 
     local app=$opt_app
     if ((!opt_app_set)); then
-        infer_app "$@"
+        infer_app "${run_cmd[@]}"
         app=$REPLY
     fi
 
     local base_msg=$opt_msg
     if ((!opt_msg_set)); then
-        format_command "$@"
+        format_command "${run_cmd[@]}"
         base_msg=$REPLY
     fi
 
@@ -541,13 +1077,44 @@ main() {
     trap 'got_sig=HUP' HUP
     trap 'got_sig=QUIT' QUIT
 
+    local resume_token="" resume_armed=0
+    if ((opt_resume)) && ! is_disabled && [[ -n ${OSC7577_TOKEN:-} ]]; then
+        resume_token=$OSC7577_TOKEN
+        # Scrub OSC7577_TOKEN before starting the child so it cannot spoof or override resume.
+        unset OSC7577_TOKEN
+        if resolve_self_argv0; then
+            local -a resume_argv=("$REPLY" -r)
+            ((opt_app_set)) && resume_argv+=(-a "$opt_app")
+            ((opt_id_set)) && resume_argv+=(-i "$opt_id")
+            ((opt_title_set)) && resume_argv+=(-t "$opt_title")
+            ((opt_msg_set)) && resume_argv+=(-m "$opt_msg")
+            ((opt_done_msg_set)) && resume_argv+=(--done-msg "$opt_done_msg")
+            ((opt_error_msg_set)) && resume_argv+=(--error-msg "$opt_error_msg")
+            ((opt_progress_set)) && resume_argv+=(-p "$opt_progress")
+            ((opt_no_duration)) && resume_argv+=(--no-duration)
+            ((opt_force)) && resume_argv+=(--force)
+            if ((opt_resume_cmd_set)); then
+                resume_argv+=(-c "$opt_resume_cmd")
+            elif ((opt_sh_set)); then
+                resume_argv+=(-c "$opt_sh")
+            else
+                resume_argv+=(-- "$@")
+            fi
+            local resume_cwd
+            resume_cwd=$(pwd -P 2>/dev/null || pwd)
+            if emit_resume_set "$resume_token" "$resume_cwd" "$opt_force" "${resume_argv[@]}"; then
+                resume_armed=1
+            fi
+        fi
+    fi
+
     now_ms
     local start_ms=$REPLY
 
     emit_report working "$opt_id" "$app" "$opt_title" "$base_msg" "" "$opt_progress" "$opt_force"
 
     local rc=0
-    "$@" || rc=$?
+    "${run_cmd[@]}" || rc=$?
 
     now_ms
     format_duration_ms "$((REPLY - start_ms))"
@@ -564,11 +1131,18 @@ main() {
             done_msg=$REPLY
         fi
         emit_report "done" "$opt_id" "$app" "$opt_title" "$done_msg" "" "" "$opt_force"
+        if ((resume_armed)) && [[ $got_sig != TERM && $got_sig != HUP ]]; then
+            emit_resume_clear "$resume_token" "$opt_force"
+        fi
         exit 0
     fi
 
     if [[ ($got_sig == INT && $rc -eq 130) || ($got_sig == TERM && $rc -eq 143) || ($got_sig == HUP && $rc -eq 129) || ($got_sig == QUIT && $rc -eq 131) ]]; then
         emit_report clear "$opt_id" "" "" "" "" "" "$opt_force"
+        # Preserve the OSC 7577 record on SIGHUP/SIGTERM (terminal close / reboot); clear on INT/QUIT.
+        if ((resume_armed)) && [[ $got_sig != TERM && $got_sig != HUP ]]; then
+            emit_resume_clear "$resume_token" "$opt_force"
+        fi
         if [[ $got_sig != QUIT ]]; then
             trap - "$got_sig"
             kill -s "$got_sig" "$$"
@@ -597,6 +1171,9 @@ main() {
     fi
 
     emit_report error "$opt_id" "$app" "$opt_title" "$error_msg" "" "" "$opt_force"
+    if ((resume_armed)) && [[ $got_sig != TERM && $got_sig != HUP ]]; then
+        emit_resume_clear "$resume_token" "$opt_force"
+    fi
     exit "$rc"
 }
 
