@@ -40,10 +40,6 @@ if command -v bat >/dev/null 2>&1; then
     alias cat='bat'
 fi
 
-if command -v errno >/dev/null 2>&1; then
-    alias perr='errno $?'
-fi
-
 function trim() {
     awk '{$1=$1}1' "$@"
 }
@@ -60,8 +56,6 @@ function ii() {
     xdg-open "$@"
 }
 
-# fork bomb :(){:|:&};:
-#
 # gdb tmux
 function gdt() {
     local id

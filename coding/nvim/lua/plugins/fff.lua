@@ -1,6 +1,4 @@
-return
--- Package name changed from `fff.nvim` to `fff`. If you installed fff.nvim before, clean with `:Lazy clean`
-{
+return {
     "dmtrKovalenko/fff",
     version = "0.x",
     build = function()
